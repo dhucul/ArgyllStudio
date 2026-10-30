@@ -1,0 +1,187 @@
+import Foundation
+
+public enum CorrectionKind: String, CaseIterable, Codable, Identifiable {
+    case ccss = "CCSS", ccmx = "CCMX"
+    public var id: String { rawValue }
+    public var fileExtension: String { rawValue.lowercased() }
+    public var detail: String {
+        self == .ccss
+            ? "Spectral samples for a display. Create with your i1Pro3 Plus alone, then use with a compatible colorimeter."
+            : "A 3×3 correction for a particular colorimeter and display. Measure with both a reference spectrometer and that colorimeter."
+    }
+}
+
+public enum CorrectionSource: String, CaseIterable, Codable, Identifiable {
+    case instrument = "Measure now", files = "Existing .ti3 files"
+    public var id: String { rawValue }
+}
+
+public struct CorrectionSettings: Codable {
+    public var kind: CorrectionKind = .ccss
+    public var source: CorrectionSource = .instrument
+    public var name = "Display correction"
+    public var displayName = ""
+    public var fileName = "display-correction"
+    public var technology = "l"
+    public var steps = 3
+    public var spectrometerMode = ""
+    public var colorimeterMode = ""
+    public var highResolution = true
+    public var blackBackground = false
+    public var patchScale = 1.0
+    public var refresh = ""
+    public var refreshRate = ""
+    public var nonAdaptive = false
+    public var referenceFile = ""
+    public var colorimeterFile = ""
+    public var extra = ""
+    public init() {}
+
+    public func outputName() throws -> String {
+        var name = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = "." + kind.fileExtension
+        if name.lowercased().hasSuffix(ext) { name.removeLast(ext.count) }
+        guard !name.isEmpty, name != ".", name != "..", !name.hasPrefix("-"), name.utf8.count <= 180,
+              !name.contains(where: { "/\\\n\r\u{0}".contains($0) }),
+              ![".ccss", ".ccmx"].contains(where: { name.lowercased().hasSuffix($0) }) else {
+            throw ArgumentError.invalid("Enter a short output filename without folders or a different correction extension.")
+        }
+        return name + ext
+    }
+
+    public func command(display: Int, instrument: Int, observer: CalibrationSettings) throws -> Command {
+        let output = try outputName()
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ArgumentError.invalid("Enter a correction description (-E).") }
+        guard technology.count == 1, technology.first?.isASCII == true, technology.first?.isLetter == true || technology.first?.isNumber == true else {
+            throw ArgumentError.invalid("Display technology (-t) needs one character from ccxxmake -??. Generic LCD is l.")
+        }
+        var args = ["-v"]
+        if kind == .ccss { args.append("-S") }
+        args += ["-t", technology, "-E", name]
+        if !displayName.isEmpty { args += ["-I", displayName] }
+        if kind == .ccmx {
+            let value = try observer.observerArgument()
+            guard value != "1964_10c" else { throw ArgumentError.invalid("ccxxmake 3.5.0 does not support 1964_10c. Select another observer for CCMX creation.") }
+            // Omitting the standard observer preserves XYZ-only reference support.
+            if value != "1931_2" {
+                if CIEObserver(rawValue: value) == nil {
+                    // ccxxmake 3.5.0 enables spectral conversion only for a built-in
+                    // -o value. Enable it first, then select the requested curves.
+                    args += ["-o", "1931_2"]
+                }
+                args += ["-o", value]
+            }
+        }
+        guard ["", "r", "n"].contains(refresh) else { throw ArgumentError.invalid("Choose automatic, refresh or non-refresh mode.") }
+        if !refresh.isEmpty { args += ["-Y", refresh] }
+        if source == .files {
+            try validateInput(referenceFile, label: "Reference")
+            if kind == .ccmx { try validateInput(colorimeterFile, label: "Colorimeter") }
+            // Inputs are copied into the new session: commas in source paths never
+            // collide with ccxxmake's comma-separated -f syntax.
+            args += ["-f", kind == .ccss ? "reference.ti3" : "reference.ti3,colorimeter.ti3"]
+        } else {
+            guard display >= 1, (1...40).contains(instrument) else { throw ArgumentError.invalid("ccxxmake accepts an initial instrument port (-c) from 1–40 and display numbers starting at 1.") }
+            guard (1...16).contains(steps), patchScale.isFinite, (0.5...3).contains(patchScale) else { throw ArgumentError.invalid("Choose 1–16 patch steps and a patch scale from 0.5–3.") }
+            args += ["-d\(display)", "-c\(instrument)", "-s\(steps)", "-P", "0.5,0.5,\(String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), patchScale))"]
+            if highResolution { args.append("-H") }
+            if blackBackground { args.append("-F") }
+            if !spectrometerMode.isEmpty { args += ["-z", spectrometerMode] }
+            if kind == .ccmx, !colorimeterMode.isEmpty { args += ["-y", colorimeterMode] }
+            if !refreshRate.isEmpty {
+                guard let rate = Double(refreshRate), rate.isFinite, (5...150).contains(rate) else { throw ArgumentError.invalid("Refresh rate override must be 5–150 Hz, or blank.") }
+                args += ["-Y", "R:" + refreshRate]
+            }
+            if nonAdaptive { args += ["-Y", "A"] }
+        }
+        args += try GuidedArguments.parse(extra, tool: .ccxxmake, managed: ["v", "S", "f", "t", "E", "I", "d", "c", "s", "P", "F", "H", "z", "y", "o", "O", "Y"])
+        args.append(output)
+        return Command(.ccxxmake, args, title: "Create \(kind.rawValue) correction", expectedFiles: [output])
+    }
+
+    public func copyInputs(to directory: URL) throws {
+        guard source == .files else { return }
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: referenceFile), to: directory.appendingPathComponent("reference.ti3"))
+        if kind == .ccmx { try FileManager.default.copyItem(at: URL(fileURLWithPath: colorimeterFile), to: directory.appendingPathComponent("colorimeter.ti3")) }
+    }
+
+    private func validateInput(_ path: String, label: String) throws {
+        let url = URL(fileURLWithPath: path)
+        guard !path.isEmpty, url.pathExtension.lowercased() == "ti3",
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, (values.fileSize ?? 0) > 0 else {
+            throw ArgumentError.invalid("Choose an existing, nonempty \(label.lowercased()) .ti3 measurement file.")
+        }
+    }
+}
+
+public struct CorrectionDocument {
+    public let kind: CorrectionKind
+    public let metadata: [String: String]
+    public let matrix: [[Double]]?
+    public let sampleCount: Int
+    public let spectralBands: Int?
+    public let wavelengthRange: String?
+    public let text: String
+    public var title: String { metadata["DESCRIPTOR"] ?? kind.rawValue + " correction" }
+
+    public init(url: URL) throws {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, (1...8_388_608).contains(values.fileSize ?? 0) else { throw ArgumentError.invalid("Choose a correction file smaller than 8 MB.") }
+        guard let text = String(data: try Data(contentsOf: url), encoding: .utf8) else { throw ArgumentError.invalid("Correction files must be UTF-8 text.") }
+        try self.init(text: text)
+    }
+
+    public init(text: String) throws {
+        let table = try CGATSTable(text: text, signatures: ["CCMX", "CCSS"], context: "Correction file")
+        guard let fields = table.metadata["NUMBER_OF_FIELDS"].flatMap(Int.init), (1...1000).contains(fields),
+              table.fields.count == fields, Set(table.fields).count == fields,
+              let sets = table.metadata["NUMBER_OF_SETS"].flatMap(Int.init), sets > 0,
+              sets <= table.samples.count / fields, table.samples.count == sets * fields else {
+            throw ArgumentError.invalid("Correction file fields or sample counts are inconsistent.")
+        }
+        let kind = CorrectionKind(rawValue: table.signature)!
+        var matrix: [[Double]]?, bands: Int?, range: String?
+        func numbers(at indices: [Int], row: Int) throws -> [Double] {
+            try indices.map { column in
+                guard let number = Double(table.samples[row * fields + column]), number.isFinite else { throw ArgumentError.invalid("Correction data must contain finite numbers.") }
+                return number
+            }
+        }
+        if kind == .ccmx {
+            guard sets == 3 else { throw ArgumentError.invalid("A CCMX needs three matrix rows.") }
+            let indices = ["XYZ_X", "XYZ_Y", "XYZ_Z"].compactMap { table.fields.firstIndex(of: $0) }
+            guard indices.count == 3 else { throw ArgumentError.invalid("A CCMX needs XYZ_X, XYZ_Y and XYZ_Z matrix columns.") }
+            matrix = try (0..<3).map { try numbers(at: indices, row: $0) }
+        } else {
+            if let raw = table.metadata["SPECTRAL_NORM"] {
+                guard let norm = Double(raw), norm.isFinite, norm > 0 else { throw ArgumentError.invalid("CCSS spectral normalization must be positive and finite.") }
+            }
+            guard let count = table.metadata["SPECTRAL_BANDS"].flatMap(Int.init), (4...601).contains(count),
+                  let start = table.metadata["SPECTRAL_START_NM"].flatMap(Double.init), start.isFinite, start >= 100,
+                  let end = table.metadata["SPECTRAL_END_NM"].flatMap(Double.init), end.isFinite, end <= 2500, end > start else { throw ArgumentError.invalid("CCSS spectral metadata is missing or invalid.") }
+            let indices = (0..<count).compactMap { band in
+                table.fields.firstIndex(of: String(format: "SPEC_%03d", Int(start + Double(band) * (end - start) / Double(count - 1) + 0.5)))
+            }
+            guard indices.count == count, Set(indices).count == count else { throw ArgumentError.invalid("CCSS spectral columns are missing or duplicated.") }
+            for row in 0..<sets { _ = try numbers(at: indices, row: row) }
+            bands = count; range = "\(Int(start))–\(Int(end)) nm"
+        }
+        self.kind = kind; self.metadata = table.metadata; self.matrix = matrix; self.sampleCount = sets
+        self.spectralBands = bands; self.wavelengthRange = range; self.text = text
+    }
+}
+
+public enum CorrectionMenu {
+    public static func isReady(in output: String) -> Bool {
+        let lines = output.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return lines.last?.trimmingCharacters(in: .whitespaces) == "4) Exit"
+            && lines.suffix(8).contains(where: { $0.contains("Press 1 .. 4:") })
+    }
+    public static func canSave(in output: String) -> Bool {
+        guard isReady(in: output) else { return false }
+        return output.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: .newlines)
+            .last(where: { $0.hasPrefix("3) ") }).map { !$0.contains("[") } ?? false
+    }
+}

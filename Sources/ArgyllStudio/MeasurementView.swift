@@ -1,0 +1,161 @@
+import SwiftUI
+import ArgyllCore
+
+struct MeasurementView: View {
+    @ObservedObject var model: StudioModel
+    var body: some View {
+        HStack(spacing: 18) {
+            PageIntro(eyebrow: "02 / Monitor measurement", title: "Measure your monitor.", detail: "Read white point and brightness with an Argyll display report. No ICC profile is created.")
+            Spacer(minLength: 0)
+            actionButton
+        }
+        Panel(title: "Measurement method", icon: "display") {
+            Picker("Measurement method", selection: $model.measurementMode) {
+                ForEach(DisplayMeasurementMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+            }.pickerStyle(.segmented).disabled(model.running)
+            Text(model.measurementMode.detail).font(.system(size: 12)).foregroundStyle(Palette.secondary).lineSpacing(3)
+        }
+        Panel(title: "White point & brightness", subtitle: model.latestReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
+            HStack(alignment: .top, spacing: 30) {
+                Metric(label: "White brightness (Y)", value: model.latestReading.map { String(format: "%.1f", $0.luminance) } ?? "—", unit: model.latestReading?.luminanceUnit ?? (model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
+                Rectangle().fill(Palette.line).frame(width: 1, height: 72)
+                Metric(label: "Colour temperature", value: model.latestReading?.cct.map { String(format: "%.0f", $0) } ?? "—", unit: "K · CCT")
+                Rectangle().fill(Palette.line).frame(width: 1, height: 72)
+                VStack(alignment: .leading, spacing: 12) {
+                    Eyebrow(text: "Chromaticity")
+                    HStack(spacing: 20) {
+                        VStack(alignment: .leading, spacing: 3) { Text("x").foregroundStyle(Palette.secondary); Text(model.latestReading.map { String(format: "%.5f", $0.x) } ?? "—") }
+                        VStack(alignment: .leading, spacing: 3) { Text("y").foregroundStyle(Palette.secondary); Text(model.latestReading.map { String(format: "%.5f", $0.y) } ?? "—") }
+                    }.font(.system(size: 17, weight: .light, design: .monospaced))
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(.vertical, 12)
+            if let notice = model.whiteReadoutNotice {
+                Hint(text: notice)
+            } else {
+                Text(model.latestReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
+            }
+            Text(model.latestReading?.observerDescription ?? model.settings.observerLabel)
+                .font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                .help(model.latestReading?.observerSHA256.map { "Imported observer data SHA-256: " + $0 } ?? "Compare measurements made with the same observer and display preset.")
+        }
+        HStack(alignment: .top, spacing: 20) {
+            Panel(title: "Monitor & instrument", icon: "cable.connector") {
+                MeasurementControls(model: model)
+            }
+            VStack(spacing: 20) {
+                Panel(title: "Follow the Argyll prompts", icon: "list.number") {
+                    instruction("01", "Calibrate on the matching white reference", "If requested, place the i1Pro3 Plus on the reflective white reference whose serial number matches Argyll's prompt. Press any key in the console, or click Continue (Space).")
+                    instruction("02", "Move the instrument to the monitor", model.isSpotMeasurement ? "Use the display holder and position the aperture over the white patch." : "When prompted, use the display holder and position the aperture over Argyll's test window. dispcal changes the patches automatically.")
+                    instruction("03", model.isSpotMeasurement ? "Take a spot reading" : "Read the completed monitor report", model.isSpotMeasurement ? "Press a key in the console, click Take reading, or use the instrument button. Stop the session when finished." : "Wait for the report to finish. White brightness, chromaticity, and CCT appear above. Black level, gamma, and the rest of Argyll's report remain in the console. Click Measure display again to repeat.")
+                }
+                Panel(title: "Command to run", subtitle: model.measurementMode.tool.rawValue, icon: "terminal") {
+                    CommandPreviewView(commands: model.measurementCommand.map { [$0] } ?? [], error: model.measurementPreviewError)
+                    Text("Shared instrument and test-window controls are applied exactly as shown. Native -R bypasses calibration; current -r uses it.").font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                }
+            }
+        }
+        HStack {
+            actionButton
+            if model.whiteSession { Button("Stop measurement") { model.stop() }.buttonStyle(SmallButton()) }
+            Spacer()
+            Button { model.showConsole = true } label: { Label("Show output", systemImage: "terminal") }.buttonStyle(SmallButton())
+        }
+        if !model.readings.isEmpty {
+            Panel(title: "Recent absolute readings", subtitle: "Last 100 retained") {
+                HStack {
+                    Text("TIME").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("METHOD").frame(width: 170, alignment: .leading)
+                    Text("Y").frame(width: 80, alignment: .trailing)
+                    Text("x").frame(width: 80, alignment: .trailing)
+                    Text("y").frame(width: 80, alignment: .trailing)
+                    Text("CCT · K").frame(width: 80, alignment: .trailing)
+                }.font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(Palette.secondary)
+                ForEach(model.readings.suffix(8).reversed()) { reading in
+                    HStack {
+                        Text(reading.date.formatted(date: .omitted, time: .standard)).frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(reading.method ?? "Spot measurement")
+                            Text(reading.observerDescription).foregroundStyle(Palette.secondary)
+                        }.frame(width: 170, alignment: .leading).lineLimit(1)
+                            .help("\(reading.method ?? "Spot measurement") · \(reading.observerDescription)\nSHA-256: \(reading.observerSHA256 ?? "not recorded / built-in")")
+                        Text(String(format: "%.2f", reading.luminance)).frame(width: 80, alignment: .trailing).help(reading.luminanceUnit)
+                        Text(String(format: "%.5f", reading.x)).frame(width: 80, alignment: .trailing)
+                        Text(String(format: "%.5f", reading.y)).frame(width: 80, alignment: .trailing)
+                        Text(reading.cct.map { String(format: "%.0f", $0) } ?? "—").frame(width: 80, alignment: .trailing)
+                    }.font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                }
+                HStack { Spacer(); Button("Export readings as CSV…") { model.exportReadings() }.buttonStyle(SmallButton()) }
+            }
+        }
+    }
+
+    private var actionButton: some View {
+        Group {
+            if model.whiteSession {
+                Button(model.takingSpotReadings ? "Take reading / Continue" : "Continue (Space)") { model.send(" ") }.buttonStyle(PrimaryButton())
+            } else {
+                Button { model.startWhiteMeasurement() } label: { Label(model.isSpotMeasurement ? "Start spot session" : "Measure display", systemImage: "play.fill") }.buttonStyle(PrimaryButton()).disabled(!model.canStartMeasurement)
+            }
+        }
+    }
+
+    private func instruction(_ number: String, _ title: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(number).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(Palette.accent).padding(.top, 2)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).font(.system(size: 12, weight: .semibold))
+                Text(text).font(.system(size: 11)).foregroundStyle(Palette.secondary).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+struct ProfilesView: View {
+    @ObservedObject var model: StudioModel
+    var body: some View {
+        PageIntro(eyebrow: "04 / Profile library", title: "The result of a good session.", detail: "Install an ICC profile for your monitor, reload its curves, or verify the curves currently loaded.")
+        Panel(title: "Target display", icon: "display") {
+            HStack {
+                Text(model.displayName).font(.system(size: 13))
+                Spacer()
+                Button("Reload installed calibration") { model.restoreInstalled() }.buttonStyle(SmallButton()).disabled(model.running || model.detecting)
+            }
+            Hint(text: "Install assigns the profile to display \(model.settings.display) for the current macOS user. Verify checks loaded video calibration curves; it is not a colour-accuracy measurement.")
+            if let notice = model.notice {
+                Label(notice, systemImage: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(Palette.green)
+            }
+        }
+        Panel(title: "ICC profiles", subtitle: "\(model.profiles.count) available", icon: "square.stack.3d.up") {
+            if model.profiles.isEmpty {
+                VStack(spacing: 13) {
+                    Image(systemName: "rectangle.stack.badge.plus").font(.system(size: 36, weight: .ultraLight)).foregroundStyle(Palette.accent)
+                    Text("Your first profile starts here.").font(.system(size: 17, weight: .medium))
+                    Text("Run a calibration or open an existing ICC monitor profile.").font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                }.padding(45).frame(maxWidth: .infinity)
+            }
+            ForEach(model.profiles) { profile in
+                HStack(spacing: 14) {
+                    Image(systemName: "doc.richtext").font(.system(size: 22)).foregroundStyle(Palette.accent).frame(width: 30)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(profile.url.lastPathComponent).font(.system(size: 13, weight: .medium))
+                        Text("\(profile.date.formatted(date: .abbreviated, time: .shortened)) · \(ByteCountFormatter.string(fromByteCount: Int64(profile.size), countStyle: .file))").font(.system(size: 10)).foregroundStyle(Palette.secondary)
+                        Text(profile.url.deletingLastPathComponent().lastPathComponent).font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.secondary)
+                    }
+                    Spacer()
+                    Menu("Actions") {
+                        Button("Load calibration curves") { model.runProfile(profile.url, action: "load") }
+                        Button("Verify loaded curves") { model.runProfile(profile.url, action: "verify") }
+                        Button("Reveal in Finder") { model.reveal(profile.url) }
+                    }.fixedSize().disabled(model.running || model.detecting)
+                    Button("Install") { model.runProfile(profile.url, action: "install") }.buttonStyle(SmallButton()).disabled(model.running || model.detecting)
+                }.padding(.vertical, 9)
+                Divider()
+            }
+            HStack {
+                Button("Open existing ICC profile…") { model.importProfile() }.buttonStyle(SmallButton())
+                Spacer()
+                Button("Refresh library") { model.refreshProfiles() }.buttonStyle(SmallButton())
+            }
+        }
+    }
+}

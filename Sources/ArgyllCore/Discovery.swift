@@ -1,0 +1,149 @@
+import Foundation
+
+public struct DeviceChoice: Identifiable, Equatable {
+    public let id: Int
+    public let name: String
+    public init(id: Int, name: String) { self.id = id; self.name = name }
+}
+
+public struct Discovery {
+    public var version = "Unknown version"
+    public var displays: [DeviceChoice] = []
+    public var instruments: [DeviceChoice] = []
+    public init(help: String) {
+        if let value = TextMatch.first(#"Version\s+([\d.]+)"#, in: help) { version = value }
+        var section = ""
+        for raw in help.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("-d n") { section = "display"; continue }
+            if line.hasPrefix("-c ") { section = "instrument"; continue }
+            if line.hasPrefix("-") { section = ""; continue }
+            if let match = TextMatch.groups(#"^(\d+)\s*=\s*(.+)$"#, in: line), let id = Int(match[0]) {
+                let device = DeviceChoice(id: id, name: match[1].trimmingCharacters(in: CharacterSet(charactersIn: "'\"")))
+                if section == "display" { displays.append(device) }
+                if section == "instrument" { instruments.append(device) }
+            }
+        }
+    }
+    public var preferredInstrument: Int? {
+        instruments.first(where: { $0.name.localizedCaseInsensitiveContains("pro3") || $0.name.localizedCaseInsensitiveContains("pro 3") })?.id
+        ?? instruments.first(where: { $0.name.localizedCaseInsensitiveContains("usb") })?.id
+    }
+}
+
+public enum ToolLocator {
+    public static let requiredTools: [ArgyllTool] = [.dispcal, .dispread, .dispwin, .spotread, .targen, .colprof]
+    public static let standardDirectories = [
+        "/opt/homebrew/bin", "/usr/local/bin",
+        "/opt/homebrew/opt/argyll-cms/bin", "/usr/local/opt/argyll-cms/bin"
+    ]
+    public static func directory(preferred: String = "") -> URL? {
+        directory(candidates: [preferred] + standardDirectories + (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":"))
+    }
+    public static func directory(candidates: [String]) -> URL? {
+        candidates.filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            .first { directory in requiredTools.allSatisfy { tool in
+                let path = directory.appendingPathComponent(tool.rawValue).path
+                var isDirectory: ObjCBool = false
+                return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+                    && !isDirectory.boolValue && FileManager.default.isExecutableFile(atPath: path)
+            } }
+    }
+    public static func available(in directory: URL) -> [ArgyllTool] {
+        ArgyllTool.allCases.filter { FileManager.default.isExecutableFile(atPath: directory.appendingPathComponent($0.rawValue).path) }
+    }
+}
+
+public enum TextMatch {
+    public static func groups(_ pattern: String, in text: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        return (1..<match.numberOfRanges).map { i in
+            Range(match.range(at: i), in: text).map { String(text[$0]) } ?? ""
+        }
+    }
+    public static func first(_ pattern: String, in text: String) -> String? { groups(pattern, in: text)?.first }
+}
+
+public struct WhiteReading: Identifiable, Codable, Equatable {
+    public var id = UUID()
+    public var date = Date()
+    public var luminance: Double
+    public var x: Double
+    public var y: Double
+    public var cct: Double?
+    public var source: String
+    public var method: String?
+    public var observer: String?
+    public var observerName: String?
+    public var observerSHA256: String?
+    public var luminanceUnit: String { observer == "1931_2" ? "cd/m²" : observer == nil ? "Y · observer unrecorded" : "Y · selected CMF" }
+    public var observerDescription: String { observerName ?? observer ?? "Observer not recorded" }
+
+    public static func csv(_ readings: [WhiteReading]) -> String {
+        let formatter = ISO8601DateFormatter()
+        func cell(_ value: String) -> String {
+            value.contains(where: { ",\n\r\"".contains($0) }) ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
+        }
+        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K\n"
+        return header + readings.map { reading in
+            [formatter.string(from: reading.date), reading.method ?? "Spot measurement", reading.observerDescription,
+             reading.observerSHA256 ?? "", String(reading.luminance), reading.luminanceUnit, String(reading.x), String(reading.y),
+             reading.cct.map { String($0) } ?? ""].map(cell).joined(separator: ",")
+        }.joined(separator: "\n")
+    }
+    public init?(output: String) {
+        let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
+        // spotread -e -x prints absolute Y followed by chromaticity x and y.
+        guard let values = TextMatch.groups("Yxy\\s*[:=]?\\s*" + number + "\\s+" + number + "\\s+" + number, in: output),
+              let luminance = Double(values[0]), let x = Double(values[1]), let y = Double(values[2]) else { return nil }
+        self.luminance = luminance; self.x = x; self.y = y
+        self.cct = TextMatch.first(#"(?:CCT\s*=|Correlated\s+color\s+temperature\s*=|CCT\s*:)\s*([\d.]+)"#, in: output).flatMap(Double.init)
+        self.source = output
+    }
+    public init?(reportOutput: String, method: String) {
+        let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
+        guard let white = TextMatch.first(#"White\s+level\s*=\s*"# + number, in: reportOutput).flatMap(Double.init),
+              let xy = TextMatch.groups(#"White\s+chromaticity\s+coordinates\s+"# + number + #"\s*,\s*"# + number, in: reportOutput),
+              let x = Double(xy[0]), let y = Double(xy[1]) else { return nil }
+        self.luminance = white; self.x = x; self.y = y
+        self.cct = TextMatch.first(#"White\s+Correlated\s+Color\s+Temperature\s*=\s*"# + number, in: reportOutput).flatMap(Double.init)
+        self.source = reportOutput; self.method = method
+    }
+}
+
+public enum OutputParser {
+    /// Only parse the latest spot result, so a second measurement cannot reuse an old CCT.
+    public static func latestWhite(in text: String) -> WhiteReading? {
+        let ranges = text.ranges(of: "Result is", options: .caseInsensitive)
+        let start = ranges.last?.lowerBound ?? text.startIndex
+        return WhiteReading(output: String(text[start...]))
+    }
+    public static func progress(in text: String) -> Double? {
+        let pattern = #"(?:patch|sample)\s+(\d+)\s+(?:of|/)\s*(\d+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+              let match = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).last,
+              let a = Range(match.range(at: 1), in: text), let b = Range(match.range(at: 2), in: text),
+              let current = Double(text[a]), let total = Double(text[b]), total > 0 else { return nil }
+        return min(1, max(0, current / total))
+    }
+
+    public static func awaitingInput(in output: String) -> Bool {
+        let lines = output.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: .newlines)
+        let tail = lines.suffix(4).joined(separator: " ").lowercased()
+        guard let last = lines.last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })?.lowercased() else { return false }
+        let promptTerms = ["hit any key", "press any key", "press a key", "hit esc", "or q to quit", "or hit esc", "key to continue", "key to take", "any other key", "hit return", "press return", "select one", "enter choice", "4) exit", "not saved yet, are you sure", "7) exit", "7) continue", "8) exit"]
+        return promptTerms.contains { last.contains($0) }
+            || ((last.hasSuffix(":") || last.hasSuffix(">")) && (tail.contains("hit any key") || tail.contains("press any key") || tail.contains("select")))
+    }
+}
+
+private extension String {
+    func ranges(of search: String, options: String.CompareOptions) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = [], index = startIndex
+        while index < endIndex, let range = range(of: search, options: options, range: index..<endIndex) {
+            ranges.append(range); index = range.upperBound
+        }
+        return ranges
+    }
+}

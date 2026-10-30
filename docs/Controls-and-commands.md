@@ -1,0 +1,173 @@
+# Argyll Studio 1.3.1: controls and commands
+
+Command flags are case sensitive and belong to individual tools. A flag in one tool can mean something completely different in another.
+
+## White point and brightness
+
+**White point → Native display → Measure display** runs `dispcal -R -v` with the selected instrument, monitor, and test-window options. This is the default method. Argyll creates the measurement patches, performs the monitor report, and exits. White brightness (cd/m²), x/y chromaticity, and classic correlated colour temperature (CCT) populate the result cards and reading history. Black level, gamma, contrast, daylight temperatures, and visual temperatures remain in the complete output.
+
+| Method or command | Effect |
+| --- | --- |
+| Native display: `dispcal -R -v` | Measure the native response, requesting bypass of the current video calibration. If Argyll cannot bypass calibration, the app explicitly labels the available as-is response as unconfirmed native. |
+| Current calibration: `dispcal -r -v` | Measure with the currently loaded calibration applied. |
+| Spot measurement: `spotread -v -e -x -T` | Repeated absolute emissive spot measurements, optionally with a static `dispwin` white patch. Explicitly selected rather than the default method. |
+| `dispwin -r -v` | Test video-LUT loading and beeps. This does not take instrument measurements or report monitor white point. It can visibly darken/lighten the display during its test. |
+| `dispwin -R` | Not an available option in ArgyllCMS 3.5.0. Use `dispcal -R` for a native monitor report. |
+
+Do not confuse lowercase `-v` (verbose text) with uppercase `-V` in `dispwin` (verify loaded calibration curves). Likewise `-R` in `spotread` means a reference spectrum file, not a monitor report.
+
+## Shared monitor and instrument controls
+
+| Control | Generated argument | Where it applies |
+| --- | --- | --- |
+| Monitor | `-dN` | `dispcal`, `dispread`, and the optional `dispwin` spot patch. `spotread` itself has no monitor-selection `-d`; its `-d` is a density report. The monitor selector is disabled for spot measurements with the patch switched off. |
+| Instrument port | `-cN` | `dispcal`, `dispread`, and `spotread`; numbering comes from Argyll's discovered device list. |
+| Observer / CMF | `-Q observer` or `-Q /path/observer.cmf` | Instrument colour calculations in `dispcal`, `dispread`, and `spotread`. Defaults to `1931_2`. Imported file paths stay a single argument, including when they contain spaces. |
+| Display mode | `-y code` | Instrument-specific display mode. Blank omits the flag and uses Argyll's default. Check installed tool help for the connected instrument's codes. |
+| High resolution spectrum | `-H` | Requests high-resolution spectra from a compatible instrument. |
+| Colorimeter correction | `-X path` | `.ccmx` or `.ccss` correction. None is normally appropriate for an i1Pro3 Plus spectrometer. |
+| Patch scale | `-P 0.5,0.5,scale` | Centres and scales the test window for `dispcal`, `dispread`, or the spot patch's `dispwin`. |
+| Black background | `-F` | Black surround behind the patch. |
+| Video signal range | `-E` | Limited-range patch encoding (16–235). Leave off for normal full-range RGB desktop output. A video tone curve and a limited signal range are separate choices. |
+| Drift compensation | Omit `-I`, or `-Iw`, `-Ib`, `-Ibw` | No compensation, white, black, or both; used by `dispcal` reports/calibration and `dispread`. Not a `spotread` setting. |
+
+Controls on the Calibration and White point screens share these instrument/window settings. Each screen displays the exact command it will run. Only the options supported by the selected tool are included.
+
+Manual port selection follows the installed 3.5.0 tool limits: `dispcal` and `dispread` accept 1–50; `spotread` accepts 1–40. An out-of-range selection is explained before starting the guided command.
+
+## CIE observers
+
+An observer is a mathematical model of human colour matching. The i1Pro3 Plus measures a spectrum; the selected observer converts it into XYZ and chromaticity values. Changing observers can change reported white point, colour temperature, and Y for the same light. It also changes the colour values used during calibration. The year identifies the model, not an accuracy or quality setting.
+
+Use **CIE 1931 2°** for ordinary monitor calibration, conventional ICC profiles, and standard cd/m² brightness measurements. Ordinary ICC colour management assumes this observer. Argyll notes that alternate observers use a different Y weighting, so their Y values are not exact standard cd/m² even if tool output uses that label. Compare results obtained using the same observer. For Studio Display XDR, also match the observer to the selected display preset as described below.
+
+The 2° and 10° refer to the visual field used to model colour matching. Two degrees represents a small central field; ten degrees represents a larger field. They do not configure the instrument aperture or measuring angle, and monitor size alone is not a reason to change observers.
+
+| App choice | `-Q` value | Meaning |
+| --- | --- | --- |
+| CIE 1931 · 2° (standard) | `1931_2` | Conventional standard and Argyll default. Recommended for normal use. |
+| CIE 1964 · 10° | `1964_10` | Standard model for a larger visual field; use when a measurement specification requires it. |
+| CIE 2015 · 2° | `2015_2` | Modern cone-based small-field model; useful for studying visual matches with spectra. |
+| CIE 2015 · 10° | `2015_10` | Modern cone-based larger-field model. |
+| Stiles–Burch 1955 · 2° | `1955_2` | Alternative historical colour-matching data. |
+| Shaw–Fairchild 1997 · 2° | `shaw` | Alternative research observer. |
+| Judd–Vos 1978 · 2° | `1978_2` | Modified 1931 functions, addressing short-wavelength response. |
+| CIE 1964 · corrected 10° | `1964_10c` | Argyll's matrix-adjusted 1964 observer, brought closer to 1931 results. |
+
+Command lab also accepts a custom `.cmf` observer file, for example `-Q '/path/My observer.cmf'`. The Stiles–Burch and Judd–Vos names are display labels; the executable receives only `1955_2` or `1978_2`. Saved selections from older app versions are corrected automatically.
+
+References: [Argyll observer options and Y caveat](https://www.argyllcms.com/doc/dispcal.html#Q), [CIE standard observers and visual fields](https://www.cie.co.at/publications/colorimetry-part-1-cie-standard-colorimetric-observers-0), [ICC colorimetry assumptions](https://registry.color.org/colorimetry-data/), and [ICC recommendations on tristimulus calculation](https://color.org/technotes/ICC_TN-06-2025_Recommendations_on_calculation_of_tristimulus_values.pdf).
+
+## Apple CMF 2026 and imported observers
+
+**Version 1.2 adds the import and command support. It does not bundle Apple's CMF 2026 curves.** No public download containing the full Apple X/Y/Z sensitivity tables was found during implementation. Apple's published D65 target coordinates do not contain those tables. Selecting the Apple option without imported data disables guided measurements and displays the reason; it never substitutes CIE 1931 or CIE 2015.
+
+Apple says Studio Display XDR's **Apple XDR Display (P3-2000 nits)** and **Apple XDR Display (P3 + Adobe RGB-2000 nits)** general-use presets use Apple CMF 2026. Reference presets, including **Photography (P3-D65)** and **Internet and Web (sRGB)**, use CIE 1931. The measurement CMF must match the display preset. The observer setting does not switch the display preset. See [Apple's measurement guidance](https://support.apple.com/105101) and [Studio Display XDR technology overview](https://www.apple.com/studio-display-xdr/pdf/Studio_Display_XDR_Technology_Overview_White_Paper.pdf).
+
+To use Apple CMF 2026, obtain its actual spectral sensitivity curves from Apple or a vendor that supplies them. On White point or Calibration, select **Observer / CMF → Apple CMF 2026 · import required**, then **Import CMF or CSV…**. Import an Argyll `.cmf` file or CSV containing wavelength in nanometres followed by X, Y and Z sensitivities. The optional CSV header is `wavelength_nm,x_bar,y_bar,z_bar`. A CSV of white-point coordinates, an ICC profile, a CCSS display correction, or a screenshot of a graph is not an observer file.
+
+Accepted data has 4–601 uniformly spaced spectral bands, increasing at intervals of at least 1 nm, and three finite, nonzero response curves. Signed sensitivities are preserved. Native `.cmf` normalization is preserved; CSV uses normalization 1. No fitting, resampling, white-point offset, or curve normalization is performed. Other vendor formats require a documented conversion to this format first. X, Y and Z curve order and absolute scaling must be correct in the supplied data.
+
+The app checks the format, copies the converted `.cmf` into `~/Library/Application Support/ArgyllStudio/Observers`, and records the original filename, import date, wavelength range and SHA-256 fingerprints. Imported data survives moving the source file and app updates. Missing or changed managed files block measurement until reimported. Format checks and hashes do not authenticate that a file was published by Apple; use a trusted source. The Apple label identifies the slot chosen by the user. **Custom CMF file…** imports other observers through the same mechanism.
+
+Apple gives its CMF 2026 D65 target as **x = 0.3144, y = 0.3302**. Those are coordinates expressed under that CMF, not replacement CIE 1931 target coordinates. The app displays them as guidance; it does not rewrite readings or calibration targets. Your i1Pro3 Plus is a spectral instrument, so Argyll can apply supplied observer curves in software. Full calibration accuracy under Apple CMF 2026 remains unverified until genuine data and reference measurements are available.
+
+Native `dispcal -R`, current-calibration `dispcal -r`, and explicit `spotread` measurements all pass the imported file using `-Q`. Guided calibration and detailed patch readings pass it through the same way as other observer choices. Alternate observers produce nonstandard ICC colour values; use CIE 1931 for ordinary ICC interoperability. Selecting Apple CMF does not implement Apple's Pro Display Calibrator workflow or write the display's internal calibration. The app continues to expose the underlying Argyll commands.
+
+Saved readings retain the observer name/selection and imported data fingerprint. The CSV export includes those fields and the Y unit. CIE 1931 readings use `cd/m²`; alternate observers are labelled `Y · selected CMF` to distinguish their weighting. Historical readings made before observer tracking show **Observer not recorded**. Compare white point and Y only with matching observers, data versions, display presets and measurement conditions.
+
+## Calibration and profiling controls
+
+| Control | Generated argument / behaviour |
+| --- | --- |
+| Target white point | `-t6500`, `-t5000`, `-t5500`, or a custom daylight temperature. Native omits `-t`. |
+| Target brightness | `-bvalue`, in cd/m². Blank omits the brightness target. This is a calibration target, not the measured brightness. |
+| Gamma 2.2 / 2.4 | `-g2.2` / `-g2.4`. |
+| sRGB / L* / Rec.709 | `-gs` / `-gl` / `-g709`. Ambient-viewing adjustments for Rec.709 can be supplied through additional `dispcal` options; they are not inferred from the preset. |
+| BT.1886 | `-G2.4 -f0`. |
+| Quality | Low / medium / high map to `-ql` / `-qm` / `-qh`. Applied to `dispcal`, and to `colprof` in a detailed profile. |
+| Profile name | `dispcal -O description` for a quick profile; `colprof -D description` for a detailed profile. Guided output basenames remain `monitor`. |
+| Adjust monitor controls first | Checked: omit `-m`, showing Argyll's adjustment menu. Unchecked: send `-m` to skip adjustment and start calibration. |
+| Save spectra | `dispread -s`. Enabled only for Detailed profile, which actually runs `dispread`. |
+| Total patches | `targen -fN`, including fixed greyscale/white/black points; the guided target also sets `-d3 -g16` for video RGB and greyscale steps. |
+| ICC profile type | `colprof -as`, `-aS`, `-aX`, `-al`, or `-ag`, matching the selected shaper/matrix or LUT algorithm. Detailed profile only. |
+
+Quick profile runs `dispcal` with `-o monitor.icc`. Detailed profile runs `dispcal`, `targen`, `dispread -k monitor.cal`, then `colprof`. Calibration only runs `dispcal` without `-o`. Every guided calibration creates a new session folder.
+
+Calibration target brightness, white point, tone response, quality, and profile settings do not apply to a monitor measurement report. The `dispcal -R/-r` report commands omit those calibration targets.
+
+Additional flags on guided screens add options without named controls. Managed flags are rejected with an explanation instead of silently overriding a visible control. Command lab keeps unrestricted flag, filename, and ordering access, including custom white x/y coordinates, black-body targets, update/verification workflows, and every other option in the installed tool help.
+
+## Profiles
+
+| Action | Command |
+| --- | --- |
+| Install | `dispwin -v -dN -Su -I profile.icc`: assign the profile to the selected monitor for the current macOS user. |
+| Load curves | `dispwin -v -dN profile.icc`: load the profile's calibration curves. |
+| Verify loaded curves | `dispwin -v -dN -V profile.icc`: compare current video curves with the profile; a mismatch is reported even when Argyll exits with zero. This is not an instrument colour-accuracy test. |
+| Reload installed calibration | `dispwin -v -dN -L`: restore curves from the currently installed profile. |
+
+Opening a profile adds its original file to the library; it does not install it. Imported paths survive refreshes and app relaunches. Missing video-LUT access and failed verification results are surfaced explicitly.
+
+## Create and read correction files
+
+The **Corrections** section runs `ccxxmake` and reads existing `.ccss` and `.ccmx` files. Choose **CCSS** to measure display spectra with your i1Pro3 Plus alone, for use with a compatible colorimeter. Choose **CCMX** to measure the same display with both a reference spectrometer and the particular colorimeter to correct. A CCMX is specific to that colorimeter and its base display mode. The i1Pro3 Plus normally does not need either kind of correction itself.
+
+These files describe a display/colorimeter correction. They do not supply Apple's CMF 2026 observer sensitivity functions. CCSS creation saves spectra without an observer choice. CCMX uses the shared observer; the corrected `1964_10c` observer is unavailable in this tool. CIE 1931 uses Argyll's default without `-o`, allowing reference measurements that contain XYZ without spectra. Other observer choices require reference spectra. Imported Apple/custom observer files are passed as `-o 1931_2 -o /path/observer.cmf`: the first option enables spectral conversion in Argyll 3.5.0, and the second selects the requested curves. This applies to both measurement and file conversion modes, and appears in the command preview.
+
+| Creation control | ccxxmake argument and scope |
+| --- | --- |
+| CCSS / CCMX | CCSS adds `-S`; CCMX omits it. The output extension is `.ccss` / `.ccmx`. |
+| Description | `-E description`. This is file metadata, separate from other tools' video-range flags. |
+| Display make/model | `-I displayname`. Blank uses the monitor name discovered by the app. |
+| Display technology | Required `-t code`. Generic LCD is `l`; other installed codes are listed by `ccxxmake -??`. This is a technology code, not a white-point temperature. |
+| Output filename | Final positional argument; a new session folder protects existing files. |
+| Monitor and initial instrument | `-dN` and `-cN`. The initial port accepts 1–40 in 3.5.0. Instruments can be switched through ccxxmake's menu. Shared monitor/instrument selectors are used. |
+| Patch combination steps | `-sN`, 1–16, default 3. Measurement mode only. |
+| Patch scale and background | Centred `-P 0.5,0.5,scale` and optional `-F`. Measurement mode only. |
+| High-resolution spectrum | `-H`, if supported by the instrument. Measurement mode only. |
+| Spectrometer mode | `-z code`; blank uses the default. Measurement mode only. |
+| Colorimeter base mode | `-y code`, CCMX measurement mode only. Apply the resulting CCMX with that same base mode. |
+| Observer | CCMX only: CIE 1931 omits `-o`; other built-ins use `-o observer`; imported files use `-o 1931_2 -o observer.cmf`. CCSS preserves spectra and does not use it. |
+| Refresh mode | `-Y r` or `-Y n`; Automatic omits the flag. Available for measurements and existing files. In file mode it supplies missing refresh metadata; recorded metadata takes precedence. |
+| Refresh rate override | `-Y R:Hz` with 5–150 Hz. Measurement mode only. |
+| Non-adaptive integration | `-Y A`. Measurement mode only. |
+| Existing measurements | `-f reference.ti3` for CCSS; `-f reference.ti3,colorimeter.ti3` for CCMX. Inputs are copied into the session under those names before execution, preserving source files and handling source paths containing commas. |
+
+For **Measure now**, start the session, then use the console's numbered actions. **1** selects an instrument; **2** measures its test patches; **3** saves the result; **4** exits. CCSS needs one spectral measurement. For CCMX, repeat 1 and 2 with the colorimeter after the spectrometer. Keep the display preset and state the same for both. At white-reference or placement prompts, use Continue/Space or direct keyboard input. Numbered actions are enabled only at the main menu, and Save stays disabled until the required readings are present. Exit before saving invokes Argyll's own confirmation; Stop cancels the command.
+
+For **Existing .ti3 files**, choose spectral reference data for CCSS (for example `dispread -s` output), or matching reference and colorimeter measurements of the same RGB patches for CCMX. A standard-observer CCMX can use XYZ-only reference data. Leave **Missing refresh metadata (-Y)** on Automatic when the files record their refresh mode; otherwise select Refresh or Non-refresh for the measured display. This setting supplies missing metadata rather than replacing a recorded value. The command runs without instrument interaction. Patch/window, refresh-rate and integration controls are omitted in this mode. Argyll validates the measurement data while converting it. Commands, settings, copied inputs and the complete output log are saved in the new session.
+
+After a successful exit, the app requires the expected file, validates its type/data structure and opens it in the reader. A missing or invalid output is reported as a failure. Creation does not automatically set `-X`. Choose **Use for measurements (-X)** to apply the inspected file, or **Clear active** to remove the active correction. Opening an existing file in Corrections inspects it without applying it; the Choose correction buttons on Calibration/White point still select it for use.
+
+The reader shows description, display, technology, instrument/reference, base mode, refresh information and creation date when supplied. It displays a CCMX's 3×3 matrix or a CCSS's spectral sample count, band count and wavelength range, plus the complete selectable file text. Reading validates structure and finite numeric values, not measurement accuracy or instrument suitability. The last inspected file and creation settings survive app relaunches.
+
+Additional options such as `-N`, `-W`, `-U`, `-C`, `-M`, telephoto and ambient modes remain available in the extra-arguments field or unrestricted Command lab. Named controls retain priority and conflicting extra flags are rejected. **Installed help & technology codes** loads the installed tool's extended `-??` reference. [Argyll's ccxxmake documentation](https://www.argyllcms.com/doc/ccxxmake.html) describes the complete workflow and requirements.
+
+## Keyboard and output controls
+
+| Control | Meaning |
+| --- | --- |
+| Type in the output area | Sends actual keyboard characters to the running terminal process. The console takes focus when a command starts. |
+| “Hit any key” prompt | Outside an editable text field, a normal key is forwarded while Argyll is waiting. For reference calibration, first place the instrument on the reflective white tile whose serial number is in the prompt. |
+| Continue (Space) | Send one Space, without Return. |
+| Return | Send a newline. |
+| Esc | Send Escape; its meaning is determined by the current Argyll prompt. Q can also abort/exit where the prompt says so. |
+| Text or menu choice + Send keys | Send exactly those characters, without Return; suitable for a numeric adjustment-menu choice. |
+| Send line / Return in the text field | Send text followed by a newline; suitable for a line of values or a filename. |
+| Keyboard menu | Send Ctrl+C (interrupt), Ctrl+D (end input), or Tab. Direct terminal input also supports these keys and arrow/navigation sequences. |
+| Stop | Terminate the process group and cancel remaining workflow steps. |
+| Follow output | Scroll to new text automatically. |
+| Clear output | Clear displayed text only. Command parsing, readings, and the complete on-disk session log are retained. |
+| Export log | Export the full session log, including cleared text. |
+| Export readings | CSV with time, measurement method, observer, observer data SHA-256, absolute Y, Y unit, x/y, and CCT. |
+
+Text fields keep their normal editing behaviour. Command+C copies selected output instead of sending Ctrl+C. Read the current prompt before sending a key: different tools and phases use different menus.
+
+## Command lab
+
+Choose a tool, enter arguments only (without the executable name), and choose its working folder. Only those arguments are passed; settings from the other screens are not automatically appended. Quotes group paths containing spaces. There is no shell expansion of `~`, `$variables`, pipes, redirection, or wildcards. Tool options that themselves invoke shell commands retain Argyll's own behaviour.
+
+**Load installed help (-?)** reads the installed tool's full options, including instrument-specific modes. **Run command** also accepts explicit help requests without treating Argyll's normal usage exit code as a session failure. **Open official tool documentation** links to that tool's reference. These are the full option references for every included tool.
+
+Sources: [dispcal](https://www.argyllcms.com/doc/dispcal.html), [dispread](https://www.argyllcms.com/doc/dispread.html), [dispwin](https://www.argyllcms.com/doc/dispwin.html), [spotread](https://www.argyllcms.com/doc/spotread.html), [targen](https://www.argyllcms.com/doc/targen.html), [colprof](https://www.argyllcms.com/doc/colprof.html), and installed ArgyllCMS 3.5.0 help/source.

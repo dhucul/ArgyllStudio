@@ -1,0 +1,10 @@
+{
+  "minimum_macos": "14.0",
+  "directories": [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/opt/argyll-cms/bin",
+    "/usr/local/opt/argyll-cms/bin"
+  ],
+  "tools": ["dispcal", "dispread", "dispwin", "spotread", "targen", "colprof"]
+}

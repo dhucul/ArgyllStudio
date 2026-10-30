@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+body { font: 12px -apple-system, Helvetica, Arial, sans-serif; color: #333; line-height: 1.5; padding: 12px 22px; }
+h1 { font-size: 20px; } h2 { font-size: 14px; margin-top: 18px; } code { font: 11px Menlo, monospace; } li { margin: 4px 0; }
+</style></head><body>
+<h1>Uses your existing ArgyllCMS installation</h1>
+<p>Homebrew installations are detected at <code>/opt/homebrew/bin</code> on Apple Silicon and <code>/usr/local/bin</code> on Intel, plus their <code>opt/argyll-cms/bin</code> locations.</p>
+<p>The required tools are <code>dispcal</code>, <code>dispread</code>, <code>dispwin</code>, <code>spotread</code>, <code>targen</code>, and <code>colprof</code>. Their executable permissions are checked again immediately before the app is installed.</p>
+<h2>If ArgyllCMS is missing</h2>
+<p>In Terminal, run <code>brew install argyll-cms</code> as your normal user, then reopen this installer. Homebrew must already be installed to use that command.</p>
+<h2>After installation</h2>
+<p>Open <b>Applications → Argyll Studio</b>, connect your instrument, and click <b>Refresh devices</b>. Use Settings to choose a different ArgyllCMS folder if needed.</p>
+<p>The installer checks dependencies and installs the app. Monitor measurements, calibration, and profile installation are started from inside Argyll Studio.</p>
+<p>This is a local development package, without a Developer ID Installer signature or Apple notarization.</p>
+</body></html>

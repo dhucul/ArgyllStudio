@@ -1,0 +1,8 @@
+.build/
+.build-cache/
+.build-config/
+.build-security/
+.DS_Store
+__pycache__/
+dist/
+*.xcodeproj/
