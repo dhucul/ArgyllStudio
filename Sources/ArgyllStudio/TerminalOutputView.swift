@@ -40,6 +40,40 @@ final class TerminalTextView: NSTextView {
     }
 }
 
+final class TerminalScrollView: NSScrollView {
+    var followsOutput = false {
+        didSet { if followsOutput { scrollToLatestOutput() } }
+    }
+    private var followScrollScheduled = false
+
+    func scrollToLatestOutput() {
+        guard followsOutput, !followScrollScheduled else { return }
+        followScrollScheduled = true
+        // SwiftUI and AppKit must finish updating the text and console size first.
+        // Coalesce a burst of output into one scroll using the latest text.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            defer { self.followScrollScheduled = false }
+            guard self.followsOutput, let view = self.documentView as? TerminalTextView,
+                  let container = view.textContainer else { return }
+            self.layoutSubtreeIfNeeded()
+            view.minSize = self.contentSize
+            view.layoutManager?.ensureLayout(for: container)
+            view.layoutSubtreeIfNeeded()
+            view.scrollToEndOfDocument(nil)
+            // A long output line must not hide the beginning of the next prompt.
+            self.contentView.scroll(to: NSPoint(x: 0, y: self.contentView.bounds.origin.y))
+            self.reflectScrolledClipView(self.contentView)
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let resized = frame.size != newSize
+        super.setFrameSize(newSize)
+        if resized { scrollToLatestOutput() }
+    }
+}
+
 struct TerminalOutputView: NSViewRepresentable {
     var text: String
     var follow: Bool
@@ -60,8 +94,8 @@ struct TerminalOutputView: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+    func makeNSView(context: Context) -> TerminalScrollView {
+        let scroll = TerminalScrollView()
         scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true; scroll.drawsBackground = true
         let view = TerminalTextView(frame: .zero)
@@ -92,12 +126,11 @@ struct TerminalOutputView: NSViewRepresentable {
         return scroll
     }
 
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
+    func updateNSView(_ scroll: TerminalScrollView, context: Context) {
         guard let view = scroll.documentView as? TerminalTextView else { return }
         let display = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         if view.string != display {
             view.string = display
-            if follow { view.scrollToEndOfDocument(nil) }
         }
         let starting = running && !context.coordinator.running
         view.capturesInput = running; view.inputHandler = onInput
@@ -111,12 +144,14 @@ struct TerminalOutputView: NSViewRepresentable {
                     guard let view, view.capturesInput, let window = view.window else { return }
                     if !starting, let editor = window.firstResponder as? NSTextView, editor.isEditable { return }
                     window.makeFirstResponder(view)
+                    (view.enclosingScrollView as? TerminalScrollView)?.scrollToLatestOutput()
                 }
             }
         }
+        scroll.followsOutput = follow
     }
 
-    static func dismantleNSView(_ view: NSScrollView, coordinator: Coordinator) {
+    static func dismantleNSView(_ view: TerminalScrollView, coordinator: Coordinator) {
         if let monitor = coordinator.monitor { NSEvent.removeMonitor(monitor); coordinator.monitor = nil }
     }
 }

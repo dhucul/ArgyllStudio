@@ -110,11 +110,12 @@ struct ConsoleView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "terminal").foregroundStyle(Palette.accent)
-                Text(model.currentTitle).font(.system(size: 12, weight: .medium))
+                Text(model.currentTitle).font(.system(size: 12, weight: .medium)).lineLimit(1)
                 if model.running { ProgressView().controlSize(.mini) }
                 if let progress = model.patchProgress { ProgressView(value: progress).frame(width: 90); Text("\(Int(progress * 100))%").font(.system(size: 10, design: .monospaced)) }
                 Spacer()
                 Toggle("Follow output", isOn: $follow).toggleStyle(.checkbox).font(.system(size: 10))
+                    .help("Keep the latest output and prompts visible. Turn off to read earlier output; turn on to jump back to the latest output.")
                 Button("Clear output") { model.clearOutput() }.buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(Palette.secondary)
                     .help("Clear displayed text. The full session log, command state, and readings are retained.")
                 Button("Export log") { model.exportLog() }.buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(Palette.secondary)
@@ -122,22 +123,22 @@ struct ConsoleView: View {
                 Button { model.showConsole = false } label: { Image(systemName: "xmark").font(.system(size: 10)) }.buttonStyle(.plain)
             }.padding(.horizontal, 20).padding(.vertical, 10)
             if model.correctionSession {
-                HStack(spacing: 9) {
-                    Text("ccxxmake menu").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.secondary)
-                    Button("1 · Select instrument") { model.sendCorrectionChoice(1) }.disabled(!model.correctionMenuReady)
-                    Button("2 · Measure patches") { model.sendCorrectionChoice(2) }.disabled(!model.correctionMenuReady)
-                    Button("3 · Save correction") { model.sendCorrectionChoice(3) }.disabled(!model.correctionMenuReady || !model.correctionCanSave)
-                    Button("4 · Finish / Exit") { model.sendCorrectionChoice(4) }.disabled(!model.correctionMenuReady)
-                    Spacer(minLength: 0)
-                }.buttonStyle(SmallButton()).padding(.horizontal, 16).padding(.bottom, 9)
-                    .help("These send single menu keys, without Return. They are enabled only at ccxxmake's main menu; follow calibration prompts using Continue.")
+                ScrollView {
+                    CorrectionSessionControls(model: model).frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18).padding(.bottom, 10)
+                }.frame(height: !model.correctionInstrumentChoices.isEmpty ? 175 : model.correctionSaved ? 165 : 120)
+            } else if !model.running && model.correctionSaved {
+                SavedCorrectionLocationView(model: model, compact: true)
+                    .padding(.horizontal, 18).padding(.bottom, 10)
             }
             TerminalOutputView(text: model.log, follow: follow, running: model.running, waitingForInput: model.waitingForInput,
                                focusRequest: model.inputFocusRequest, onInput: model.send)
             if model.running {
                 HStack(spacing: 8) {
                     if model.waitingForInput { Image(systemName: "hand.tap").foregroundStyle(Palette.accent).help("Argyll is waiting. Press a key or use Continue. Esc or Q may abort as described in the prompt.") }
-                    Button("Continue (Space)") { model.send(" ") }.buttonStyle(SmallButton()).help("Send one Space character, without a newline.")
+                    Button("Continue (Space)") { model.send(" ") }.buttonStyle(SmallButton())
+                        .disabled(model.correctionMenuReady || !model.correctionInstrumentChoices.isEmpty)
+                        .help("Answer calibration and placement prompts. At the correction menu, choose an action or a meter above.")
                     Button("Return") { model.send("\n") }.buttonStyle(SmallButton()).help("Send a newline, like pressing Return in Terminal.")
                     Button("Esc") { model.send("\u{1b}") }.buttonStyle(SmallButton()).help("Send Escape. Follow the current Argyll prompt for its effect.")
                     TextField("Text or menu choice", text: $model.input).textFieldStyle(.roundedBorder).font(.system(size: 11, design: .monospaced)).onSubmit { model.sendInput() }
@@ -150,7 +151,7 @@ struct ConsoleView: View {
                     } label: { Image(systemName: "keyboard") }.fixedSize().help("Additional terminal keys. Click the output area to send keys directly.")
                     Button("Stop") { model.stop() }.buttonStyle(SmallButton()).foregroundStyle(.red.opacity(0.9)).help("Stop the current process and cancel remaining workflow steps.")
                 }.padding(.horizontal, 15).padding(.vertical, 9)
-                Text(model.waitingForInput ? "Waiting for input · press any key outside text fields, or click Continue. Read the prompt before using Esc or Q." : "Click the output area to send keyboard input directly. ⌘C copies selected output; text fields keep normal editing.")
+                Text(model.correctionMenuReady ? "Choose Select meter, Measure patches, Save correction or Finish / Exit above." : !model.correctionInstrumentChoices.isEmpty ? "Choose a meter above. The app sends its device number without Return." : model.waitingForInput ? "Waiting for input · press any key outside text fields, or click Continue. Read the prompt before using Esc or Q." : "Click the output area to send keyboard input directly. ⌘C copies selected output; text fields keep normal editing.")
                     .font(.system(size: 10)).foregroundStyle(Palette.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.bottom, 8)
             }
         }.background(Palette.sidebar).overlay(alignment: .top) { Rectangle().fill(Palette.line).frame(height: 1) }

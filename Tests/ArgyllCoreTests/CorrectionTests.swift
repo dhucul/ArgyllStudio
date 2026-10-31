@@ -161,4 +161,33 @@ final class CorrectionTests: XCTestCase {
         XCTAssertTrue(OutputParser.awaitingInput(in: "Not saved yet, are you sure ? (y/n):"))
         XCTAssertTrue(Command(.ccxxmake, ["-??"], title: "Help").isHelpRequest)
     }
+
+    func testCorrectionProgressRequiresExplicitReadingsAndUsesTheCurrentInstrumentMenu() {
+        let first = """
+        1) Select an instrument, Currently 2 ( 'usb49: (X-Rite i1 Pro 3)')
+        Calibration complete
+        patch 19 of 19
+        """
+        XCTAssertFalse(CorrectionProgress(output: first).referenceMeasured)
+        let reference = first + "\n[Got spectrometer readings]\n"
+        XCTAssertTrue(CorrectionProgress(output: reference).referenceMeasured)
+        XCTAssertFalse(CorrectionProgress(output: reference).colorimeterMeasured)
+        let choose = reference + """
+        '1'
+            1 = 'hid33: (X-Rite i1 DisplayPro, ColorMunki Display)'
+            2 = 'usb49: (X-Rite i1 Pro 3)'
+            3 = 'unavailable instrument' !! Disabled - no firmware !!
+        Select device 1 - 3:
+        """
+        let progress = CorrectionProgress(output: choose.replacingOccurrences(of: "\n", with: "\r\n"))
+        XCTAssertEqual(progress.selectedInstrument?.id, 2)
+        XCTAssertEqual(progress.instrumentChoices.map(\.id), [1, 2])
+        XCTAssertTrue(progress.instrumentChoices[0].name.contains("i1 DisplayPro"))
+        let placement = choose + "\nPlace instrument on test window.\nHit Esc or Q to give up, any other key to continue:"
+        XCTAssertTrue(CorrectionProgress(output: placement).instrumentChoices.isEmpty)
+        let both = placement + "\n[Got colorimeter readings]\n1) Select an instrument, Currently 1 ( 'hid33: (X-Rite i1 DisplayPro, ColorMunki Display)')\n"
+        XCTAssertTrue(CorrectionProgress(output: both).referenceMeasured)
+        XCTAssertTrue(CorrectionProgress(output: both).colorimeterMeasured)
+        XCTAssertEqual(CorrectionProgress(output: both).selectedInstrument?.id, 1)
+    }
 }

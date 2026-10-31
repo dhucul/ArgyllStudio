@@ -10,20 +10,31 @@ struct StudioView: View {
             Rectangle().fill(Palette.line).frame(width: 1)
             VStack(spacing: 0) {
                 header
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        switch model.page {
-                        case .calibration: CalibrationView(model: model)
-                        case .measure: MeasurementView(model: model)
-                        case .corrections: CorrectionsView(model: model)
-                        case .profiles: ProfilesView(model: model)
-                        case .advanced: ExpertView(model: model)
-                        case .settings: SettingsView(model: model)
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 22) {
+                            switch model.page {
+                            case .calibration: CalibrationView(model: model)
+                            case .measure: MeasurementView(model: model)
+                            case .corrections: CorrectionsView(model: model)
+                            case .profiles: ProfilesView(model: model)
+                            case .advanced: ExpertView(model: model)
+                            case .settings: SettingsView(model: model)
+                            }
                         }
-                    }.padding(30).frame(maxWidth: 1200)
-                        .frame(maxWidth: .infinity)
+                        .id("workspace-page-top").padding(30).frame(maxWidth: 1200)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .onChange(of: model.savedCorrectionURL) { _, url in
+                        if url != nil && model.page == .corrections { scroll.scrollTo("workspace-page-top", anchor: .top) }
+                    }
+                    .onChange(of: model.correctionSession) { wasActive, isActive in
+                        if wasActive && !isActive && model.status == "Complete" && model.page == .corrections {
+                            scroll.scrollTo("workspace-page-top", anchor: .top)
+                        }
+                    }
                 }
-                if model.showConsole { ConsoleView(model: model).frame(height: model.correctionSession ? 290 : 245) }
+                if model.showConsole { ConsoleView(model: model).frame(height: model.correctionSession ? 400 : 245) }
                 footer
             }
         }

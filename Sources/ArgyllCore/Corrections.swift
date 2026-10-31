@@ -172,6 +172,35 @@ public struct CorrectionDocument {
     }
 }
 
+/// Read only ccxxmake's explicit completion markers, never patch counts or calibration messages.
+public struct CorrectionProgress: Equatable {
+    public let referenceMeasured: Bool
+    public let colorimeterMeasured: Bool
+    public let selectedInstrument: DeviceChoice?
+    public let instrumentChoices: [DeviceChoice]
+
+    public init(output: String = "") {
+        referenceMeasured = output.contains("[Got spectrometer readings]")
+        colorimeterMeasured = output.contains("[Got colorimeter readings]")
+        let lines = output.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        selectedInstrument = lines.reversed().compactMap { line -> DeviceChoice? in
+            guard let match = TextMatch.groups(#"^1\) Select an instrument, Currently (\d+) \(\s*'(.+)'\s*\)$"#, in: line),
+                  let id = Int(match[0]) else { return nil }
+            return DeviceChoice(id: id, name: match[1])
+        }.first
+        var choices: [DeviceChoice] = []
+        if let last = lines.last, TextMatch.first(#"^Select device 1 - (\d+):$"#, in: last) != nil {
+            for line in lines.dropLast().reversed() {
+                guard let match = TextMatch.groups(#"^(\d+)\s*=\s*'(.+)'(.*)$"#, in: line), let id = Int(match[0]) else { break }
+                // ccxxmake's instrument menu consumes one character, without Return.
+                if (1...9).contains(id), !match[2].contains("Disabled") { choices.append(DeviceChoice(id: id, name: match[1])) }
+            }
+        }
+        instrumentChoices = choices.reversed()
+    }
+}
+
 public enum CorrectionMenu {
     public static func isReady(in output: String) -> Bool {
         let lines = output.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: .newlines)
@@ -182,6 +211,7 @@ public enum CorrectionMenu {
     public static func canSave(in output: String) -> Bool {
         guard isReady(in: output) else { return false }
         return output.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
             .last(where: { $0.hasPrefix("3) ") }).map { !$0.contains("[") } ?? false
     }
 }

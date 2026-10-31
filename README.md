@@ -25,7 +25,7 @@ Build the native `.pkg` installer with:
 bash scripts/build-installer.sh
 ```
 
-This rebuilds the app and creates `dist/ArgyllStudio-1.3.1-arm64.pkg` on Apple Silicon (the filename uses the app version and actual executable architecture). Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. It asks you to close Argyll Studio before updating it and does not relocate a source build from your GitHub folder.
+This rebuilds the app and creates `dist/ArgyllStudio-1.3.6-arm64.pkg` on Apple Silicon (the filename uses the app version and actual executable architecture). Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. It asks you to close Argyll Studio before updating it and does not relocate a source build from your GitHub folder.
 
 The installer checks for an existing, complete ArgyllCMS monitor installation before allowing installation. It recognises Homebrew at `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/homebrew/opt/argyll-cms/bin`, and `/usr/local/opt/argyll-cms/bin`. All six required tools must be in the same folder: `dispcal`, `dispread`, `dispwin`, `spotread`, `targen`, and `colprof`. A preinstall script checks that the files are executable immediately before copying the app. It follows Homebrew symlinks, rejects broken links and incomplete installations, and does not run Homebrew or its tools as root.
 
@@ -69,6 +69,16 @@ Version 1.2 adds **Apple CMF 2026** and **Custom CMF** import slots. Actual Appl
 Version 1.3 adds a **Corrections** section for creating CCSS/CCMX files with `ccxxmake`, interactively or from existing `.ti3` measurements. CCSS needs your reference spectrometer; CCMX also needs the target colorimeter. A file reader displays metadata, CCMX matrices, CCSS spectral summaries and the full file text. Created files are validated and opened after completion; applying one through `-X` is an explicit action. The console supplies guarded 1–4 menu buttons and retains ordinary key input at calibration prompts. The creation feature requires `ccxxmake` in the selected engine folder. Complete options and workflows are in the bundled guide.
 
 Version 1.3.1 fixes custom observer conversion in Argyll 3.5.0, accepts XYZ-only CCMX references with the standard observer, and adds a refresh-mode setting for existing files with missing metadata. Numerical integration tests check all three cases with synthetic data when `ccxxmake` and `spec2cie` are installed; these tests do not use instruments.
+
+Version 1.3.2 guides CCMX creation explicitly: **i1Pro3 Plus reference readings first → i1Display Pro colorimeter readings second → Save correction → Finish / Exit**. The guide stays visible beside the console, shows completed readings and the selected meter, and explains why Save is unavailable until both sets exist. Instrument-selection prompts offer meter-name buttons. CCSS has its own one-meter instructions. Saving a correction is separate from creating an ICC monitor profile in Calibration; select the corrected colorimeter when using the CCMX there.
+
+Version 1.3.3 fixes completion tracking when menu choices are entered with Return or Send line, including clearing the saved status when patches are measured again. Changing the correction type or source clears the previous session's completion marks while retaining the inspected file and active correction.
+
+Version 1.3.4 puts **Last saved correction** at the top of Corrections with the full file path, **Show in Finder**, **Copy path**, **Save a copy…**, and **Use this correction**. Saving immediately shows the location beside the live controls; finishing returns to the result and keeps its location visible in the console. The last saved location survives relaunches, including corrections created by earlier versions. **Save a copy…** lets you choose a more convenient folder and retains the original measurement-session file.
+
+Version 1.3.5 restores the location and file actions immediately when a recovered correction replaces a missing saved file, without needing an app restart. Copy destinations are appended to the completed session's on-disk log, so Export log and Clear output preserve that history too.
+
+Version 1.3.6 keeps the console in its normal chronological order and follows the latest output after text layout, prompt focus and window resizing settle. Re-enabling **Follow output** immediately jumps to the latest text, and new prompts return to the left edge after long output lines. Turn Follow output off to read earlier output without being moved.
 
 An i1Pro3 Plus is a spectrometer; normally leave colorimeter corrections empty. Argyll handles instrument reference calibration and requests it when needed. The app does not silently skip this step.
 

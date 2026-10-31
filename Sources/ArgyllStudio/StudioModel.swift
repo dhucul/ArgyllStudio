@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ArgyllCore
+import UniformTypeIdentifiers
 
 enum Page: String, CaseIterable, Identifiable {
     case calibration = "Calibration", measure = "White point", corrections = "Corrections", profiles = "Profiles", advanced = "Command lab", settings = "Settings"
@@ -28,12 +29,23 @@ struct ProfileFile: Identifiable {
 final class StudioModel: ObservableObject {
     @Published var page: Page = .calibration
     @Published var settings = CalibrationSettings() { didSet { persist() } }
-    @Published var correctionSettings = CorrectionSettings() { didSet { persist() } }
+    @Published var correctionSettings = CorrectionSettings() {
+        didSet {
+            if !correctionSession, oldValue.kind != correctionSettings.kind || oldValue.source != correctionSettings.source {
+                resetCorrectionProgress()
+            }
+            persist()
+        }
+    }
     @Published private(set) var correctionDocument: CorrectionDocument?
     @Published private(set) var inspectedCorrectionURL: URL?
+    @Published private(set) var savedCorrectionURL: URL?
     @Published private(set) var correctionSession = false
     @Published private(set) var correctionMenuReady = false
     @Published private(set) var correctionCanSave = false
+    @Published private(set) var correctionProgress = CorrectionProgress()
+    @Published private(set) var correctionInstrumentChoices: [DeviceChoice] = []
+    @Published private(set) var correctionSaved = false
     @Published var binaryPath = "/opt/homebrew/bin" { didSet { persist() } }
     @Published var outputPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/ArgyllStudio").path { didSet { persist() } }
     @Published var discovery = Discovery(help: "")
@@ -90,6 +102,7 @@ final class StudioModel: ObservableObject {
     private var sessionFailure: String?
     private var importedProfileURLs: [URL] = []
     private var pendingCorrectionURL: URL?
+    private var correctionSaveRequested = false
     private let defaults: UserDefaults
     private var ready = false
 
@@ -105,6 +118,8 @@ final class StudioModel: ObservableObject {
         if let data = defaults.data(forKey: "whiteReadings"), let saved = try? JSONDecoder().decode([WhiteReading].self, from: data) { readings = saved; latestReading = saved.last }
         importedProfileURLs = (defaults.stringArray(forKey: "importedProfiles") ?? []).map { URL(fileURLWithPath: $0).standardizedFileURL }
         ready = true
+        // Restore a valid saved copy before loading the independently inspected file.
+        savedCorrectionURL = validatedCorrectionURL(defaults.string(forKey: "lastSavedCorrectionPath"))
         let correctionPath = defaults.string(forKey: "lastCorrectionPath") ?? settings.correction
         if !correctionPath.isEmpty { try? loadCorrection(URL(fileURLWithPath: correctionPath)) }
         refreshProfiles()
@@ -170,6 +185,58 @@ final class StudioModel: ObservableObject {
     func sendCorrectionChoice(_ choice: Int) {
         guard correctionSession, correctionMenuReady, (1...4).contains(choice), choice != 3 || correctionCanSave else { return }
         send(String(choice))
+    }
+
+    func selectCorrectionInstrument(_ instrument: DeviceChoice) {
+        guard correctionSession, correctionInstrumentChoices.contains(instrument) else { return }
+        send(String(instrument.id))
+    }
+
+    private func resetCorrectionProgress() {
+        correctionMenuReady = false; correctionCanSave = false
+        correctionProgress = CorrectionProgress(); correctionInstrumentChoices = []
+        correctionSaved = false; correctionSaveRequested = false
+    }
+
+    var correctionNextInstruction: String {
+        if correctionSaved { return "Correction saved. Choose Finish / Exit to finish and open the checked file." }
+        if correctionSettings.kind == .ccss {
+            return correctionCanSave ? "Reference readings complete. Choose Save correction, then Finish / Exit. No second meter is needed."
+                : "Use the i1Pro3 Plus reference spectrometer. Select that meter, then choose Measure patches. No colorimeter is needed to create a CCSS."
+        }
+        if correctionCanSave || (correctionProgress.referenceMeasured && correctionProgress.colorimeterMeasured) {
+            return "Both meters have finished. Choose Save correction, then Finish / Exit."
+        }
+        if correctionProgress.referenceMeasured {
+            return "i1Pro3 Plus readings complete. Next: select the i1Display Pro (target colorimeter), then choose Measure patches. Save stays unavailable until this second set is complete."
+        }
+        if correctionProgress.colorimeterMeasured {
+            return "Colorimeter readings complete. The reference readings are still missing: select the i1Pro3 Plus, then choose Measure patches."
+        }
+        return "First use the i1Pro3 Plus reference spectrometer: select that meter, then choose Measure patches. After it finishes, switch to the i1Display Pro and measure the same patches."
+    }
+
+    var visibleSavedCorrectionURL: URL? {
+        correctionSession && !correctionSaved ? nil : savedCorrectionURL
+    }
+
+    private func validatedCorrectionURL(_ path: String?) -> URL? {
+        guard let path, !path.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        guard let document = try? CorrectionDocument(url: url),
+              document.kind.fileExtension == url.pathExtension.lowercased() else { return nil }
+        return url
+    }
+
+    private func updateSavedCorrectionLocation(_ url: URL) {
+        let savedURL = url.standardizedFileURL
+        savedCorrectionURL = savedURL
+        defaults.set(savedURL.path, forKey: "lastSavedCorrectionPath")
+    }
+
+    private func recordSavedCorrection(_ url: URL) {
+        updateSavedCorrectionLocation(url)
+        appendLog("\n[Saved correction: \(url.standardizedFileURL.path)]\n")
     }
 
     func showCorrectionHelp() {
@@ -306,7 +373,7 @@ final class StudioModel: ObservableObject {
         queue = plan; stageIndex = 0; stageCount = plan.count
         cancelled = false; sessionFailure = nil; running = true; whiteSession = white
         pendingCorrectionURL = correctionOutput; correctionSession = correctionOutput != nil
-        correctionMenuReady = false; correctionCanSave = false
+        resetCorrectionProgress()
         if white {
             activeObserver = CIEObserver.commandValue(settings.observer)
             activeObserverName = settings.observerLabel
@@ -364,8 +431,15 @@ final class StudioModel: ObservableObject {
                     }
                     let missing = command.expectedFiles.filter { !FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }
                     if !missing.isEmpty {
+                        let message: String
+                        if self.correctionSession, self.correctionSettings.source == .instrument {
+                            let readings = self.correctionSettings.kind == .ccmx ? "the i1Pro3 Plus first and the i1Display Pro second" : "the i1Pro3 Plus"
+                            message = "No correction was saved. In one creation session, measure with \(readings), choose Save correction, then Finish / Exit. This session has ended; start a new creation session and repeat the readings."
+                        } else {
+                            message = "The command finished but did not create: \(missing.joined(separator: ", ")). If output filenames were overridden, use Command lab."
+                        }
                         self.queue = []; self.finish(success: false)
-                        self.error = "The command finished but did not create: \(missing.joined(separator: ", ")). If output filenames were overridden, use Command lab."
+                        self.error = message
                         return
                     }
                     if command.expectedFiles.contains("monitor.icc") { self.lastProfile = directory.appendingPathComponent("monitor.icc") }
@@ -381,6 +455,17 @@ final class StudioModel: ObservableObject {
         waitingForInput = OutputParser.awaitingInput(in: String(commandOutput.suffix(2000)))
         correctionMenuReady = correctionSession && CorrectionMenu.isReady(in: String(commandOutput.suffix(4000)))
         correctionCanSave = correctionSession && CorrectionMenu.canSave(in: String(commandOutput.suffix(4000)))
+        if correctionSession {
+            correctionProgress = CorrectionProgress(output: commandOutput)
+            correctionInstrumentChoices = correctionProgress.instrumentChoices
+            if correctionMenuReady, correctionSaveRequested {
+                if let url = pendingCorrectionURL, (try? CorrectionDocument(url: url)) != nil {
+                    correctionSaved = true
+                    recordSavedCorrection(url)
+                }
+                correctionSaveRequested = false
+            }
+        }
         if waitingForInput && !wasWaiting { inputFocusRequest += 1 }
         patchProgress = OutputParser.progress(in: String(commandOutput.suffix(4000)))
         guard whiteSession, activeMeasurementMode == .spot, !cancelled, sessionFailure == nil, whiteReadoutNotice == nil,
@@ -421,16 +506,20 @@ final class StudioModel: ObservableObject {
         if let token = awakeToken { ProcessInfo.processInfo.endActivity(token); awakeToken = nil }
         running = false; whiteSession = false; waitingForInput = false
         correctionSession = false; correctionMenuReady = false; correctionCanSave = false
+        correctionInstrumentChoices = []
         var succeeded = success
+        var correctionCompleted = false
         if success, !cancelled, let url = pendingCorrectionURL {
             do {
                 try loadCorrection(url)
-                notice = "\(correctionDocument?.kind.rawValue ?? "Correction") file created · choose Use for measurements to apply it"
+                if !correctionSaved || savedCorrectionURL != url.standardizedFileURL { recordSavedCorrection(url) }
+                correctionSaved = true; correctionCompleted = true; page = .corrections
+                notice = "\(correctionDocument?.kind.rawValue ?? "Correction") saved to \(url.path)"
             } catch { succeeded = false; self.error = "The correction output could not be validated: " + error.localizedDescription }
         }
         pendingCorrectionURL = nil
         status = sessionFailure != nil ? "Failed" : cancelled ? "Stopped" : succeeded ? "Complete" : "Failed"
-        currentTitle = status == "Failed" ? "Session needs attention" : cancelled ? "Session stopped" : notice ?? "Session complete"
+        currentTitle = status == "Failed" ? "Session needs attention" : cancelled ? "Session stopped" : correctionCompleted ? "Correction saved" : notice ?? "Session complete"
         try? logHandle?.close(); logHandle = nil
         refreshProfiles()
     }
@@ -445,7 +534,15 @@ final class StudioModel: ObservableObject {
 
     func send(_ value: String) {
         guard !cancelled, sessionFailure == nil else { return }
+        if correctionSession, correctionMenuReady {
+            // Send line/Return appends line endings; preserve the terminal bytes
+            // while tracking the same single menu action as the named buttons.
+            let choice = value.trimmingCharacters(in: .newlines)
+            if choice == "3", correctionCanSave { correctionSaveRequested = true }
+            if choice == "2" { correctionSaved = false }
+        }
         runner.send(value); waitingForInput = false; correctionMenuReady = false; correctionCanSave = false
+        correctionInstrumentChoices = []
     }
     func sendInput() { send(input + "\n"); input = "" }
     func clearOutput() { log = "" }
@@ -455,7 +552,19 @@ final class StudioModel: ObservableObject {
     }
     func appendLog(_ value: String) {
         // Bound the live view; the complete output is also streamed into the session file.
-        if let data = value.data(using: .utf8) { try? logHandle?.write(contentsOf: data) }
+        if let data = value.data(using: .utf8) {
+            if let handle = logHandle {
+                try? handle.write(contentsOf: data)
+            } else if !running, let url = sessionLogURL {
+                // Copy/export actions can add entries after finish() closes the session handle.
+                do {
+                    let handle = try FileHandle(forWritingTo: url)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: data)
+                } catch { /* Keep the live console available if the log is no longer writable. */ }
+            }
+        }
         log += value
         if log.count > 300000 { log = String(log.suffix(250000)) }
     }
@@ -507,12 +616,52 @@ final class StudioModel: ObservableObject {
         guard document.kind.fileExtension == url.pathExtension.lowercased() else { throw ArgumentError.invalid("The correction filename extension does not match its CCMX/CCSS contents.") }
         correctionDocument = document; inspectedCorrectionURL = url.standardizedFileURL
         defaults.set(url.standardizedFileURL.path, forKey: "lastCorrectionPath")
+        if validatedCorrectionURL(savedCorrectionURL?.path) == nil {
+            updateSavedCorrectionLocation(url)
+        }
         if apply { settings.correction = url.standardizedFileURL.path }
     }
 
     func useInspectedCorrection() {
         guard let url = inspectedCorrectionURL, !running, !detecting else { return }
         do { try loadCorrection(url, apply: true) } catch { self.error = error.localizedDescription }
+    }
+
+    func useSavedCorrection() {
+        guard let url = savedCorrectionURL, !running, !detecting else { return }
+        do { try loadCorrection(url, apply: true) } catch { self.error = error.localizedDescription }
+    }
+
+    func copySavedCorrectionPath() {
+        guard let url = savedCorrectionURL else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.path, forType: .string)
+    }
+
+    func saveCorrectionCopy() {
+        guard let source = savedCorrectionURL, !running, !detecting else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = source.lastPathComponent
+        panel.allowedContentTypes = [UTType(filenameExtension: source.pathExtension) ?? .data]
+        panel.allowsOtherFileTypes = false
+        panel.message = "Save a copy of your correction in a folder you can find easily."
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do { try saveCorrectionCopy(to: destination) } catch { self.error = error.localizedDescription }
+    }
+
+    func saveCorrectionCopy(to destination: URL) throws {
+        guard let source = savedCorrectionURL, !running, !detecting else {
+            throw ArgumentError.invalid("Finish creation before saving a copy of the correction.")
+        }
+        let document = try CorrectionDocument(url: source)
+        guard destination.pathExtension.lowercased() == document.kind.fileExtension else {
+            throw ArgumentError.invalid("Save this correction with the .\(document.kind.fileExtension) extension.")
+        }
+        if source.standardizedFileURL != destination.standardizedFileURL {
+            try Data(contentsOf: source).write(to: destination, options: .atomic)
+        }
+        recordSavedCorrection(destination)
+        notice = "Correction copy saved to \(destination.path)"
     }
 
     func chooseCorrectionInput(reference: Bool) {

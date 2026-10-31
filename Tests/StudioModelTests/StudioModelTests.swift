@@ -38,6 +38,10 @@ final class StudioModelTests: XCTestCase {
         try await waitUntil { !fixture.model.running }
         XCTAssertEqual(fixture.model.status, "Complete"); XCTAssertNil(fixture.model.error)
         XCTAssertEqual(fixture.model.correctionDocument?.kind, .ccss)
+        let savedURL = try XCTUnwrap(fixture.model.savedCorrectionURL)
+        XCTAssertEqual(savedURL, fixture.model.inspectedCorrectionURL)
+        XCTAssertTrue(fixture.model.notice?.contains(savedURL.path) == true)
+        XCTAssertTrue(fixture.model.completeSessionLog.contains("[Saved correction: \(savedURL.path)]"))
         XCTAssertTrue(fixture.model.log.contains("-f|reference.ti3"))
         XCTAssertTrue(fixture.model.settings.correction.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.model.currentDirectory!.appendingPathComponent("commands.txt").path))
@@ -46,6 +50,9 @@ final class StudioModelTests: XCTestCase {
         let restored = StudioModel(defaults: fixture.defaults)
         XCTAssertEqual(restored.correctionDocument?.kind, .ccss)
         XCTAssertEqual(restored.correctionSettings.name, "My correction")
+        XCTAssertEqual(restored.savedCorrectionURL, savedURL)
+        fixture.defaults.removeObject(forKey: "lastSavedCorrectionPath")
+        XCTAssertEqual(StudioModel(defaults: fixture.defaults).savedCorrectionURL, savedURL, "Recover the location saved by earlier app versions")
     }
 
     @MainActor
@@ -60,6 +67,7 @@ final class StudioModelTests: XCTestCase {
             XCTAssertEqual(fixture.model.status, "Failed")
             XCTAssertNotNil(fixture.model.error); XCTAssertNil(fixture.model.correctionDocument)
             XCTAssertFalse(fixture.model.correctionSession)
+            XCTAssertNil(fixture.model.savedCorrectionURL)
         }
     }
 
@@ -107,6 +115,260 @@ final class StudioModelTests: XCTestCase {
     }
 
     @MainActor
+    func testCCMXGuidesTheHandoffFromReferenceToColorimeterThenSaveAndExit() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        fixture.model.available = [.ccxxmake]
+        fixture.model.correctionSettings.kind = .ccmx
+        let matrix = """
+        CCMX
+        DESCRIPTOR "Synthetic CCMX workflow fixture"
+        NUMBER_OF_FIELDS 3
+        BEGIN_DATA_FORMAT
+        XYZ_X XYZ_Y XYZ_Z
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 3
+        BEGIN_DATA
+        1 0 0
+        0 1 0
+        0 0 1
+        END_DATA
+        """
+        let script = """
+        import os,sys,tty,pathlib
+        tty.setraw(0)
+        def menu(reference=False,target=False,device=2):
+            if reference: print('[Got spectrometer readings]',flush=True)
+            if target: print('[Got colorimeter readings]',flush=True)
+            print('Press 1 .. 4:',flush=True)
+            name='usb49: (X-Rite i1 Pro 3)' if device==2 else 'hid33: (X-Rite i1 DisplayPro, ColorMunki Display)'
+            print("1) Select an instrument, Currently %d ( '%s')"%(device,name),flush=True)
+            print('2) Measure test patches with current instrument',flush=True)
+            print('3) Compute Colorimeter Correction Matrix & save it' if reference and target else '3) [ Compute Colorimeter Correction Matrix & save it ]',flush=True)
+            print('4) Exit',flush=True)
+        menu()
+        assert os.read(0,1)==b'2'
+        print('Place the instrument on its reflective white reference, then hit any key to continue:',flush=True)
+        assert os.read(0,1)==b' '
+        print('patch 19 of 19',flush=True)
+        menu(reference=True)
+        assert os.read(0,1)==b'1'
+        print("    1 = 'hid33: (X-Rite i1 DisplayPro, ColorMunki Display)'",flush=True)
+        print("    2 = 'usb49: (X-Rite i1 Pro 3)'",flush=True)
+        print('Select device 1 - 2:',flush=True)
+        assert os.read(0,1)==b'1'
+        menu(reference=True,device=1)
+        assert os.read(0,1)==b'2'
+        print('Place instrument on test window. Hit any key to continue:',flush=True)
+        assert os.read(0,1)==b' '
+        menu(reference=True,target=True,device=1)
+        assert os.read(0,1)==b'3'
+        pathlib.Path(sys.argv[-1]).write_text(\(String(reflecting: matrix)))
+        menu(reference=True,target=True,device=1)
+        assert os.read(0,1)==b'4'
+        """
+        try fixture.executable("ccxxmake", script)
+        fixture.model.startCorrection()
+        try await waitUntil { fixture.model.correctionMenuReady }
+        XCTAssertTrue(fixture.model.correctionNextInstruction.contains("First use the i1Pro3 Plus"))
+        fixture.model.sendCorrectionChoice(2)
+        try await waitUntil { fixture.model.waitingForInput }
+        fixture.model.send(" ")
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionProgress.referenceMeasured }
+        XCTAssertFalse(fixture.model.correctionCanSave)
+        XCTAssertFalse(fixture.model.correctionProgress.colorimeterMeasured)
+        XCTAssertTrue(fixture.model.correctionNextInstruction.contains("select the i1Display Pro"))
+        fixture.model.sendCorrectionChoice(3) // Save must wait for the second meter.
+        fixture.model.clearOutput()
+        XCTAssertTrue(fixture.model.correctionProgress.referenceMeasured)
+        fixture.model.sendCorrectionChoice(1)
+        try await waitUntil { !fixture.model.correctionInstrumentChoices.isEmpty }
+        let colorimeter = try XCTUnwrap(fixture.model.correctionInstrumentChoices.first { $0.id == 1 })
+        fixture.model.selectCorrectionInstrument(colorimeter)
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionProgress.selectedInstrument?.id == 1 }
+        fixture.model.sendCorrectionChoice(2)
+        try await waitUntil { fixture.model.waitingForInput }
+        fixture.model.selectCorrectionInstrument(colorimeter) // A stale device button must not answer the placement prompt.
+        fixture.model.send(" ")
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionCanSave }
+        XCTAssertTrue(fixture.model.correctionProgress.colorimeterMeasured)
+        XCTAssertTrue(fixture.model.correctionNextInstruction.contains("Both meters have finished"))
+        fixture.model.sendCorrectionChoice(3)
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionSaved }
+        XCTAssertTrue(fixture.model.correctionNextInstruction.contains("Choose Finish / Exit"))
+        let savedURL = try XCTUnwrap(fixture.model.savedCorrectionURL)
+        XCTAssertEqual(savedURL, fixture.model.currentDirectory?.appendingPathComponent("display-correction.ccmx"))
+        XCTAssertEqual(fixture.model.visibleSavedCorrectionURL, savedURL, "Show the location immediately after Save, before Exit")
+        fixture.model.sendCorrectionChoice(4)
+        try await waitUntil { !fixture.model.running }
+        XCTAssertEqual(fixture.model.status, "Complete")
+        XCTAssertEqual(fixture.model.correctionDocument?.kind, .ccmx)
+        XCTAssertTrue(fixture.model.settings.correction.isEmpty)
+        fixture.model.startCorrection()
+        try await waitUntil { fixture.model.correctionMenuReady }
+        XCTAssertFalse(fixture.model.correctionProgress.referenceMeasured)
+        XCTAssertFalse(fixture.model.correctionProgress.colorimeterMeasured)
+        XCTAssertFalse(fixture.model.correctionSaved)
+        XCTAssertNil(fixture.model.visibleSavedCorrectionURL, "Do not present an earlier file as the new session's result")
+        fixture.model.stop()
+        try await waitUntil { !fixture.model.running }
+    }
+
+    @MainActor
+    func testSavedCorrectionCopyKeepsExactDataAndRestoresItsLocationWithoutChangingTheActiveFile() async throws {
+        let fixture = try readyCCMXFixture(); defer { fixture.cleanup() }
+        fixture.model.startCorrection()
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionCanSave }
+        fixture.model.sendCorrectionChoice(3)
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionSaved }
+        let original = try XCTUnwrap(fixture.model.savedCorrectionURL)
+        let originalData = try Data(contentsOf: original)
+        fixture.model.sendCorrectionChoice(4)
+        try await waitUntil { !fixture.model.running }
+        XCTAssertEqual(fixture.model.status, "Complete")
+        XCTAssertEqual(fixture.model.page, .corrections)
+        fixture.model.useSavedCorrection()
+        XCTAssertEqual(fixture.model.settings.correction, original.path)
+
+        let copy = fixture.root.appendingPathComponent("My display correction.ccmx")
+        try fixture.model.saveCorrectionCopy(to: copy)
+        XCTAssertEqual(try Data(contentsOf: copy), originalData)
+        XCTAssertEqual(try Data(contentsOf: original), originalData)
+        XCTAssertEqual(fixture.model.savedCorrectionURL, copy)
+        XCTAssertEqual(fixture.model.settings.correction, original.path)
+        let restored = StudioModel(defaults: fixture.defaults)
+        XCTAssertEqual(restored.savedCorrectionURL, copy)
+        XCTAssertEqual(restored.inspectedCorrectionURL, original)
+        XCTAssertEqual(restored.settings.correction, original.path)
+        restored.useSavedCorrection()
+        XCTAssertEqual(restored.settings.correction, copy.path)
+        XCTAssertEqual(restored.inspectedCorrectionURL, copy)
+    }
+
+    @MainActor
+    func testOpeningRecoveredCorrectionRestoresFileActionsBeforeAndAfterRelaunch() throws {
+        for moveWhileOpen in [false, true] {
+            let fixture = try fixture(); defer { fixture.cleanup() }
+            let original = fixture.root.appendingPathComponent("original.ccss")
+            let recovered = fixture.root.appendingPathComponent("recovered.ccss")
+            try correctionSpectra.write(to: original, atomically: true, encoding: .utf8)
+            fixture.defaults.set(original.path, forKey: "lastSavedCorrectionPath")
+            fixture.defaults.set(original.path, forKey: "lastCorrectionPath")
+
+            let model: StudioModel
+            if moveWhileOpen {
+                model = StudioModel(defaults: fixture.defaults)
+                XCTAssertEqual(model.savedCorrectionURL, original)
+                try FileManager.default.moveItem(at: original, to: recovered)
+            } else {
+                try FileManager.default.moveItem(at: original, to: recovered)
+                model = StudioModel(defaults: fixture.defaults)
+                XCTAssertNil(model.savedCorrectionURL)
+            }
+            try model.loadCorrection(recovered)
+            XCTAssertEqual(model.savedCorrectionURL, recovered)
+            XCTAssertEqual(model.visibleSavedCorrectionURL, recovered)
+            XCTAssertTrue(model.settings.correction.isEmpty, "Opening the recovered file must not automatically apply it")
+
+            let copy = fixture.root.appendingPathComponent("recovered-copy.ccss")
+            try model.saveCorrectionCopy(to: copy)
+            XCTAssertEqual(try Data(contentsOf: copy), try Data(contentsOf: recovered))
+            XCTAssertEqual(model.savedCorrectionURL, copy)
+            model.useSavedCorrection()
+            XCTAssertEqual(model.settings.correction, copy.path)
+            XCTAssertEqual(StudioModel(defaults: fixture.defaults).visibleSavedCorrectionURL, copy)
+        }
+    }
+
+    @MainActor
+    func testCorrectionCopyDestinationsPersistInCompletedSessionLogAfterClearingOutput() async throws {
+        let fixture = try readyCCMXFixture(); defer { fixture.cleanup() }
+        fixture.model.startCorrection()
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionCanSave }
+        fixture.model.sendCorrectionChoice(3)
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionSaved }
+        fixture.model.sendCorrectionChoice(4)
+        try await waitUntil { !fixture.model.running }
+        XCTAssertEqual(fixture.model.status, "Complete")
+        let logURL = try XCTUnwrap(fixture.model.sessionLogURL)
+        let originalLog = try String(contentsOf: logURL, encoding: .utf8)
+
+        fixture.model.clearOutput()
+        let firstCopy = fixture.root.appendingPathComponent("first-copy.ccmx")
+        try fixture.model.saveCorrectionCopy(to: firstCopy)
+        let firstLog = fixture.model.completeSessionLog
+        XCTAssertTrue(firstLog.hasPrefix(originalLog), "Appending a copy event must preserve the measurement log")
+        XCTAssertTrue(firstLog.contains("[Saved correction: \(firstCopy.path)]"))
+        XCTAssertEqual(firstLog, try String(contentsOf: logURL, encoding: .utf8))
+
+        fixture.model.clearOutput()
+        XCTAssertEqual(fixture.model.completeSessionLog, firstLog)
+        let secondCopy = fixture.root.appendingPathComponent("second-copy.ccmx")
+        try fixture.model.saveCorrectionCopy(to: secondCopy)
+        let fullLog = fixture.model.completeSessionLog
+        XCTAssertTrue(fullLog.hasPrefix(firstLog))
+        XCTAssertTrue(fullLog.contains("[Saved correction: \(secondCopy.path)]"))
+        XCTAssertEqual(fullLog, try String(contentsOf: logURL, encoding: .utf8))
+        fixture.model.clearOutput()
+        XCTAssertEqual(fixture.model.completeSessionLog, fullLog)
+    }
+
+    @MainActor
+    func testCorrectionLineInputTracksSavedReadingsAcrossRemeasurement() async throws {
+        let fixture = try readyCCMXFixture(); defer { fixture.cleanup() }
+        fixture.model.startCorrection()
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionCanSave }
+
+        fixture.model.input = "3"
+        fixture.model.sendInput() // The menu-choice field's Return / Send line path.
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionSaved }
+        XCTAssertTrue(fixture.model.correctionNextInstruction.contains("Choose Finish / Exit"))
+
+        fixture.model.input = "2"
+        fixture.model.sendInput()
+        XCTAssertFalse(fixture.model.correctionSaved, "Remeasuring must immediately invalidate the saved-reading status")
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.log.contains("Measured reading 1") }
+        XCTAssertFalse(fixture.model.correctionSaved)
+        XCTAssertTrue(fixture.model.correctionNextInstruction.contains("Choose Save correction"))
+
+        fixture.model.send("3\r\n") // Also accept CRLF without changing the bytes sent to Argyll.
+        try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionSaved && fixture.model.log.contains("Saved reading 1") }
+        fixture.model.sendCorrectionChoice(4)
+        try await waitUntil { !fixture.model.running }
+        XCTAssertEqual(fixture.model.status, "Complete")
+        XCTAssertEqual(fixture.model.correctionDocument?.title, "Read 1")
+    }
+
+    @MainActor
+    func testChangingCorrectionKindOrSourceClearsCompletionWithoutUnloadingFile() async throws {
+        for changeSource in [false, true] {
+            let fixture = try readyCCMXFixture(); defer { fixture.cleanup() }
+            fixture.model.startCorrection()
+            try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionCanSave }
+            fixture.model.sendCorrectionChoice(3)
+            try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionSaved }
+            fixture.model.sendCorrectionChoice(4)
+            try await waitUntil { !fixture.model.running }
+            XCTAssertEqual(fixture.model.status, "Complete")
+            XCTAssertTrue(fixture.model.correctionProgress.referenceMeasured)
+            XCTAssertTrue(fixture.model.correctionProgress.colorimeterMeasured)
+            fixture.model.useInspectedCorrection()
+            let correctionURL = try XCTUnwrap(fixture.model.inspectedCorrectionURL)
+
+            fixture.model.correctionSettings.name = "Another description"
+            XCTAssertTrue(fixture.model.correctionSaved, "Editing metadata alone must not reset the completed session")
+            if changeSource { fixture.model.correctionSettings.source = .files }
+            else { fixture.model.correctionSettings.kind = .ccss }
+            XCTAssertEqual(fixture.model.correctionProgress, CorrectionProgress())
+            XCTAssertFalse(fixture.model.correctionSaved)
+            XCTAssertFalse(fixture.model.correctionCanSave)
+            XCTAssertTrue(fixture.model.correctionInstrumentChoices.isEmpty)
+            XCTAssertEqual(fixture.model.correctionDocument?.kind, .ccmx)
+            XCTAssertEqual(fixture.model.inspectedCorrectionURL, correctionURL)
+            XCTAssertEqual(fixture.model.settings.correction, correctionURL.path)
+        }
+    }
+
+    @MainActor
     func testCustomObserverImportPersistsAndReportKeepsTheObserverUsedAtStart() async throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
         // Synthetic data tests the import/command path; it is not Apple CMF data.
@@ -137,6 +399,52 @@ final class StudioModelTests: XCTestCase {
 
     @MainActor
     private func fixture() throws -> Fixture { try Fixture() }
+
+    @MainActor
+    private func readyCCMXFixture() throws -> Fixture {
+        let fixture = try Fixture()
+        fixture.model.available = [.ccxxmake]
+        fixture.model.correctionSettings.kind = .ccmx
+        let matrix = """
+        CCMX
+        DESCRIPTOR "Workflow fixture"
+        NUMBER_OF_FIELDS 3
+        BEGIN_DATA_FORMAT
+        XYZ_X XYZ_Y XYZ_Z
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 3
+        BEGIN_DATA
+        1 0 0
+        0 1 0
+        0 0 1
+        END_DATA
+        """
+        try fixture.executable("ccxxmake", """
+        import os,sys,tty,pathlib
+        tty.setraw(0)
+        readings=0
+        matrix=\(String(reflecting: matrix))
+        def menu():
+            print('[Got spectrometer readings]\\n[Got colorimeter readings]',flush=True)
+            print('Press 1 .. 4:',flush=True)
+            print('1) Select an instrument',flush=True)
+            print('2) Measure test patches',flush=True)
+            print('3) Compute Colorimeter Correction Matrix & save it',flush=True)
+            print('4) Exit',flush=True)
+        menu()
+        while True:
+            key=os.read(0,1)
+            if not key or key==b'4': break
+            if key==b'2':
+                readings+=1
+                print('Measured reading %d'%readings,flush=True)
+            elif key==b'3':
+                pathlib.Path(sys.argv[-1]).write_text(matrix.replace('Workflow fixture','Read %d'%readings))
+                print('Saved reading %d'%readings,flush=True)
+            menu()
+        """)
+        return fixture
+    }
 
     @MainActor
     private func waitUntil(_ condition: () -> Bool, timeout: TimeInterval = 5) async throws {

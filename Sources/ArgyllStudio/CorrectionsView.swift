@@ -11,6 +11,12 @@ struct CorrectionsView: View {
             Spacer(minLength: 0)
             createButton
         }
+        if model.visibleSavedCorrectionURL != nil {
+            Panel(title: "Last saved correction", icon: "checkmark.circle.fill") {
+                SavedCorrectionLocationView(model: model)
+            }
+        }
+        if model.correctionSettings.source == .instrument { measurementGuide }
         Panel(title: "Correction type & source", icon: "waveform.path") {
             Picker("Correction type", selection: $model.correctionSettings.kind) {
                 ForEach(CorrectionKind.allCases) { kind in Text(kind.rawValue + " · ." + kind.fileExtension).tag(kind) }
@@ -71,18 +77,35 @@ struct CorrectionsView: View {
                 Link("Official reference", destination: ArgyllTool.ccxxmake.documentationURL).font(.system(size: 11))
             }
         }
-        if model.correctionSettings.source == .instrument {
-            Panel(title: "Measure, save, then finish", icon: "list.number") {
-                Text("1 · Select the i1Pro3 Plus.  2 · Measure its patches and follow the white-reference prompts.  3 · Save the correction.  4 · Exit to finish and check the saved file.")
-                    .font(.system(size: 12)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
-                if model.correctionSettings.kind == .ccmx {
-                    Text("For CCMX, repeat 1 and 2 with the target colorimeter before saving. Use its intended base display mode (-y), and keep the monitor in the same preset and state for both instruments.")
-                        .font(.system(size: 12)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-                Hint(text: "The console has 1–4 action buttons when ccxxmake's main menu is visible. At calibration or placement prompts use Continue or the keyboard. Save becomes available after the required measurements.")
+        existingCorrection
+    }
+
+    private var measurementGuide: some View {
+        Panel(title: model.correctionSettings.kind == .ccmx ? "CCMX · two meters, in this order" : "CCSS · reference spectrometer only", icon: "list.number") {
+            guideStep("1", title: "Read with the i1Pro3 Plus first", detail: "This is the reference spectrometer. Select it, measure the patches, and follow its white-reference and screen-placement prompts.", complete: model.correctionProgress.referenceMeasured)
+            if model.correctionSettings.kind == .ccmx {
+                guideStep("2", title: "Switch to the i1Display Pro and read again", detail: "This is the colorimeter being corrected. Select it and measure the same patches on the same display. Keep the display preset, brightness and other settings unchanged.", complete: model.correctionProgress.colorimeterMeasured)
+            }
+            guideStep(model.correctionSettings.kind == .ccmx ? "3" : "2", title: "Save the correction, then finish", detail: model.correctionSettings.kind == .ccmx
+                      ? "Save unlocks after both meters finish. Choose Save correction, then Finish / Exit. The result is a .ccmx correction file."
+                      : "Save unlocks after the reference spectrometer finishes. Choose Save correction, then Finish / Exit. The result is a .ccss correction file; no second meter is needed.", complete: model.correctionSaved)
+            Text("An ICC monitor profile is a separate step. After saving, choose Use for measurements, then open Calibration and select the corrected colorimeter to create the profile. A CCMX must use the same colorimeter base mode it was created with.")
+                .font(.system(size: 12)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            if model.correctionSession { CorrectionSessionControls(model: model) }
+            else { Hint(text: "Keep both readings in one creation session. Start creation when ready; selecting a meter alone does not read patches.") }
+        }
+    }
+
+    private func guideStep(_ number: String, title: String, detail: String, complete: Bool) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(complete && (model.correctionSession || model.correctionSaved) ? "✓" : number)
+                .font(.system(size: 13, weight: .bold, design: .monospaced)).foregroundStyle(Palette.accent)
+                .frame(width: 25, height: 25).background(Palette.inset, in: Circle())
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(detail).font(.system(size: 12)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        existingCorrection
     }
 
     private var inputFiles: some View {
@@ -195,6 +218,7 @@ struct CorrectionsView: View {
                 }
                 HStack {
                     Button("Use for measurements (-X)") { model.useInspectedCorrection() }.buttonStyle(SmallButton()).disabled(model.running || model.detecting)
+                    Button("Go to Calibration…") { model.page = .calibration }.buttonStyle(SmallButton()).disabled(model.running)
                     Button("Reveal in Finder") { model.reveal(url) }.buttonStyle(SmallButton())
                 }
                 DisclosureGroup("Complete file contents") {
@@ -204,6 +228,75 @@ struct CorrectionsView: View {
                 }.font(.system(size: 12))
             }
             Hint(text: "CCSS and CCMX correct colorimeter readings for a display. Your i1Pro3 Plus normally needs no correction itself. CCMX is specific to its colorimeter and base mode; CCSS requires a colorimeter with spectral-sensitivity support. New files are checked and opened here after creation, and are applied only when you choose Use for measurements.")
+        }
+    }
+}
+
+/// Kept with the live console as well as the guide so the next action stays visible while reading.
+struct CorrectionSessionControls: View {
+    @ObservedObject var model: StudioModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(model.correctionNextInstruction).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.accent)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.correctionSaved, let url = model.savedCorrectionURL {
+                HStack(alignment: .top, spacing: 12) {
+                    Text("Saved to: " + url.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Show in Finder") { model.reveal(url) }.buttonStyle(SmallButton())
+                }
+            }
+            if !model.correctionInstrumentChoices.isEmpty {
+                Text("Choose the meter below. This selects it; then choose Measure patches.")
+                    .font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                ForEach(model.correctionInstrumentChoices) { instrument in
+                    Button(instrument.name) { model.selectCorrectionInstrument(instrument) }.buttonStyle(SmallButton())
+                }
+            } else {
+                if let instrument = model.correctionProgress.selectedInstrument {
+                    Text("Selected meter: " + instrument.name).font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                }
+                HStack(spacing: 8) {
+                    Button("Select meter") { model.sendCorrectionChoice(1) }.disabled(!model.correctionMenuReady)
+                    Button("Measure patches") { model.sendCorrectionChoice(2) }.disabled(!model.correctionMenuReady)
+                    Button("Save correction") { model.sendCorrectionChoice(3) }.disabled(!model.correctionMenuReady || !model.correctionCanSave)
+                    Button("Finish / Exit") { model.sendCorrectionChoice(4) }.disabled(!model.correctionMenuReady)
+                }.buttonStyle(SmallButton())
+                if !model.correctionMenuReady {
+                    Text(model.waitingForInput ? "Follow the current calibration or placement prompt below using Continue (Space)." : "Reading or preparing the meter. Wait for the next prompt.")
+                        .font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                }
+            }
+        }
+    }
+}
+
+struct SavedCorrectionLocationView: View {
+    @ObservedObject var model: StudioModel
+    var compact = false
+
+    var body: some View {
+        if let url = model.visibleSavedCorrectionURL {
+            VStack(alignment: .leading, spacing: 8) {
+                if !compact {
+                    Text(url.lastPathComponent).font(.system(size: 15, weight: .semibold)).textSelection(.enabled)
+                }
+                Text("Saved to: " + url.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Show in Finder") { model.reveal(url) }
+                    Button("Copy path") { model.copySavedCorrectionPath() }
+                    Button("Save a copy…") { model.saveCorrectionCopy() }.disabled(model.running || model.detecting)
+                    if !compact {
+                        Button("Use this correction") { model.useSavedCorrection() }.disabled(model.running || model.detecting)
+                    }
+                }.buttonStyle(SmallButton())
+                if !compact && model.correctionSession {
+                    Text("The file is saved. Choose Finish / Exit before applying it or saving a copy.")
+                        .font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

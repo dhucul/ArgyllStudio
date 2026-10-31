@@ -65,11 +65,13 @@ struct PrimaryButton: ButtonStyle {
 }
 
 struct SmallButton: ButtonStyle {
+    @Environment(\.isEnabled) var enabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Color.white.opacity(configuration.isPressed ? 0.12 : 0.055), in: RoundedRectangle(cornerRadius: 7))
             .overlay(RoundedRectangle(cornerRadius: 7).stroke(Palette.line))
+            .opacity(enabled ? 1 : 0.4)
     }
 }
 
