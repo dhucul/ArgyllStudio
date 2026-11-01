@@ -25,7 +25,7 @@ Build the native `.pkg` installer with:
 bash scripts/build-installer.sh
 ```
 
-This rebuilds the app and creates `dist/ArgyllStudio-1.3.6-arm64.pkg` on Apple Silicon (the filename uses the app version and actual executable architecture). Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. It asks you to close Argyll Studio before updating it and does not relocate a source build from your GitHub folder.
+This rebuilds the app and creates `installer/ArgyllStudio-1.3.7-arm64.pkg` on Apple Silicon (the filename uses the app version and actual executable architecture). Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. It asks you to close Argyll Studio before updating it and does not relocate a source build from your GitHub folder.
 
 The installer checks for an existing, complete ArgyllCMS monitor installation before allowing installation. It recognises Homebrew at `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/homebrew/opt/argyll-cms/bin`, and `/usr/local/opt/argyll-cms/bin`. All six required tools must be in the same folder: `dispcal`, `dispread`, `dispwin`, `spotread`, `targen`, and `colprof`. A preinstall script checks that the files are executable immediately before copying the app. It follows Homebrew symlinks, rejects broken links and incomplete installations, and does not run Homebrew or its tools as root.
 

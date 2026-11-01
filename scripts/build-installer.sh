@@ -6,6 +6,7 @@ bash scripts/build.sh
 
 APP="$PROJECT_DIR/dist/Argyll Studio.app"
 PACKAGE_WORK="$(mktemp -d "$PROJECT_DIR/.build/installer.XXXXXX")"
+trap 'rm -rf "$PACKAGE_WORK"' EXIT
 PAYLOAD="$PACKAGE_WORK/root"
 mkdir -p "$PAYLOAD/Applications"
 /usr/bin/ditto "$APP" "$PAYLOAD/Applications/Argyll Studio.app"
@@ -18,13 +19,12 @@ VERSION="$(python3 scripts/prepare-installer.py --project "$PROJECT_DIR" --outpu
     --component-plist "$PACKAGE_WORK/components.plist" \
     --scripts "$PACKAGE_WORK/scripts" --ownership recommended \
     "$PACKAGE_WORK/ArgyllStudio-component.pkg"
-PACKAGE="$PROJECT_DIR/dist/ArgyllStudio-$VERSION-$ARCHITECTURES.pkg"
+PACKAGE="$PROJECT_DIR/installer/ArgyllStudio-$VERSION-$ARCHITECTURES.pkg"
 /usr/bin/productbuild --distribution "$PACKAGE_WORK/Distribution.xml" \
     --package-path "$PACKAGE_WORK" --resources "$PROJECT_DIR/installer/resources" \
     "$PACKAGE"
 (
-    cd "$PROJECT_DIR/dist"
+    cd "$PROJECT_DIR/installer"
     /usr/bin/shasum -a 256 "$(basename "$PACKAGE")" > "$(basename "$PACKAGE").sha256"
 )
 echo "Installer: $PACKAGE"
-echo "Build metadata: $PACKAGE_WORK"
