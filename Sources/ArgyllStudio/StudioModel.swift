@@ -25,6 +25,16 @@ struct ProfileFile: Identifiable {
     var size: Int
 }
 
+// Tests provide a memory-only store so fixtures never create macOS preference domains.
+protocol StudioPreferences: AnyObject {
+    func data(forKey defaultName: String) -> Data?
+    func string(forKey defaultName: String) -> String?
+    func stringArray(forKey defaultName: String) -> [String]?
+    func set(_ value: Any?, forKey defaultName: String)
+}
+
+extension UserDefaults: StudioPreferences {}
+
 @MainActor
 final class StudioModel: ObservableObject {
     @Published var page: Page = .calibration
@@ -103,10 +113,10 @@ final class StudioModel: ObservableObject {
     private var importedProfileURLs: [URL] = []
     private var pendingCorrectionURL: URL?
     private var correctionSaveRequested = false
-    private let defaults: UserDefaults
+    private let defaults: any StudioPreferences
     private var ready = false
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: any StudioPreferences = UserDefaults.standard) {
         self.defaults = defaults
         if let data = defaults.data(forKey: "calibrationSettings"), let saved = try? JSONDecoder().decode(CalibrationSettings.self, from: data) { settings = saved }
         if let data = defaults.data(forKey: "correctionSettings"), let saved = try? JSONDecoder().decode(CorrectionSettings.self, from: data) { correctionSettings = saved }

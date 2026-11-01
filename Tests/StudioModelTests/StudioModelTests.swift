@@ -4,6 +4,26 @@ import ArgyllCore
 @testable import ArgyllStudio
 
 final class StudioModelTests: XCTestCase {
+    @MainActor
+    func testFixturePreferencesAreIsolatedAndRestoreSettingsAcrossModelRecreation() throws {
+        let first = try fixture(); defer { first.cleanup() }
+        let second = try fixture(); defer { second.cleanup() }
+        first.model.settings.instrument = 7
+        first.model.correctionSettings.name = "Fixture correction"
+        first.model.outputPath = first.root.appendingPathComponent("custom sessions").path
+        try first.model.addProfile(first.externalProfile)
+
+        let restored = StudioModel(defaults: first.defaults)
+        XCTAssertEqual(restored.settings.instrument, 7)
+        XCTAssertEqual(restored.correctionSettings.name, "Fixture correction")
+        XCTAssertEqual(restored.outputPath, first.model.outputPath)
+        XCTAssertEqual(restored.profiles.map(\.url), [first.externalProfile])
+        XCTAssertNotEqual(second.model.settings.instrument, 7)
+        XCTAssertNotEqual(second.model.correctionSettings.name, "Fixture correction")
+        XCTAssertEqual(second.model.outputPath, second.output.path)
+        XCTAssertTrue(second.model.profiles.isEmpty)
+    }
+
     private var correctionSpectra: String {
         """
         CCSS
@@ -712,16 +732,13 @@ private final class Fixture {
     let root: URL
     let output: URL
     let externalProfile: URL
-    let defaults: UserDefaults
+    let defaults = InMemoryPreferences()
     let model: StudioModel
-    private let suite = "ArgyllStudioTests.\(UUID().uuidString)"
 
     init() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("ArgyllStudioTests-\(UUID())")
         output = root.appendingPathComponent("sessions")
         externalProfile = root.appendingPathComponent("external.icc")
-        defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
         let bin = root.appendingPathComponent("bin")
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         try Data().write(to: externalProfile)
@@ -739,7 +756,18 @@ private final class Fixture {
 
     func cleanup() {
         model.stop()
-        defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: root)
     }
+}
+
+// Removing a UserDefaults domain clears its values but can leave an empty .plist.
+// Keeping fixture preferences in memory avoids files even if a test is interrupted.
+private final class InMemoryPreferences: StudioPreferences {
+    private var values: [String: Any] = [:]
+
+    func data(forKey defaultName: String) -> Data? { values[defaultName] as? Data }
+    func string(forKey defaultName: String) -> String? { values[defaultName] as? String }
+    func stringArray(forKey defaultName: String) -> [String]? { values[defaultName] as? [String] }
+    func set(_ value: Any?, forKey defaultName: String) { values[defaultName] = value }
+    func removeObject(forKey defaultName: String) { values.removeValue(forKey: defaultName) }
 }

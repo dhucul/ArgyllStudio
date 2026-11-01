@@ -134,7 +134,7 @@ Calibration can change the loaded video curves while it runs, including if it is
 bash scripts/test.sh
 ```
 
-The tests cover argument quoting, generated command plans, native targets, BT.1886, device discovery, white-point output parsing, a real controlling terminal, single-key input, cancellation, and generating an RGB target with the installed `targen`. Workflow regression tests use mock executables and isolated preferences to check incompatible measurement modes, white-patch failure and cleanup, manual patch startup, zero-exit verification mismatches, and retention of imported profiles across actions and relaunches. They do not start a monitor calibration, take physical instrument readings, or install a profile. End-to-end measurement accuracy still requires a connected instrument and a real measurement session.
+The tests cover argument quoting, generated command plans, native targets, BT.1886, device discovery, white-point output parsing, a real controlling terminal, single-key input, cancellation, and generating an RGB target with the installed `targen`. Workflow regression tests use mock executables and memory-only preferences (no test `.plist` files are written to `~/Library/Preferences`) to check incompatible measurement modes, white-patch failure and cleanup, manual patch startup, zero-exit verification mismatches, and retention of imported profiles across actions and relaunches. They do not start a monitor calibration, take physical instrument readings, or install a profile. End-to-end measurement accuracy still requires a connected instrument and a real measurement session.
 
 ## Source layout
 
