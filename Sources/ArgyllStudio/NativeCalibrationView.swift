@@ -1,0 +1,166 @@
+import AppKit
+import ArgyllCore
+import SwiftUI
+
+struct NativeCalibrationView: View {
+    @ObservedObject var model: StudioModel
+
+    var body: some View {
+        HStack {
+            PageIntro(eyebrow: "Monitor calibration", title: "Calibrate and profile your display.",
+                      detail: "Measure SDR patches with a native meter. Save a verified gamma table and a measured ICC display profile.")
+            Spacer()
+            action
+        }
+        Panel(title: "Display and meter", icon: "display") {
+            Picker("Display", selection: $model.directDisplayID) {
+                Text("Main display").tag(UInt32(0))
+                ForEach(NSScreen.screens, id: \.self) { screen in
+                    Text(screen.localizedName).tag(NativeDisplayPatch.id(of: screen))
+                }
+            }
+            Picker("Meter", selection: $model.directInstrument) {
+                ForEach(DirectInstrument.allCases, id: \.self) { meter in
+                    Text(meter.rawValue).tag(meter)
+                }
+            }
+            if model.directInstrument == .colorimeter, !model.settings.correction.isEmpty {
+                Toggle("Use \(URL(fileURLWithPath: model.settings.correction).lastPathComponent)", isOn: $model.nativeUsesColorimeterCorrection)
+                    .toggleStyle(.checkbox)
+            }
+            Text("Keep the display preset, brightness, and ambient-light settings fixed throughout the run.")
+                .font(.system(size: 12)).foregroundStyle(Palette.secondary)
+        }.disabled(model.running)
+        Panel(title: "Workflow and targets", icon: "slider.horizontal.3") {
+            Picker("Workflow", selection: $model.nativeWorkflowKind) {
+                ForEach(NativeMonitorWorkflowKind.allCases) { option in Text(option.rawValue).tag(option) }
+            }
+            TextField("Session or profile name", text: $model.settings.name)
+                .textFieldStyle(.roundedBorder)
+            if model.nativeWorkflowKind.includesCalibration {
+                HStack(alignment: .top, spacing: 18) {
+                    FormField(label: "White point", hint: "Set the chromaticity of white.") {
+                        Picker("White point", selection: $model.nativeWhitePoint) {
+                            ForEach(MonitorWhitePoint.allCases) { option in Text(option.rawValue).tag(option) }
+                        }.labelsHidden()
+                    }
+                    FormField(label: "Luminance", hint: "cd/m² · blank uses the maximum at the selected white point") {
+                        TextField("Maximum", text: $model.settings.luminance).textFieldStyle(.roundedBorder)
+                    }
+                    FormField(label: "Tone response", hint: "Shape of the grayscale response.") {
+                        Picker("Tone response", selection: $model.nativeTone) {
+                            ForEach(MonitorToneCurve.allCases) { option in Text(option.rawValue).tag(option) }
+                        }.labelsHidden()
+                    }
+                }
+            }
+        }.disabled(model.running)
+        if model.nativeWorkflowActive {
+            Panel(title: "Measurement", icon: "scope") {
+                Text(model.currentTitle)
+                if model.directStage == .tile {
+                    Hint(text: "Place the i1Pro3 Plus on its matching white calibration tile.")
+                }
+                if model.directStage == .ready {
+                    Hint(text: "Place the meter flat against the center of the patch. Leave it in position while the colors change.")
+                }
+                if let progress = model.patchProgress { ProgressView(value: progress) }
+                HStack {
+                    action
+                    Button("Stop session") { model.stop() }.buttonStyle(SmallButton())
+                        .disabled(model.directStage == .stopping)
+                }
+            }
+        }
+        if let report = model.nativeMonitorReport, let folder = model.nativeMonitorFolder {
+            results(report, folder: folder)
+        }
+    }
+
+    private var action: some View {
+        Group {
+            if model.nativeWorkflowActive {
+                switch model.directStage {
+                case .tile:
+                    Button("Calibrate meter on tile") { model.calibrateDirectMeter() }.buttonStyle(PrimaryButton())
+                case .ready:
+                    Button("Measure chart") { model.measureNativeChart() }.buttonStyle(PrimaryButton())
+                default:
+                    ProgressView().controlSize(.small)
+                }
+            } else {
+                Button("Start native session") { model.startNativeCalibration() }
+                    .buttonStyle(PrimaryButton()).disabled(!model.canStartNativeCalibration)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func shadowResults(_ report: MonitorShadowCalibration.Report) -> some View {
+        switch report.outcome {
+        case .applied:
+            if let before = report.baselineError, let after = report.candidateError {
+                LabeledContent("6% gray error (Δu′v′)", value: String(format: "%.5f → %.5f", before, after))
+            }
+            if let white = report.whiteShift {
+                LabeledContent("White shift after shadow correction (Δu′v′)", value: String(format: "%.5f", white))
+            }
+            Hint(text: "Verified the correction against 4%, 8%, 12%, and 18% gray.")
+        case .alreadyNeutral:
+            Hint(text: "6% gray was already within the neutrality tolerance.")
+        case .belowMeterRange:
+            Hint(text: "6% gray or its target luminance was outside the meter’s usable range. The base calibration was kept.")
+        case .unreliableResponse:
+            Hint(text: "The measured 6% channel response could not produce a stable correction. The base calibration was kept.")
+        case .shadowCheckFailed:
+            Hint(text: "The 6% correction missed the measured color or luminance check. The base calibration was kept.")
+        case .neighborCheckFailed:
+            if let level = report.failedNeighbor {
+                Hint(text: String(format: "The correction shifted %.0f%% gray beyond tolerance. The base calibration was kept.", 100 * level))
+            }
+        case .whiteCheckFailed:
+            Hint(text: "The white stability check failed. The base calibration was kept.")
+        }
+    }
+
+    private func results(_ report: NativeMonitorReport, folder: URL) -> some View {
+        Panel(title: "Measured results", subtitle: report.displayName, icon: "checkmark.circle") {
+            if let unavailable = report.calibrationUnavailable {
+                Hint(text: unavailable)
+            }
+            if let met = report.targetsMet {
+                Text(met ? "Calibration passed the measured target checks." : "Calibration missed one or more measured targets.")
+                    .font(.system(size: 12))
+            }
+            LabeledContent("Measured white", value: String(format: "%.2f cd/m²", report.white.y))
+            if let feasible = report.targetY, let requested = report.requested?.luminance, feasible < requested - 0.05 {
+                Hint(text: String(format: "At this white point the fitted display response is limited to %.2f cd/m².", feasible))
+            }
+            if let error = report.whiteError {
+                LabeledContent("White chromaticity error (Δu′v′)", value: String(format: "%.5f", error))
+            }
+            if let shadow = report.shadow {
+                shadowResults(shadow)
+            }
+            if let error = report.maximumToneError {
+                LabeledContent("Maximum holdout tone error", value: String(format: "%.2f%% of white", 100 * error))
+            }
+            if let error = report.meanProfileChromaticityError {
+                LabeledContent("Mean profile holdout error (Δu′v′)", value: String(format: "%.5f", error))
+            }
+            LabeledContent("Maximum profile holdout luminance error", value: String(format: "%.3f cd/m²", report.maximumProfileYError))
+            HStack {
+                Button("Reveal session") { model.reveal(folder) }.buttonStyle(SmallButton())
+                if let profile = model.lastProfile, profile.deletingLastPathComponent() == folder {
+                    Button("Install ICC for \(report.displayName)") { model.installNativeProfile(profile, report: report) }
+                        .buttonStyle(PrimaryButton())
+                } else if report.calibrated {
+                    Button("Apply saved curves") { model.applyNativeGamma(report: report, directory: folder, restore: false) }
+                        .buttonStyle(PrimaryButton())
+                    Button("Restore original curves") { model.applyNativeGamma(report: report, directory: folder, restore: true) }
+                        .buttonStyle(SmallButton())
+                }
+            }.disabled(model.running || model.detecting)
+        }
+    }
+}

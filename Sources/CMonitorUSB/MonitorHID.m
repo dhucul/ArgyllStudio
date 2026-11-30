@@ -1,0 +1,118 @@
+#import "MonitorHID.h"
+#import <IOKit/hid/IOHIDLib.h>
+
+@interface MeterReports : NSObject
+@property NSCondition *condition;
+@property NSData *reply;
+@property BOOL waiting;
+@property BOOL disconnected;
+@property BOOL failed;
+@end
+@implementation MeterReports
+@end
+
+static NSError *HIDError(NSString *message) {
+    return [NSError errorWithDomain:@"MonitorHID" code:1 userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+static void InputReport(void *context, IOReturn result, void *sender, IOHIDReportType type,
+                        uint32_t reportID, uint8_t *bytes, CFIndex length) {
+    MeterReports *state = (__bridge MeterReports *)context;
+    [state.condition lock];
+    if (state.waiting) {
+        if (result == kIOReturnSuccess && length == 64) {
+            state.reply = [NSData dataWithBytes:bytes length:64];
+        } else {
+            state.failed = YES;
+        }
+        state.waiting = NO;
+        [state.condition signal];
+    }
+    [state.condition unlock];
+}
+
+static void DeviceRemoved(void *context, IOReturn result, void *sender) {
+    MeterReports *state = (__bridge MeterReports *)context;
+    [state.condition lock];
+    state.disconnected = YES;
+    [state.condition signal];
+    [state.condition unlock];
+}
+
+@implementation MonitorHID {
+    IOHIDDeviceRef _device;
+    MeterReports *_reports;
+}
+
+- (instancetype)initWithVendor:(uint16_t)vendor product:(uint16_t)product error:(NSError **)error {
+    self = [super init];
+    if (!self) return nil;
+    IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    NSDictionary *match = @{@kIOHIDVendorIDKey:@(vendor), @kIOHIDProductIDKey:@(product)};
+    IOHIDManagerSetDeviceMatching(manager, (__bridge CFDictionaryRef)match);
+    NSSet *devices = CFBridgingRelease(IOHIDManagerCopyDevices(manager));
+    IOHIDDeviceRef device = (__bridge IOHIDDeviceRef)devices.anyObject;
+    if (devices.count == 1) CFRetain(device);
+    CFRelease(manager);
+    if (devices.count != 1) {
+        if (error) *error = HIDError(devices.count ? @"Connect one i1Display Pro for the native session." : @"The i1Display Pro is disconnected.");
+        return nil;
+    }
+    IOReturn result = IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone);
+    if (result != kIOReturnSuccess) {
+        CFRelease(device);
+        if (error) *error = HIDError([NSString stringWithFormat:@"macOS could not open the i1Display Pro (0x%08x).", result]);
+        return nil;
+    }
+    NSMutableData *buffer = [NSMutableData dataWithLength:64];
+    MeterReports *reports = [MeterReports new];
+    reports.condition = [NSCondition new];
+    IOHIDDeviceRegisterInputReportCallback(device, buffer.mutableBytes, buffer.length, InputReport, (__bridge void *)reports);
+    IOHIDDeviceRegisterRemovalCallback(device, DeviceRemoved, (__bridge void *)reports);
+    IOHIDDeviceSetDispatchQueue(device, dispatch_queue_create("local.argyllstudio.i1display", DISPATCH_QUEUE_SERIAL));
+    IOHIDDeviceSetCancelHandler(device, ^{
+        IOHIDDeviceClose(device, kIOHIDOptionsTypeNone);
+        CFRelease(device);
+        (void)buffer;
+        (void)reports;
+    });
+    _device = device;
+    _reports = reports;
+    IOHIDDeviceActivate(device);
+    return self;
+}
+
+- (void)dealloc {
+    if (_device) IOHIDDeviceCancel(_device);
+}
+
+- (NSData *)exchange:(NSData *)report timeout:(NSTimeInterval)timeout error:(NSError **)error {
+    if (report.length != 64) {
+        if (error) *error = HIDError(@"Invalid i1Display Pro output report.");
+        return nil;
+    }
+    [_reports.condition lock];
+    if (_reports.disconnected || _reports.failed) {
+        [_reports.condition unlock];
+        if (error) *error = HIDError(@"The i1Display Pro connection was interrupted. Start a new session.");
+        return nil;
+    }
+    _reports.reply = nil;
+    _reports.waiting = YES;
+    [_reports.condition unlock];
+    IOReturn sent = IOHIDDeviceSetReport(_device, kIOHIDReportTypeOutput, 9, report.bytes, report.length);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    [_reports.condition lock];
+    if (sent == kIOReturnSuccess) {
+        while (_reports.waiting && !_reports.disconnected && [_reports.condition waitUntilDate:deadline]) {}
+    }
+    NSData *reply = sent == kIOReturnSuccess && !_reports.disconnected ? _reports.reply : nil;
+    _reports.waiting = NO;
+    _reports.failed = reply == nil;
+    BOOL disconnected = _reports.disconnected;
+    [_reports.condition unlock];
+    if (!reply && error) *error = HIDError(disconnected ? @"The i1Display Pro disconnected."
+                    : [NSString stringWithFormat:@"The i1Display Pro did not complete its HID exchange (0x%08x).", sent]);
+    return reply;
+}
+@end

@@ -75,8 +75,7 @@ public struct CorrectionSettings: Codable {
         guard ["", "r", "n"].contains(refresh) else { throw ArgumentError.invalid("Choose automatic, refresh or non-refresh mode.") }
         if !refresh.isEmpty { args += ["-Y", refresh] }
         if source == .files {
-            try validateInput(referenceFile, label: "Reference")
-            if kind == .ccmx { try validateInput(colorimeterFile, label: "Colorimeter") }
+            try validateFileInputs()
             // Inputs are copied into the new session: commas in source paths never
             // collide with ccxxmake's comma-separated -f syntax.
             args += ["-f", kind == .ccss ? "reference.ti3" : "reference.ti3,colorimeter.ti3"]
@@ -103,6 +102,11 @@ public struct CorrectionSettings: Codable {
         guard source == .files else { return }
         try FileManager.default.copyItem(at: URL(fileURLWithPath: referenceFile), to: directory.appendingPathComponent("reference.ti3"))
         if kind == .ccmx { try FileManager.default.copyItem(at: URL(fileURLWithPath: colorimeterFile), to: directory.appendingPathComponent("colorimeter.ti3")) }
+    }
+
+    public func validateFileInputs() throws {
+        try validateInput(referenceFile, label: "Reference")
+        if kind == .ccmx { try validateInput(colorimeterFile, label: "Colorimeter") }
     }
 
     private func validateInput(_ path: String, label: String) throws {

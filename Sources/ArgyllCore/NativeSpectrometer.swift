@@ -1,0 +1,366 @@
+import Foundation
+import CMonitorUSB
+
+public struct NativeMeterReading: Codable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let z: Double
+    public let spectrum: [Double]
+    public let minimumChromaticityLuminance: Double
+    public var chromaticityX: Double? { chromaticity(x) }
+    public var chromaticityY: Double? { chromaticity(y) }
+
+    private func chromaticity(_ component: Double) -> Double? {
+        let total = x + y + z
+        return y >= minimumChromaticityLuminance && total > 0 ? component / total : nil
+    }
+}
+
+public actor NativeI1Pro3Plus {
+    public struct Identity: Sendable {
+        public let serial: UInt32
+        public let firmware: String
+    }
+
+    private var usb: MonitorUSB?
+    private var factory: I1Pro3Factory?
+    private var clock: Double = 0
+    private var minimumTicks: UInt32 = 0
+    private var calibration: DarkCalibration?
+
+    public init() {}
+
+    public func connect() throws -> Identity {
+        try Task.checkCancellation()
+        close()
+        let transport = try MonitorUSB(vendor: 0x0765, product: 0x6009)
+        let firmware = [UInt8](try transport.readControl(0x20, length: 56))
+        let timing = [UInt8](try transport.readControl(0x21, length: 12))
+        guard firmware.count >= 6, timing.count == 12 else { throw invalid("Incomplete meter identification.") }
+        let ticks = timing.little32(0)
+        let period = Double(Float(bitPattern: timing.little32(8)))
+        guard (1...10_000).contains(ticks), (0.000001...0.001).contains(period),
+              (0.001...0.020).contains(Double(ticks) * period) else {
+            throw invalid("Unsupported meter integration clock.")
+        }
+        let request = Data([0, 0, 0, 0, 0, 0x40, 0, 0])
+        let rawFactory = try transport.exchange(0x24, payload: request, length: 16_384, timeout: 5)
+        let factory = try I1Pro3Factory(data: rawFactory)
+        let chip = try transport.readControl(0x26, length: 8)
+        guard chip == factory.chipID else { throw invalid("Factory calibration belongs to a different meter.") }
+        try Task.checkCancellation()
+        self.usb = transport
+        self.factory = factory
+        minimumTicks = ticks
+        clock = period
+        return Identity(serial: factory.serial, firmware: "\(firmware[0]).\(firmware[1])")
+    }
+
+    public func calibrate() throws {
+        calibration = nil
+        guard let usb, let factory else { throw invalid("Connect the i1Pro3 Plus first.") }
+        guard try adapter(usb) == 5 else { throw invalid("Place the meter on its matching white calibration tile.") }
+
+        let shortTicks = minimumTicks
+        let longTicks = ticks(for: 2)
+        let referenceTicks = ticks(for: factory.referenceExposure)
+        let shortCount = min(180, max(16, Int(0.35 / seconds(shortTicks))))
+        let short = try average(capture(usb, ticks: shortTicks, count: shortCount))
+        let long = try average(capture(usb, ticks: longTicks, count: 2))
+        let referenceDark = try average(capture(usb, ticks: referenceTicks, count: 4))
+        // One exposure is sufficient to match the wavelength reference. The meter can cut longer illuminated bursts short.
+        let reference = try capture(usb, ticks: referenceTicks, count: 1, flags: 0x40)[0]
+        let shortAfter = try average(capture(usb, ticks: shortTicks, count: shortCount))
+        guard try adapter(usb) == 5 else { throw invalid("Keep the spectrometer on the calibration tile until calibration completes.") }
+        let shortAverage = zip(short, shortAfter).map { ($0 + $1) / 2 }
+        for (frame, exposure) in [(shortAverage, seconds(shortTicks)), (long, seconds(longTicks))] {
+            let limit = frame[0] + factory.darkFixedLimit + exposure * factory.darkVariableLimit
+            let sensorMean = frame.dropFirst().reduce(0, +) / 128
+            guard sensorMean < limit, frame.allSatisfy({ $0 < 65_535 }) else {
+                throw invalid("Too much light reached the sensor during dark calibration. Reseat the meter on the tile.")
+            }
+        }
+        let elapsed = seconds(longTicks) - seconds(shortTicks)
+        let slopes = zip(long, shortAverage).map { ($0 - $1) / elapsed }
+        let offsets = zip(shortAverage, slopes).map { $0 - $1 * seconds(shortTicks) }
+        guard offsets[0] > 0 else { throw invalid("The dark reference has an invalid shield level.") }
+        let peak = zip(reference.dropFirst(), referenceDark.dropFirst()).map(-)
+        let shift = try factory.wavelengthShift(measured: peak)
+        let temperature = try temperature(usb)
+        calibration = DarkCalibration(offsets: offsets, slopes: slopes, shift: shift, temperature: temperature,
+                                      created: ContinuousClock.now)
+    }
+
+    public func measure() throws -> NativeMeterReading {
+        guard let usb, let factory, let calibration else { throw invalid("Calibrate the meter on its tile first.") }
+        guard calibration.created.duration(to: .now) < .seconds(30 * 60) else {
+            throw invalid("The spectrometer calibration expired. Recalibrate on its tile.")
+        }
+        guard try adapter(usb) == 1 else { throw invalid("Remove the calibration tile or ambient adapter and place the meter against the screen.") }
+        let boardTemperature = try temperature(usb)
+        guard abs(boardTemperature - calibration.temperature) <= 4 else {
+            throw invalid("The meter temperature changed. Recalibrate on its tile.")
+        }
+        let previewCount = min(80, max(8, Int(0.12 / seconds(minimumTicks))))
+        let preview = try average(capture(usb, ticks: minimumTicks, count: previewCount))
+        let previewDark = calibration.dark(shield: preview[0], seconds: seconds(minimumTicks))
+        let maximum = zip(preview.dropFirst(), previewDark).map(-).max() ?? 0
+        guard maximum < factory.saturation else { throw invalid("The spectrometer saturated at its shortest exposure.") }
+        let desired = seconds(minimumTicks) * (0.64 * factory.saturation / max(1, maximum))
+        var exposureTicks = ticks(for: min(2, desired))
+        for _ in 0..<3 {
+            let exposure = seconds(exposureTicks)
+            let sampleCount = min(200, max(2, Int(ceil(1.0 / exposure))))
+            let frames = try capture(usb, ticks: exposureTicks, count: sampleCount)
+            let shield = frames.reduce(0.0) { $0 + $1[0] } / Double(frames.count)
+            let dark = calibration.dark(shield: shield, seconds: exposure)
+            if frames.contains(where: { zip($0.dropFirst(), dark).contains(where: { $0 - $1 >= factory.saturation }) }) {
+                guard exposureTicks > minimumTicks else { break }
+                exposureTicks = max(minimumTicks, exposureTicks / 2)
+                continue
+            }
+            var counts = Array(repeating: 0.0, count: 128)
+            for frame in frames {
+                for cell in counts.indices {
+                    counts[cell] += factory.linearize(frame[cell + 1] - dark[cell])
+                }
+            }
+            let normalized = counts.map { $0 / (Double(frames.count) * exposure) }
+            let deltaTemperature = boardTemperature - calibration.temperature
+            let spectrum = factory.spectrum(counts: normalized, shift: calibration.shift, deltaTemperature: deltaTemperature)
+            try Task.checkCancellation()
+            return try CIE1931.reading(spectrum: spectrum)
+        }
+        throw invalid("The spectrometer saturated. Lower the displayed patch brightness and retry.")
+    }
+
+    public func close() {
+        calibration = nil
+        factory = nil
+        usb = nil
+    }
+
+    private func capture(_ usb: MonitorUSB, ticks: UInt32, count: Int, flags: UInt32 = 0) throws -> [[Double]] {
+        try Task.checkCancellation()
+        let words = [UInt32(count), ticks, flags].map(\.littleEndian)
+        let payload = words.withUnsafeBytes { Data($0) }
+        let bytes = [UInt8](try usb.exchange(0x27, payload: payload, length: UInt(count * 268),
+                                            timeout: 2 + Double(count) * seconds(ticks)))
+        guard bytes.count == count * 268 else { throw invalid("The spectrometer returned an incomplete sample burst.") }
+        let status = [UInt8](try usb.readControl(0x2b, length: 4))
+        guard status.count == 4, status.little32(0) == 0 else { throw invalid("The spectrometer reported a measurement error.") }
+        try Task.checkCancellation()
+        return stride(from: 0, to: bytes.count, by: 268).map { offset in
+            var shield = 0.0
+            for cell in 0..<5 { shield += Double(bytes.little16(offset + 2 * cell)) }
+            let pixels = (0..<128).map { cell in Double(bytes.little16(offset + 12 + 2 * cell)) }
+            return [shield / 5] + pixels
+        }
+    }
+
+    private func average(_ frames: [[Double]]) -> [Double] {
+        (0..<129).map { index in frames.reduce(0.0) { $0 + $1[index] } / Double(frames.count) }
+    }
+
+    private func adapter(_ usb: MonitorUSB) throws -> UInt8 {
+        guard let value = try usb.readControl(0x38, length: 1).first else { throw invalid("The meter head sensor did not respond.") }
+        return value
+    }
+
+    private func temperature(_ usb: MonitorUSB) throws -> Double {
+        let bytes = [UInt8](try usb.readControl(0x2c, length: 4))
+        guard bytes.count == 4 else { throw invalid("The meter temperature did not respond.") }
+        let celsius = Double(Float(bitPattern: bytes.little32(0)))
+        guard (-10...70).contains(celsius) else { throw invalid("The meter reported an invalid temperature.") }
+        return celsius
+    }
+
+    private func seconds(_ ticks: UInt32) -> Double { Double(ticks) * clock }
+    private func ticks(for seconds: Double) -> UInt32 { max(minimumTicks, UInt32((seconds / clock).rounded())) }
+}
+
+private struct DarkCalibration {
+    let offsets: [Double]
+    let slopes: [Double]
+    let shift: Double
+    let temperature: Double
+    let created: ContinuousClock.Instant
+
+    func dark(shield: Double, seconds: Double) -> [Double] {
+        let scaled = (shield - seconds * slopes[0]) / offsets[0]
+        return (1..<129).map { offsets[$0] * scaled + slopes[$0] * seconds }
+    }
+}
+
+private func invalid(_ message: String) -> ArgumentError { .invalid(message) }
+
+private extension [UInt8] {
+    func little16(_ offset: Int) -> UInt32 { UInt32(self[offset]) | UInt32(self[offset + 1]) << 8 }
+    func little32(_ offset: Int) -> UInt32 { little16(offset) | little16(offset + 2) << 16 }
+    func big16(_ offset: Int) -> UInt32 { UInt32(self[offset]) << 8 | UInt32(self[offset + 1]) }
+    func big32(_ offset: Int) -> UInt32 { big16(offset) << 16 | big16(offset + 2) }
+}
+
+struct I1Pro3Factory {
+    let chipID: Data
+    let serial: UInt32
+    let saturation: Double
+    let darkFixedLimit: Double
+    let darkVariableLimit: Double
+    let referenceExposure: Double
+    private let maximumWavelengthError: Double
+    private let thermalSlope: Double
+    private let wavelengths: [Double]
+    private let referenceSpectrum: [Double]
+    private let gains: [Double]
+    private let linearity: [Double]
+    private let strayLight: [Double]
+
+    init(data: Data) throws {
+        let bytes = [UInt8](data)
+        guard bytes.count == 16_384, bytes.big32(4) == 1,
+              Self.checksum(bytes[4..<24]) == bytes.big32(0) else {
+            throw invalid("The meter reported unsupported or damaged calibration memory.")
+        }
+        let base = Int(bytes.big16(0x10))
+        let end = base + 0x2c50
+        guard base >= 24, end <= bytes.count,
+              Self.checksum(bytes[base + 4..<base + 0x298] + bytes[base + 0x2b0..<end]) == bytes.big32(base),
+              bytes.big32(base + 0x2b0) == 0x20, bytes.big32(base + 0x2c0) & 0x30 == 0x30 else {
+            throw invalid("This driver requires a revision-1 i1Pro3 Plus with intact factory calibration.")
+        }
+        func number(_ offset: Int) -> Double { Double(Float(bitPattern: bytes.big32(base + offset))) }
+        self.chipID = Data(bytes[base + 0x2b8..<base + 0x2c0])
+        self.serial = bytes.big32(base + 0x28c)
+        self.saturation = Double(bytes.big32(base + 0x288))
+        self.darkFixedLimit = number(0x2cc)
+        self.darkVariableLimit = number(0x2c8)
+        self.referenceExposure = number(0x284)
+        self.maximumWavelengthError = number(0x4f0)
+        self.thermalSlope = number(0x2c4c)
+        self.wavelengths = (0..<128).map { number(0x1124 + 4 * $0) }
+        self.referenceSpectrum = (0..<128).map { Double(bytes.big16(base + 0x2f0 + 2 * $0)) }
+        self.gains = (0..<36).map { number(0x13c + 4 * $0) }
+        self.linearity = (0..<4).map { number(0x0c + 4 * $0) }
+        let scale = number(0xf20)
+        self.strayLight = (0..<(36 * 36)).map { index in
+            let encoded = Int16(bitPattern: UInt16(bytes.big16(base + 0x500 + 2 * index)))
+            return Double(encoded) * scale / 32_767
+        }
+        guard (1_000...65_535).contains(saturation), (0.01...0.5).contains(referenceExposure),
+              (0.1...10).contains(maximumWavelengthError), abs(thermalSlope) < 1,
+              darkFixedLimit.isFinite, darkVariableLimit.isFinite, scale.isFinite,
+              wavelengths.first! < 373, wavelengths.last! > 737,
+              zip(wavelengths, wavelengths.dropFirst()).allSatisfy({ $0 < $1 }),
+              gains.allSatisfy({ $0.isFinite && $0 > 0 }), linearity.allSatisfy(\.isFinite) else {
+            throw invalid("The factory calibration contains invalid optical coefficients.")
+        }
+    }
+
+    private static func checksum(_ values: some Sequence<UInt8>) -> UInt32 {
+        var crc = UInt32.max
+        for value in values {
+            crc ^= UInt32(value)
+            for _ in 0..<8 { crc = (crc >> 1) ^ (crc & 1 == 1 ? 0x82f63b78 : 0) }
+        }
+        return ~crc
+    }
+
+    func linearize(_ count: Double) -> Double {
+        linearity.reversed().reduce(0) { $0 * count + $1 }
+    }
+
+    func wavelengthShift(measured: [Double]) throws -> Double {
+        let referenceMax = referenceSpectrum.max() ?? 0
+        let measuredMax = measured.max() ?? 0
+        guard referenceMax > 500, measuredMax > 500, measuredMax < saturation else {
+            throw invalid("The wavelength-reference signal was too weak or saturated.")
+        }
+        let peakBins = referenceSpectrum.indices.filter { referenceSpectrum[$0] > referenceMax * 0.15 }
+        let measuredShape = measured.map { $0 / measuredMax }
+        let maxShift = min(maximumWavelengthError, 8) / 2.5
+        let candidates = stride(from: -maxShift, through: maxShift, by: 0.02).map { shift in
+            let error = peakBins.reduce(0.0) {
+                let expected = referenceSpectrum[$1] / referenceMax
+                let observed = Self.interpolate(measuredShape, index: Double($1) + shift)
+                return $0 + pow(expected - observed, 2)
+            }
+            return (shift, error / Double(peakBins.count))
+        }
+        guard let best = candidates.min(by: { $0.1 < $1.1 }),
+              abs(best.0) < maxShift - 0.03, best.1 < 0.02,
+              let peak = referenceSpectrum.firstIndex(of: referenceMax) else {
+            throw invalid("The wavelength reference disagrees with factory calibration. Reseat the meter and retry.")
+        }
+        let cell = Double(127 - peak)
+        guard abs(Self.interpolate(wavelengths, index: cell - best.0) - wavelengths[Int(cell)]) <= maximumWavelengthError else {
+            throw invalid("The wavelength reference drift exceeds the factory limit.")
+        }
+        return best.0
+    }
+
+    func spectrum(counts: [Double], shift: Double, deltaTemperature: Double) -> [Double] {
+        let values = Array(counts.reversed())
+        let calibrated = wavelengths.indices.map {
+            Self.interpolate(wavelengths, index: Double($0) + shift) + thermalSlope * deltaTemperature
+        }
+        let bands = (0..<36).map { band -> Double in
+            let center = Double(380 + band * 10)
+            // Midpoint quadrature through the triangular 10 nm bandpass.
+            return (0..<80).reduce(0) { sum, step in
+                let delta = (Double(step) + 0.5) / 4 - 10
+                let sensor = Self.interpolateSpectrum(at: center + delta, wavelengths: calibrated, values: values)
+                return sum + sensor * (1 - abs(delta) / 10) / 40
+            }
+        }
+        return (0..<36).map { band in
+            let leakage = (0..<36).reduce(0.0) { $0 + bands[$1] * strayLight[band * 36 + $1] }
+            return (bands[band] + leakage) * gains[band]
+        }
+    }
+
+    private static func interpolate(_ samples: [Double], index: Double) -> Double {
+        let lo = max(0, min(samples.count - 2, Int(floor(index))))
+        return samples[lo] + (index - Double(lo)) * (samples[lo + 1] - samples[lo])
+    }
+
+    private static func interpolateSpectrum(at wavelength: Double, wavelengths: [Double], values: [Double]) -> Double {
+        let upper = wavelengths.firstIndex(where: { $0 > wavelength }) ?? (wavelengths.count - 1)
+        let start = max(0, min(wavelengths.count - 4, upper - 2))
+        let window = start..<(start + 4)
+        return window.reduce(0) { total, sample in
+            let weight = window.filter { $0 != sample }.reduce(1.0) {
+                $0 * (wavelength - wavelengths[$1]) / (wavelengths[sample] - wavelengths[$1])
+            }
+            return total + values[sample] * weight
+        }
+    }
+}
+
+enum CIE1931 {
+    // CIE DS xvudnb9b, CC BY-SA 4.0. The resource is the unmodified 1 nm table.
+    static let curves: Result<[[Double]], Error> = Result {
+        guard let url = Bundle.module.url(forResource: "CIE_xyz_1931_2deg", withExtension: "csv") else {
+            throw invalid("The CIE standard observer dataset is missing.")
+        }
+        return try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map { line in
+            let row = line.split(separator: ",").compactMap { Double($0) }
+            guard row.count == 4 else { throw invalid("The CIE standard observer dataset is invalid.") }
+            return row
+        }
+    }
+
+    static func reading(spectrum: [Double]) throws -> NativeMeterReading {
+        guard spectrum.count == 36, spectrum.allSatisfy(\.isFinite) else { throw invalid("The meter produced an invalid spectrum.") }
+        let observer = try curves.get()
+        var xyz = SIMD3<Double>.zero
+        for row in observer where (380...730).contains(row[0]) {
+            let band = (row[0] - 380) / 10
+            let index = min(34, Int(band))
+            let intensity = spectrum[index] + (band - Double(index)) * (spectrum[index + 1] - spectrum[index])
+            let edgeWeight = row[0] == 380 || row[0] == 730 ? 0.5 : 1.0
+            xyz += (0.683 * intensity * edgeWeight) * SIMD3(row[1], row[2], row[3])
+        }
+        return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: spectrum, minimumChromaticityLuminance: 0.2)
+    }
+}

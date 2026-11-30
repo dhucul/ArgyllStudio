@@ -75,11 +75,11 @@ process.stdout.write(JSON.stringify({allowed: context.installationCheck(), direc
                 self.assertTrue(result["allowed"])
                 self.assertEqual(result["directory"], directory)
 
-    def test_gui_blocks_incomplete_installation_and_explains_homebrew_setup(self):
-        result = self.gui_check(self.output, [str(self.bin / t) for t in REQUIREMENTS["tools"][:-1]])
-        self.assertFalse(result["allowed"])
-        self.assertEqual(result["result"]["type"], "Fatal")
-        self.assertIn("brew install argyll-cms", result["result"]["message"])
+    def test_gui_allows_missing_and_incomplete_optional_argyll_installations(self):
+        for tools in ([], [str(self.bin / t) for t in REQUIREMENTS["tools"][:-1]]):
+            result = self.gui_check(self.output, tools)
+            self.assertTrue(result["allowed"])
+            self.assertIsNone(result["directory"])
 
     def test_gui_blocks_an_unsupported_macos(self):
         result = self.gui_check(self.output, [str(self.bin / t) for t in REQUIREMENTS["tools"]], "13.6")
@@ -93,16 +93,16 @@ process.stdout.write(JSON.stringify({allowed: context.installationCheck(), direc
         self.assertIn(str(self.bin), result.stdout)
         self.assertFalse((self.root / "executed").exists())
 
-    def test_preinstall_rejects_missing_and_nonexecutable_tools(self):
+    def test_preinstall_accepts_missing_and_nonexecutable_optional_tools(self):
         self.complete_installation()
         (self.bin / "spotread").chmod(0o644)
         result = self.preinstall()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("brew install argyll-cms", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Optional ArgyllCMS tools unavailable", result.stdout)
         (self.bin / "spotread").unlink()
-        self.assertNotEqual(self.preinstall().returncode, 0)
+        self.assertEqual(self.preinstall().returncode, 0)
 
-    def test_preinstall_accepts_symlinks_and_rejects_broken_links(self):
+    def test_preinstall_detects_usable_symlinks_without_blocking_on_broken_links(self):
         self.complete_installation()
         keg = self.root / "keg"
         self.bin.rename(keg)
@@ -111,7 +111,9 @@ process.stdout.write(JSON.stringify({allowed: context.installationCheck(), direc
             (self.bin / tool).symlink_to(keg / tool)
         self.assertEqual(self.preinstall().returncode, 0)
         (keg / "spotread").unlink()
-        self.assertNotEqual(self.preinstall().returncode, 0)
+        result = self.preinstall()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Optional ArgyllCMS tools unavailable", result.stdout)
 
     def test_preinstall_rejects_other_installation_volumes(self):
         self.complete_installation()

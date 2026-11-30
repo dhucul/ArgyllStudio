@@ -1,0 +1,5 @@
+module CMonitorUSB {
+    header "MonitorUSB.h"
+    header "MonitorHID.h"
+    export *
+}

@@ -43,21 +43,22 @@ public final class TerminalRunner {
                     if length > 0 {
                         let text = String(decoding: pending.prefix(length), as: UTF8.self)
                         pending.removeFirst(length)
-                        DispatchQueue.main.async { output(text) }
+                        // Limit queued UI work if a failing tool floods its terminal.
+                        DispatchQueue.main.sync { output(text) }
                     } else if pending.count > 8192 {
                         let text = String(decoding: pending, as: UTF8.self); pending.removeAll()
-                        DispatchQueue.main.async { output(text) }
+                        DispatchQueue.main.sync { output(text) }
                     }
                 } else if count < 0, errno == EINTR { continue } else { break }
             }
             if !pending.isEmpty {
                 let text = String(decoding: pending, as: UTF8.self)
-                DispatchQueue.main.async { output(text) }
+                DispatchQueue.main.sync { output(text) }
             }
             let status = Int32(argyll_wait(child))
             DispatchQueue.main.async {
-                guard let self, self.generation == token else { return }
                 Darwin.close(descriptor)
+                guard let self, self.generation == token else { return }
                 self.master = -1; self.pid = 0; self.isRunning = false
                 completion(status)
             }

@@ -25,6 +25,15 @@ struct ProfileFile: Identifiable {
     var size: Int
 }
 
+enum DirectMeasurementStage {
+    case opening, tile, calibrating, ready, reading, stopping
+}
+
+enum DirectInstrument: String, CaseIterable {
+    case spectrometer = "X-Rite i1Pro3 Plus"
+    case colorimeter = "X-Rite i1Display Pro"
+}
+
 // Tests provide a memory-only store so fixtures never create macOS preference domains.
 protocol StudioPreferences: AnyObject {
     func data(forKey defaultName: String) -> Data?
@@ -56,6 +65,8 @@ final class StudioModel: ObservableObject {
     @Published private(set) var correctionProgress = CorrectionProgress()
     @Published private(set) var correctionInstrumentChoices: [DeviceChoice] = []
     @Published private(set) var correctionSaved = false
+    @Published private(set) var correlationResult: MonitorCorrelation?
+    @Published private(set) var correlationReportURL: URL?
     @Published var binaryPath = "/opt/homebrew/bin" { didSet { persist() } }
     @Published var outputPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/ArgyllStudio").path { didSet { persist() } }
     @Published var discovery = Discovery(help: "")
@@ -70,6 +81,20 @@ final class StudioModel: ObservableObject {
     @Published var reportExtra = ""
     @Published var measurementMode: DisplayMeasurementMode = .native
     @Published var showWhitePatch = true
+    @Published private(set) var directStage: DirectMeasurementStage?
+    @Published var directInstrument: DirectInstrument = .spectrometer
+    @Published var directDisplayID: UInt32 = 0
+    @Published var useNativeCalibration = true
+    @Published var nativeWorkflowKind: NativeMonitorWorkflowKind = .calibrateAndProfile
+    @Published var nativeTone: MonitorToneCurve = .gamma22
+    @Published var nativeWhitePoint: MonitorWhitePoint = .d65
+    @Published var nativeUsesColorimeterCorrection = false
+    @Published private(set) var nativeMonitorReport: NativeMonitorReport?
+    @Published private(set) var nativeMonitorFolder: URL?
+    @Published private(set) var nativeWorkflowActive = false
+    @Published var directPatchLevel = 100.0 {
+        didSet { directPatch?.update(level: directPatchLevel / 100) }
+    }
     @Published private(set) var whiteReadoutNotice: String?
     @Published var latestReading: WhiteReading?
     @Published var readings: [WhiteReading] = []
@@ -105,6 +130,7 @@ final class StudioModel: ObservableObject {
     private var activeObserver = "1931_2"
     private var activeObserverName = "CIE 1931 · 2° (standard)"
     private var activeObserverSHA256: String?
+    private var activeCorrectionPath = ""
     private var awakeToken: NSObjectProtocol?
     private var logHandle: FileHandle?
     private var probeID = UUID()
@@ -113,11 +139,34 @@ final class StudioModel: ObservableObject {
     private var importedProfileURLs: [URL] = []
     private var pendingCorrectionURL: URL?
     private var correctionSaveRequested = false
+    private var correlationTask: Task<Void, Never>?
+    private let directMeter = NativeI1Pro3Plus()
+    private let directColorimeter = NativeI1DisplayPro()
+    private var directTask: Task<Void, Never>?
+    private var directPatch: NativeDisplayPatch?
+    private var directReadings: [DirectReading] = []
+    private var nativeOptions: NativeMonitorOptions?
+    private var nativeWorkflow: NativeMonitorWorkflow?
+    private var nativeAssignment: Task<Void, Never>?
+    private let i1Pro3Connections: () -> Set<UInt64>?
+    private var instrumentWatch: Task<Void, Never>?
+    private var instrumentAtLaunch: UInt64?
+    private var instrumentOutputTail = ""
+    private var watchingInstrumentCommand = false
     private let defaults: any StudioPreferences
     private var ready = false
 
-    init(defaults: any StudioPreferences = UserDefaults.standard) {
+    private struct DirectReading: Encodable {
+        let date: Date
+        let patchPercent: Double
+        let meter: String
+        let measurement: NativeMeterReading
+    }
+
+    init(defaults: any StudioPreferences = UserDefaults.standard,
+         i1Pro3Connections: @escaping () -> Set<UInt64>? = I1Pro3USB.connectionIDs) {
         self.defaults = defaults
+        self.i1Pro3Connections = i1Pro3Connections
         if let data = defaults.data(forKey: "calibrationSettings"), let saved = try? JSONDecoder().decode(CalibrationSettings.self, from: data) { settings = saved }
         if let data = defaults.data(forKey: "correctionSettings"), let saved = try? JSONDecoder().decode(CorrectionSettings.self, from: data) { correctionSettings = saved }
         settings.observer = CIEObserver.commandValue(settings.observer)
@@ -152,25 +201,46 @@ final class StudioModel: ObservableObject {
     var calibrationPreviewError: String? {
         do { _ = try settings.plan(base: "monitor"); return nil } catch { return error.localizedDescription }
     }
-    var measurementCommand: Command? { try? buildMeasurementCommand() }
+    var measurementCommand: Command? { measurementMode == .direct ? nil : try? buildMeasurementCommand() }
     var measurementPreviewError: String? {
+        guard measurementMode != .direct else { return nil }
         do { _ = try buildMeasurementCommand(); return nil } catch { return error.localizedDescription }
     }
     var isSpotMeasurement: Bool { measurementMode == .spot }
     var takingSpotReadings: Bool { whiteSession && activeMeasurementMode == .spot }
     var canStart: Bool { !running && !detecting && !runner.isRunning && !patchRunner.isRunning && available.contains(.dispcal) && calibrationPreviewError == nil }
     var canStartMeasurement: Bool {
-        !running && !detecting && !runner.isRunning && !patchRunner.isRunning && available.contains(measurementMode.tool)
+        if measurementMode == .direct {
+            return !running && !detecting && !runner.isRunning && !patchRunner.isRunning
+        }
+        return !running && !detecting && !runner.isRunning && !patchRunner.isRunning && available.contains(measurementMode.tool)
             && (measurementMode != .spot || !showWhitePatch || available.contains(.dispwin))
             && measurementPreviewError == nil
     }
-    var correctionCommand: Command? { try? buildCorrectionCommand() }
+    var usesNativeCorrelation: Bool {
+        correctionSettings.kind == .ccmx && correctionSettings.source == .files
+            && CIEObserver.commandValue(settings.observer) == "1931_2"
+            && correctionSettings.extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var correctionCommand: Command? { usesNativeCorrelation ? nil : try? buildCorrectionCommand() }
     var correctionPreviewError: String? {
-        do { _ = try buildCorrectionCommand(); return nil } catch { return error.localizedDescription }
+        do {
+            if usesNativeCorrelation { try validateNativeCorrelation() }
+            else { _ = try buildCorrectionCommand() }
+            return nil
+        } catch { return error.localizedDescription }
     }
     var canStartCorrection: Bool {
         !running && !detecting && !runner.isRunning && !patchRunner.isRunning
-            && available.contains(.ccxxmake) && correctionPreviewError == nil
+            && (usesNativeCorrelation || available.contains(.ccxxmake)) && correctionPreviewError == nil
+    }
+
+    private func validateNativeCorrelation() throws {
+        try correctionSettings.validateFileInputs()
+        _ = try correctionSettings.outputName()
+        guard !correctionSettings.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ArgumentError.invalid("Enter a description for the matrix.")
+        }
     }
 
     private func buildCorrectionCommand() throws -> Command {
@@ -181,6 +251,10 @@ final class StudioModel: ObservableObject {
 
     func startCorrection() {
         guard canStartCorrection else { return }
+        if usesNativeCorrelation {
+            startNativeCorrelation()
+            return
+        }
         do {
             let command = try buildCorrectionCommand()
             let directory = try newSession(kind: "Correction")
@@ -189,6 +263,59 @@ final class StudioModel: ObservableObject {
             try JSONEncoder().encode(settings).write(to: directory.appendingPathComponent("settings.json"))
             try command.preview.write(to: directory.appendingPathComponent("commands.txt"), atomically: true, encoding: .utf8)
             run([command], directory: directory, correctionOutput: directory.appendingPathComponent(try correctionSettings.outputName()))
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func startNativeCorrelation() {
+        do {
+            let draft = correctionSettings
+            let display = draft.displayName.isEmpty ? ((try? selectedNativeDisplay().localizedName) ?? displayName) : draft.displayName
+            let directory = try newSession(kind: "Monitor correlation")
+            try draft.copyInputs(to: directory)
+            try JSONEncoder().encode(draft).write(to: directory.appendingPathComponent("correction-settings.json"))
+            let destination = directory.appendingPathComponent(try draft.outputName())
+            let report = directory.appendingPathComponent("near-black-validation.csv")
+            let technology = ["l": "LCD", "o": "OLED", "c": "CRT", "m": "Plasma"][draft.technology] ?? ""
+            resetCorrectionProgress()
+            correlationResult = nil; correlationReportURL = nil
+            running = true; cancelled = false; sessionFailure = nil
+            currentDirectory = directory; currentTitle = "Fit monitor correction"
+            status = "Running"; error = nil; notice = nil; log = ""
+            let logURL = directory.appendingPathComponent("correlation.log")
+            sessionLogURL = logURL
+            if FileManager.default.createFile(atPath: logURL.path, contents: nil) {
+                logHandle = try? FileHandle(forWritingTo: logURL)
+            }
+            appendLog("Fitting a native 3×3 matrix from paired absolute XYZ. Neutral patches at 0–10% are reserved for validation.\n")
+            let work = Task.detached(priority: .userInitiated) {
+                let reference = try MonitorMeasurements(url: directory.appendingPathComponent("reference.ti3"))
+                let colorimeter = try MonitorMeasurements(url: directory.appendingPathComponent("colorimeter.ti3"))
+                let result = try MonitorCorrelation(reference: reference, colorimeter: colorimeter)
+                let matrix = try result.ccmx(name: draft.name, display: display, technology: technology,
+                                             refresh: draft.refresh, reference: reference, colorimeter: colorimeter)
+                _ = try CorrectionDocument(text: matrix)
+                return (result, matrix)
+            }
+            correlationTask = Task { [weak self] in
+                guard let self else { return }
+                defer { self.correlationTask = nil }
+                do {
+                    let (result, matrix) = try await work.value
+                    try Task.checkCancellation()
+                    try result.validationCSV.write(to: report, atomically: true, encoding: .utf8)
+                    try matrix.write(to: destination, atomically: true, encoding: .utf8)
+                    self.correlationResult = result; self.correlationReportURL = report
+                    self.pendingCorrectionURL = destination
+                    self.appendLog("Fit patches: \(result.fitPatchCount). Near-black validation patches within the reference range: \(result.validationCount) of \(result.validation.count).\n")
+                    self.finish(success: true)
+                } catch {
+                    if !self.cancelled {
+                        self.error = error.localizedDescription
+                        self.appendLog("Correlation failed. \(error.localizedDescription)\n")
+                    }
+                    self.finish(success: false)
+                }
+            }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -255,11 +382,19 @@ final class StudioModel: ObservableObject {
         loadHelp(extended: true)
     }
 
-    func refresh() {
+    func refresh(discoverLegacy: Bool = true) {
         guard !running, !detecting else { return }
         available = ToolLocator.available(in: binURL)
         refreshProfiles()
-        guard available.contains(.dispcal) else { discovery = Discovery(help: ""); error = "Choose the ArgyllCMS bin folder in Settings."; return }
+        if !discoverLegacy {
+            if measurementMode == .native { measurementMode = .direct }
+            return
+        }
+        guard available.contains(.dispcal) else {
+            discovery = Discovery(help: "")
+            if measurementMode == .native { measurementMode = .direct }
+            return
+        }
         detecting = true; probeLog = ""
         let token = UUID(); probeID = token
         do {
@@ -304,8 +439,33 @@ final class StudioModel: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
+    var canStartNativeCalibration: Bool {
+        !running && !detecting && !runner.isRunning && !patchRunner.isRunning
+    }
+
+    func startNativeCalibration() {
+        guard canStartNativeCalibration else { return }
+        let name = settings.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.utf16.count <= 160 else { error = "Enter a profile name of up to 160 characters."; return }
+        let brightness = settings.luminance.trimmingCharacters(in: .whitespacesAndNewlines)
+        let y = Double(brightness)
+        if nativeWorkflowKind.includesCalibration, !brightness.isEmpty, y.map({ (1...10_000).contains($0) }) != true {
+            error = "Enter a target between 1 and 10,000 cd/m² or leave it blank for the maximum at this white point."
+            return
+        }
+        let target = nativeWorkflowKind.includesCalibration ? MonitorCalibrationTarget(luminance: y, whitePoint: nativeWhitePoint, tone: nativeTone) : nil
+        let correction = nativeUsesColorimeterCorrection && directInstrument == .colorimeter && !settings.correction.isEmpty
+            ? URL(fileURLWithPath: settings.correction) : nil
+        startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target, buildProfile: nativeWorkflowKind.includesProfile,
+                                                               correction: correction))
+    }
+
     func startWhiteMeasurement() {
         guard !running, !detecting, !runner.isRunning, !patchRunner.isRunning else { return }
+        if measurementMode == .direct {
+            startDirectMeasurement()
+            return
+        }
         if measurementMode != .spot {
             do {
                 let command = try buildMeasurementCommand()
@@ -338,6 +498,229 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    private func startDirectMeasurement(options: NativeMonitorOptions? = nil) {
+        do {
+            let directory = try newSession(kind: options == nil ? "Direct USB" : "Native monitor calibration")
+            nativeOptions = options
+            nativeWorkflowActive = options != nil
+            if options != nil {
+                lastProfile = nil; nativeMonitorReport = nil; nativeMonitorFolder = nil
+            }
+            running = true; cancelled = false; sessionFailure = nil
+            currentDirectory = directory; currentTitle = "Connect the \(directInstrument.rawValue)"
+            status = "Running"; error = nil; notice = nil
+            latestReading = nil; whiteReadoutNotice = nil; sessionStarted = Date()
+            stageIndex = 0; stageCount = 0; directReadings = []; log = ""; patchProgress = nil
+            let logURL = directory.appendingPathComponent("native-meter.log")
+            sessionLogURL = logURL
+            if FileManager.default.createFile(atPath: logURL.path, contents: nil) {
+                logHandle = try? FileHandle(forWritingTo: logURL)
+            }
+            awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Native monitor measurement")
+            directStage = .opening
+            runDirectOperation {
+                if self.directInstrument == .spectrometer {
+                    let meter = try await self.directMeter.connect()
+                    try Task.checkCancellation()
+                    self.appendLog("Connected to i1Pro3 Plus \(meter.serial), firmware \(meter.firmware).\n")
+                    self.currentTitle = "Place the spectrometer on its calibration tile"
+                    self.directStage = .tile
+                } else {
+                    let firmware = try await self.directColorimeter.connect()
+                    try Task.checkCancellation()
+                    self.appendLog("Connected to i1Display Pro, firmware \(firmware).\n")
+                    try self.showDirectPatch()
+                }
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func calibrateDirectMeter() {
+        guard directStage == .tile else { return }
+        directStage = .calibrating
+        currentTitle = "Calibrate wavelength and dark reference"
+        runDirectOperation {
+            try await self.directMeter.calibrate()
+            try Task.checkCancellation()
+            self.appendLog("Dark and wavelength calibration complete.\n")
+            try self.showDirectPatch()
+        }
+    }
+
+    private func showDirectPatch() throws {
+        let screen = try selectedNativeDisplay()
+        directDisplayID = NativeDisplayPatch.id(of: screen)
+        if let options = nativeOptions {
+            let matrix: [[Double]]?
+            if let correction = options.correction {
+                let document = try CorrectionDocument(url: correction)
+                let meter = document.metadata["INSTRUMENT"]?.lowercased().filter(\.isLetter)
+                guard let coefficients = document.matrix, document.metadata["DISPLAY_TYPE_BASE_ID"] == "1",
+                      meter?.contains("idisplaypro") == true || meter?.contains("idisplay") == true,
+                      document.metadata["DISPLAY"]?.localizedCaseInsensitiveContains(screen.localizedName) == true else {
+                    throw ArgumentError.invalid("Use a CCMX for this display and the i1Display Pro’s non-refresh base mode (1).")
+                }
+                matrix = coefficients
+            } else {
+                matrix = nil
+            }
+            let meter = directInstrument
+            let workflow = try NativeMonitorWorkflow(screen: screen, meter: meter.rawValue,
+                                                     correction: options.correction?.lastPathComponent,
+                                                     lowLightLimit: meter == .spectrometer || matrix != nil ? 0.2 : 0) { [unowned self] in
+                let sample = try await self.readDirectMeter()
+                let xyz = SIMD3(sample.x, sample.y, sample.z)
+                guard let matrix else { return xyz }
+                return SIMD3(
+                    xyz.x * matrix[0][0] + xyz.y * matrix[0][1] + xyz.z * matrix[0][2],
+                    xyz.x * matrix[1][0] + xyz.y * matrix[1][1] + xyz.z * matrix[1][2],
+                    xyz.x * matrix[2][0] + xyz.y * matrix[2][1] + xyz.z * matrix[2][2]
+                )
+            }
+            nativeWorkflow = workflow
+            directPatch = workflow.patch
+        } else {
+            directPatch = NativeDisplayPatch(screen: screen, level: directPatchLevel / 100)
+        }
+        appendLog("Test patch on \(screen.localizedName).\n")
+        currentTitle = "Place the meter on the display patch"
+        directStage = .ready
+    }
+
+    func takeDirectReading() {
+        guard directStage == .ready, nativeOptions == nil, let directory = currentDirectory else { return }
+        directStage = .reading; currentTitle = "Measure the display patch"
+        let level = directPatchLevel
+        runDirectOperation {
+            guard NSScreen.screens.contains(where: { NativeDisplayPatch.id(of: $0) == self.directDisplayID }) else {
+                throw ArgumentError.invalid("The selected display is disconnected.")
+            }
+            try await Task.sleep(for: .milliseconds(350))
+            let reading = try await self.readDirectMeter()
+            try Task.checkCancellation()
+            let record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue)
+            let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue, measurement: reading)
+            let samples = self.directReadings + [sample]
+            try JSONEncoder().encode(samples).write(to: directory.appendingPathComponent("spectra.json"), options: .atomic)
+            self.directReadings = samples
+            self.saveReading(record)
+            self.whiteReadoutNotice = record.chromaticityReliable == false
+                ? self.directInstrument == .spectrometer ? "Below the i1Pro3 Plus’s specified 0.2 cd/m² range. Chromaticity is withheld." : "Chromaticity is unavailable for this reading."
+                : nil
+            self.appendLog("Patch \(level)% · XYZ \(reading.x), \(reading.y), \(reading.z).\n")
+            self.currentTitle = "Ready to measure"
+            self.directStage = .ready
+        }
+    }
+
+    private func readDirectMeter() async throws -> NativeMeterReading {
+        if directInstrument == .spectrometer { return try await directMeter.measure() }
+        return try await directColorimeter.measure()
+    }
+
+    func measureNativeChart() {
+        guard directStage == .ready, let options = nativeOptions, let workflow = nativeWorkflow,
+              let directory = currentDirectory else { return }
+        directStage = .reading
+        runDirectOperation {
+            let (report, profile) = try await workflow.run(name: options.name, target: options.target, profile: options.buildProfile,
+                                                          directory: directory) { title, progress in
+                self.currentTitle = title; self.patchProgress = progress
+            }
+            self.nativeMonitorReport = report; self.nativeMonitorFolder = directory
+            self.lastProfile = profile
+            if let unavailable = report.calibrationUnavailable {
+                self.notice = "ICC profile created for the current display response. \(unavailable)"
+            } else if report.targetsMet == false {
+                self.notice = "The measured calibration missed one or more targets."
+            } else {
+                self.notice = report.calibrated ? "Calibration verified and saved" : "ICC profile measured and saved"
+            }
+            await self.endDirectMeasurement()
+        }
+    }
+
+    private func runDirectOperation(_ operation: @escaping @MainActor () async throws -> Void) {
+        directTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.directTask = nil }
+            do {
+                try await operation()
+            } catch {
+                let message = self.cancelled && !(error is NativeDisplayRestoreError) ? nil : error.localizedDescription
+                if let message { self.appendLog("Native measurement stopped. \(message)\n") }
+                await self.endDirectMeasurement(error: message)
+            }
+        }
+    }
+
+    private func endDirectMeasurement(error message: String? = nil) async {
+        directPatch?.close(); directPatch = nil
+        await directMeter.close()
+        await directColorimeter.close()
+        nativeOptions = nil; nativeWorkflow = nil; nativeWorkflowActive = false
+        directStage = nil
+        if let message { error = message }
+        finish(success: message == nil)
+    }
+
+    private func selectedNativeDisplay() throws -> NSScreen {
+        let selected = directDisplayID == 0 ? NSScreen.main : NSScreen.screens.first { NativeDisplayPatch.id(of: $0) == directDisplayID }
+        guard let selected else { throw ArgumentError.invalid("The selected display is disconnected.") }
+        return selected
+    }
+
+    func installNativeProfile(_ url: URL, report: NativeMonitorReport?) {
+        guard !running, !detecting else { return }
+        running = true; cancelled = false; status = "Running"; error = nil
+        currentTitle = "Assign ICC profile in ColorSync"
+        nativeAssignment = Task { [weak self] in
+            guard let self else { return }
+            defer { self.nativeAssignment = nil }
+            do {
+                let display: UInt32
+                let name: String
+                if let report {
+                    display = try NativeProfileAssignment.display(for: report.displayUUID)
+                    name = report.displayName
+                } else {
+                    let screen = try self.selectedNativeDisplay()
+                    display = NativeDisplayPatch.id(of: screen)
+                    name = screen.localizedName
+                }
+                try await NativeProfileAssignment.install(url, display: display, report: report)
+                self.notice = "ICC profile active on \(name)"
+                self.finish(success: true)
+            } catch {
+                if !self.cancelled || error is NativeDisplayRestoreError { self.error = error.localizedDescription }
+                self.finish(success: false)
+            }
+        }
+    }
+
+    func applyNativeGamma(report: NativeMonitorReport, directory: URL, restore: Bool) {
+        guard !running, !detecting else { return }
+        do {
+            let display = try NativeProfileAssignment.display(for: report.displayUUID)
+            try NativeProfileAssignment.verifyDisplayPreset(report, display: display)
+            let path = directory.appendingPathComponent(restore ? "original-gamma.json" : "calibrated-gamma.json")
+            let table = try JSONDecoder().decode(MonitorGammaTable.self, from: Data(contentsOf: path))
+            let original = try NativeDisplayGamma.read(display)
+            do { try NativeDisplayGamma.apply(table, display: display) }
+            catch let failure {
+                try NativeDisplayGamma.apply(original, display: display)
+                throw failure
+            }
+            notice = restore ? "Original gamma curves restored" : "Saved calibration curves applied"
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func finishDirectMeasurement() {
+        guard directStage == .ready || directStage == .tile else { stop(); return }
+        directStage = .stopping
+        Task { await endDirectMeasurement() }
+    }
+
     func runReport(raw: Bool) {
         guard !running else { return }
         measurementMode = raw ? .native : .calibrated
@@ -363,6 +746,27 @@ final class StudioModel: ObservableObject {
     }
 
     func runProfile(_ url: URL, action: String) {
+        if useNativeCalibration {
+            guard !running, !detecting else { return }
+            let reportURL = url.deletingLastPathComponent().appendingPathComponent("monitor-report.json")
+            let report = url.lastPathComponent == "monitor.icc"
+                ? (try? JSONDecoder().decode(NativeMonitorReport.self, from: Data(contentsOf: reportURL))) : nil
+            if action == "install" { installNativeProfile(url, report: report); return }
+            do {
+                let display: UInt32
+                if let report { display = try NativeProfileAssignment.display(for: report.displayUUID) }
+                else { display = try NativeDisplayPatch.id(of: selectedNativeDisplay()) }
+                if action == "verify" {
+                    try NativeProfileAssignment.verifyInstalled(url, display: display)
+                    notice = "The ICC profile and any embedded gamma curves match the active display."
+                } else {
+                    if let report { try NativeProfileAssignment.verifyDisplayPreset(report, display: display) }
+                    try NativeProfileAssignment.loadCurves(from: url, display: display)
+                    notice = "ICC calibration curves loaded"
+                }
+            } catch { self.error = error.localizedDescription }
+            return
+        }
         let args: [String]
         switch action {
         case "install": args = ["-v", "-d\(settings.display)", "-Su", "-I", url.path]
@@ -373,6 +777,14 @@ final class StudioModel: ObservableObject {
     }
 
     func restoreInstalled() {
+        if useNativeCalibration {
+            guard !running, !detecting else { return }
+            do {
+                try NativeProfileAssignment.restoreInstalledCurves(display: NativeDisplayPatch.id(of: selectedNativeDisplay()))
+                notice = "Active ICC calibration curves reloaded"
+            } catch { self.error = error.localizedDescription }
+            return
+        }
         run([Command(.dispwin, ["-v", "-d\(settings.display)", "-L"], title: "Reload installed profile calibration")], directory: FileManager.default.homeDirectoryForCurrentUser)
     }
 
@@ -388,6 +800,7 @@ final class StudioModel: ObservableObject {
             activeObserver = CIEObserver.commandValue(settings.observer)
             activeObserverName = settings.observerLabel
             activeObserverSHA256 = settings.selectedObserverFile?.sha256
+            activeCorrectionPath = settings.correction
         }
         currentDirectory = directory; log = ""; patchProgress = nil; showConsole = true
         sessionStarted = Date()
@@ -406,11 +819,19 @@ final class StudioModel: ObservableObject {
         guard !cancelled, !queue.isEmpty, let directory = currentDirectory else { finish(success: !cancelled); return }
         let command = queue.removeFirst()
         stageIndex += 1; currentTitle = command.title; commandOutput = ""; patchProgress = nil
+        watchingInstrumentCommand = [.dispcal, .dispread, .spotread, .ccxxmake].contains(command.tool) && !command.isHelpRequest
+        instrumentOutputTail = ""
+        instrumentAtLaunch = nil
+        if watchingInstrumentCommand, command.tool != .ccxxmake, let ids = i1Pro3Connections(), ids.count == 1 {
+            instrumentAtLaunch = ids.first
+        }
         appendLog("\n› \(command.preview)\nWorking folder: \(directory.path)\n\n")
         do {
             try runner.start(executable: binURL.appendingPathComponent(command.tool.rawValue), arguments: command.arguments, directory: directory,
                 output: { [weak self] text in self?.receive(text) }, completion: { [weak self] code in
                     guard let self else { return }
+                    self.instrumentWatch?.cancel()
+                    self.instrumentWatch = nil
                     self.waitingForInput = false
                     self.appendLog("\n[\(command.tool.rawValue) exited with status \(code)]\n")
                     if self.sessionFailure != nil { self.finish(success: false); return }
@@ -435,7 +856,7 @@ final class StudioModel: ObservableObject {
                             reading.method = "Native requested · bypass unconfirmed"
                         }
                         reading.date = Date()
-                        self.setObserver(on: &reading)
+                        self.recordMeasurementSettings(on: &reading)
                         self.saveReading(reading)
                         self.notice = self.whiteReadoutNotice != nil ? "Display report complete · see native-response warning" : self.activeMeasurementMode == .native ? "Native display report complete · dispcal -R -v" : "Current calibration report complete · dispcal -r -v"
                     }
@@ -459,7 +880,21 @@ final class StudioModel: ObservableObject {
     }
 
     private func receive(_ text: String) {
+        guard sessionFailure == nil else { return }
         appendLog(text)
+        if watchingInstrumentCommand, !cancelled {
+            let recent = instrumentOutputTail + text
+            if recent.contains("icoms_usb_transaction:"),
+               recent.range(of: #"icoms_usb_transaction:[^\r\n]*failed with 0xe00002(?:c0|d9)\b"#, options: .regularExpression) != nil {
+                instrumentDisconnected()
+                return
+            }
+            if let id = instrumentAtLaunch, instrumentWatch == nil,
+               recent.range(of: #"Instrument Type:\s*X-Rite i1 Pro 3"#, options: .regularExpression) != nil {
+                watchInstrument(id)
+            }
+            instrumentOutputTail = String(recent.suffix(160))
+        }
         commandOutput += text
         let wasWaiting = waitingForInput
         waitingForInput = OutputParser.awaitingInput(in: String(commandOutput.suffix(2000)))
@@ -481,7 +916,7 @@ final class StudioModel: ObservableObject {
         guard whiteSession, activeMeasurementMode == .spot, !cancelled, sessionFailure == nil, whiteReadoutNotice == nil,
               var reading = OutputParser.latestWhite(in: commandOutput) else { return }
         reading.method = DisplayMeasurementMode.spot.rawValue
-        setObserver(on: &reading)
+        recordMeasurementSettings(on: &reading)
         let count = commandOutput.components(separatedBy: "Result is").count - 1
         if count != whiteResultCount || whiteRecordID == nil {
             whiteResultCount = count; whiteRecordID = reading.id; readings.append(reading)
@@ -493,10 +928,30 @@ final class StudioModel: ObservableObject {
         persistReadings()
     }
 
-    private func setObserver(on reading: inout WhiteReading) {
+    private func watchInstrument(_ id: UInt64) {
+        instrumentWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if let ids = self.i1Pro3Connections(), !ids.contains(id) {
+                    self.instrumentDisconnected()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+
+    private func instrumentDisconnected() {
+        failSession("The instrument disconnected. Reconnect it, refresh the instrument list, and start a new measurement.")
+    }
+
+    private func recordMeasurementSettings(on reading: inout WhiteReading) {
         reading.observer = activeObserver
         reading.observerName = activeObserverName
         reading.observerSHA256 = activeObserverSHA256
+        reading.correctionPath = activeCorrectionPath
+        reading.instrumentName = TextMatch.first(#"(?:Instrument Type|Product Name):[ \t]*([^\r\n]+)"#, in: commandOutput)?
+            .trimmingCharacters(in: .whitespaces)
     }
 
     private func saveReading(_ reading: WhiteReading) {
@@ -534,7 +989,21 @@ final class StudioModel: ObservableObject {
         refreshProfiles()
     }
 
-    func stop() { cancelled = true; queue = []; runner.cancel(); patchRunner.cancel() }
+    func stop() {
+        cancelled = true; queue = []
+        if let nativeAssignment { nativeAssignment.cancel(); return }
+        if let stage = directStage {
+            guard stage != .stopping else { return }
+            directStage = .stopping
+            directPatch?.close(); directPatch = nil
+            if let directTask { directTask.cancel() }
+            else { Task { await endDirectMeasurement() } }
+            return
+        }
+        correlationTask?.cancel()
+        instrumentWatch?.cancel()
+        runner.cancel(); patchRunner.cancel()
+    }
     private func failSession(_ message: String) {
         guard running, sessionFailure == nil else { return }
         sessionFailure = message; error = message; queue = []

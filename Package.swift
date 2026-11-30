@@ -7,7 +7,9 @@ let package = Package(
     products: [.executable(name: "ArgyllStudio", targets: ["ArgyllStudio"])],
     targets: [
         .target(name: "CArgyllPTY"),
-        .target(name: "ArgyllCore", dependencies: ["CArgyllPTY"]),
+        .target(name: "CMonitorUSB", cSettings: [.unsafeFlags(["-fobjc-arc"])],
+                linkerSettings: [.linkedFramework("IOUSBHost"), .linkedFramework("IOKit")]),
+        .target(name: "ArgyllCore", dependencies: ["CArgyllPTY", "CMonitorUSB"], resources: [.process("Resources")]),
         .executableTarget(name: "ArgyllStudio", dependencies: ["ArgyllCore"]),
         .testTarget(name: "ArgyllCoreTests", dependencies: ["ArgyllCore"]),
         .testTarget(name: "StudioModelTests", dependencies: ["ArgyllStudio", "ArgyllCore"])

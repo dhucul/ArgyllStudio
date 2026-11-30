@@ -1,0 +1,44 @@
+import CoreGraphics
+import Foundation
+import ArgyllCore
+
+enum NativeDisplayGamma {
+    struct Rejected: LocalizedError {
+        let status: CGError
+        var errorDescription: String? { "macOS rejected the display gamma table (Core Graphics \(status.rawValue))." }
+    }
+
+    static func read(_ display: CGDirectDisplayID) throws -> MonitorGammaTable {
+        let capacity = CGDisplayGammaTableCapacity(display)
+        guard (2...65_535).contains(capacity) else {
+            throw ArgumentError.invalid("macOS does not expose writable calibration curves for this display.")
+        }
+        var red = [CGGammaValue](repeating: 0, count: Int(capacity)), green = red, blue = red
+        var count: UInt32 = 0
+        let result = CGGetDisplayTransferByTable(display, capacity, &red, &green, &blue, &count)
+        guard result == .success, (2...capacity).contains(count) else {
+            throw ArgumentError.invalid("Could not read the display’s current gamma table (Core Graphics \(result.rawValue)).")
+        }
+        let table = try MonitorGammaTable(channels: [red, green, blue].map { Array($0.prefix(Int(count))) })
+        try validate(table)
+        return table
+    }
+
+    static func apply(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws {
+        try validate(table)
+        let result = CGSetDisplayTransferByTable(display, UInt32(table.count), table.channels[0], table.channels[1], table.channels[2])
+        guard result == .success else {
+            throw Rejected(status: result)
+        }
+        guard try read(display).matches(table) else {
+            throw ArgumentError.invalid("The display’s gamma table could not be verified after writing.")
+        }
+    }
+
+    private static func validate(_ table: MonitorGammaTable) throws {
+        guard table.channels.allSatisfy({ ($0.last ?? 0) > 0 }) else {
+            throw ArgumentError.invalid("The display gamma table has a zero value at the white endpoint.")
+        }
+    }
+
+}

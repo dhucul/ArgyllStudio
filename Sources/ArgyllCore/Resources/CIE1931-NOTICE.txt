@@ -1,0 +1,11 @@
+CIE 2019, Colour-matching functions of CIE 1931 standard colorimetric observer,
+International Commission on Illumination (CIE), Vienna, AT.
+
+Dataset DOI 10.25039/CIE.DS.xvudnb9b
+https://doi.org/10.25039/CIE.DS.xvudnb9b
+
+Creative Commons Attribution-ShareAlike 4.0 International
+https://creativecommons.org/licenses/by-sa/4.0/
+
+The CIE_xyz_1931_2deg.csv file is distributed unmodified.
+SHA-256 fa663e3535a7e0763a745993a1f0a192eb0275ac46ad2d1befd7626841e713c1

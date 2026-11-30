@@ -9,6 +9,7 @@ BIN_DIR="$(swift build -c release --show-bin-path --disable-sandbox --cache-path
 APP="$PROJECT_DIR/dist/Argyll Studio.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/ArgyllStudio" "$APP/Contents/MacOS/ArgyllStudio"
+ditto "$BIN_DIR/ArgyllStudio_ArgyllCore.bundle" "$APP/Contents/Resources/ArgyllStudio_ArgyllCore.bundle"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 python3 scripts/render-control-reference.py docs/Controls-and-commands.md "$APP/Contents/Resources/ControlReference.html"
 if [[ ! -f .build/AppIcon.icns ]]; then

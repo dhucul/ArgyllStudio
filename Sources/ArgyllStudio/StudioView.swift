@@ -59,7 +59,7 @@ struct StudioView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 7) {
                     Circle().fill(model.available.isEmpty ? Palette.accent : Palette.green).frame(width: 6, height: 6)
-                    Text(model.available.isEmpty ? "Engine not found" : "ArgyllCMS \(model.discovery.version)").font(.system(size: 11, weight: .medium))
+                    Text(model.available.isEmpty ? "ArgyllCMS unavailable" : "ArgyllCMS \(model.discovery.version)").font(.system(size: 11, weight: .medium))
                 }
                 Text("X-Rite i1Pro3 Plus").font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 Text("Monitor tools only").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.secondary.opacity(0.65))
@@ -155,7 +155,17 @@ struct DeviceSelectors: View {
 struct CalibrationView: View {
     @ObservedObject var model: StudioModel
     @State private var advanced = false
+
     var body: some View {
+        Picker("Measurement engine", selection: $model.useNativeCalibration) {
+            Text("Direct USB").tag(true)
+            Text("ArgyllCMS").tag(false)
+        }.pickerStyle(.segmented).disabled(model.running)
+        if model.useNativeCalibration { NativeCalibrationView(model: model) }
+        else { legacyCalibration }
+    }
+
+    @ViewBuilder private var legacyCalibration: some View {
         HStack(alignment: .center, spacing: 18) {
             PageIntro(eyebrow: "01 / Monitor calibration", title: "Colour you can work with.", detail: "Set your targets. Let ArgyllCMS measure, calibrate, and profile your display.")
             Spacer(minLength: 0)
@@ -255,6 +265,7 @@ struct CalibrationView: View {
             }
         }
     }
+
     private func preset(_ title: String, white: String, brightness: String, gamma: String) -> some View {
         let selected = model.settings.whitePoint == white && model.settings.luminance == brightness && model.settings.toneCurve == gamma
         return Button { model.settings.whitePoint = white; model.settings.luminance = brightness; model.settings.toneCurve = gamma } label: {

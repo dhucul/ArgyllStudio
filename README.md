@@ -1,10 +1,16 @@
 # Argyll Studio
 
-A native macOS GUI for the **monitor** side of [ArgyllCMS](https://www.argyllcms.com), built with SwiftUI and AppKit. Designed around an X-Rite **i1Pro3 Plus**, with Argyll’s own device discovery and full argument access for other supported instruments.
+A macOS monitor measurement, calibration, and ICC profiling app built with SwiftUI and AppKit. Direct USB supports the X-Rite **i1Pro3 Plus** and **i1Display Pro**. The optional [ArgyllCMS](https://www.argyllcms.com) workflow supports other instruments and command-line options.
 
 ## Build and open
 
-Requires macOS 14 or later, Swift 6 / Xcode command-line tools, and an existing ArgyllCMS installation. No third-party Swift packages or network downloads are needed.
+Requires macOS 14 or later. Building from source requires Swift 6 and the Xcode command-line tools. The build uses the source tree and the bundled observer data.
+
+**Direct USB monitor readings.** In **White point → Direct USB**, choose the i1Pro3 Plus or the retail i1Display Pro, select a display and start a session. Calibrate the i1Pro3 Plus on its matching tile when prompted. Place the meter over the centered patch and take a reading. Adjust the neutral patch between readings to sample different light levels. The session records absolute XYZ, and the spectrometer records 36 bands from 380 to 730 nm. The native colorimeter uses its factory sensor sensitivities in non-refresh mode.
+
+**Native SDR calibration and profiling.** Open **Calibration → Direct USB**, choose a meter, display, workflow and targets, then measure the chart. For calibration, the app uses the meter to confirm that changing the macOS gamma table changes measured light. It measures RGB ramps, computes monotonic calibration curves, and measures fresh ramps and independent patches with the curves applied. Choose **Profile current response** for ICC characterization of the existing display state. A display that ignores gamma changes can still be profiled. The session saves its measurements and validation metrics alongside the matrix/shaper ICC profile and applicable calibration curves. The app restores the original gamma table after the run and applies a new table or profile when you choose the corresponding action.
+
+The unmodified CIE 1931 standard observer table is bundled under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). CIE 2019, *Colour-matching functions of CIE 1931 standard colorimetric observer*, International Commission on Illumination, Vienna. [CIE dataset](https://doi.org/10.25039/CIE.DS.xvudnb9b)
 
 ```sh
 git clone https://github.com/dhucul/ArgyllStudio.git
@@ -27,11 +33,7 @@ bash scripts/build-installer.sh
 
 This rebuilds the app and creates `installer/ArgyllStudio-1.3.7-arm64.pkg` on Apple Silicon (the filename uses the app version and actual executable architecture). Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. It asks you to close Argyll Studio before updating it and does not relocate a source build from your GitHub folder.
 
-The installer checks for an existing, complete ArgyllCMS monitor installation before allowing installation. It recognises Homebrew at `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/homebrew/opt/argyll-cms/bin`, and `/usr/local/opt/argyll-cms/bin`. All six required tools must be in the same folder: `dispcal`, `dispread`, `dispwin`, `spotread`, `targen`, and `colprof`. A preinstall script checks that the files are executable immediately before copying the app. It follows Homebrew symlinks, rejects broken links and incomplete installations, and does not run Homebrew or its tools as root.
-
-If the tools are missing, the installer explains how to install them using `brew install argyll-cms`, then reopen the package. It uses your existing Homebrew installation directly. It does not download, install, or modify ArgyllCMS, change monitor calibration, or install a monitor profile.
-
-The app checks the same standard folders on launch, including Homebrew's `opt` paths, and falls back to another complete installation when a saved path no longer works. Custom installations outside these standard folders can still be selected in the app's Settings; the `.pkg` prerequisite check expects one of the standard locations.
+ArgyllCMS is optional. The app discovers compatible Homebrew installs for the ArgyllCMS workflow. In Settings you can select the `bin` folder for a custom installation.
 
 The package is a local development installer without a Developer ID Installer signature or Apple notarization. The bundled app has a local ad-hoc signature. Installer resources, the dependency rules, and preinstall source are in `installer/`; generation and packaging scripts are in `scripts/`.
 
@@ -81,6 +83,8 @@ Version 1.3.5 restores the location and file actions immediately when a recovere
 Version 1.3.6 keeps the console in its normal chronological order and follows the latest output after text layout, prompt focus and window resizing settle. Re-enabling **Follow output** immediately jumps to the latest text, and new prompts return to the left edge after long output lines. Turn Follow output off to read earlier output without being moved.
 
 An i1Pro3 Plus is a spectrometer; normally leave colorimeter corrections empty. Argyll handles instrument reference calibration and requests it when needed. The app does not silently skip this step.
+
+**Native monitor correlation.** Choose **Corrections → CCMX → Existing .ti3 files** with CIE 1931 2° and an empty additional-flags field. Capture matching display patches with both meters in the same display preset, using absolute XYZ and the colorimeter’s uncorrected base mode. The Swift fitter pairs readings by RGB, averages repeats and reserves 0–10% neutral patches for validation. Include independent primaries and repeat each shadow level. The saved matrix retains the colorimeter’s base mode. The adjacent CSV shows before and after errors, repeat counts and luminance variability. Readings below the [i1Pro3 Plus’s specified 0.2 cd/m² lower limit](https://www.xrite.com/-/media/xrite/files/literature/l7/l7-700_l7-799/l7-701-i1pro3-plus-spec-sheet/l7-701-i1pro-3-plus-spec-sheet_en.pdf) appear in the CSV and are excluded from the accuracy scores. Live capture and file workflows that request spectral observer conversion still use the existing ArgyllCMS integration.
 
 Three workflows are available:
 

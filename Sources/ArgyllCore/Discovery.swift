@@ -77,20 +77,44 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public var observer: String?
     public var observerName: String?
     public var observerSHA256: String?
+    public var instrumentName: String?
+    public var chromaticityReliable: Bool?
+    // An empty path records a session run without a correction option.
+    public var correctionPath: String?
     public var luminanceUnit: String { observer == "1931_2" ? "cd/m²" : observer == nil ? "Y · observer unrecorded" : "Y · selected CMF" }
     public var observerDescription: String { observerName ?? observer ?? "Observer not recorded" }
+    public var correctionDescription: String {
+        guard let correctionPath else { return "Correction not recorded" }
+        return correctionPath.isEmpty ? "No correction selected" : "Correction selected · " + URL(fileURLWithPath: correctionPath).lastPathComponent
+    }
 
     public static func csv(_ readings: [WhiteReading]) -> String {
         let formatter = ISO8601DateFormatter()
         func cell(_ value: String) -> String {
             value.contains(where: { ",\n\r\"".contains($0) }) ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
         }
-        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K\n"
+        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file\n"
         return header + readings.map { reading in
             [formatter.string(from: reading.date), reading.method ?? "Spot measurement", reading.observerDescription,
-             reading.observerSHA256 ?? "", String(reading.luminance), reading.luminanceUnit, String(reading.x), String(reading.y),
-             reading.cct.map { String($0) } ?? ""].map(cell).joined(separator: ",")
+             reading.observerSHA256 ?? "", String(reading.luminance), reading.luminanceUnit,
+             reading.chromaticityReliable == false ? "" : String(reading.x), reading.chromaticityReliable == false ? "" : String(reading.y),
+             reading.cct.map { String($0) } ?? "", reading.instrumentName ?? "", reading.correctionDescription,
+             reading.correctionPath ?? ""].map(cell).joined(separator: ",")
         }.joined(separator: "\n")
+    }
+
+    public init(native reading: NativeMeterReading, instrument: String) {
+        luminance = reading.y
+        x = reading.chromaticityX ?? 0
+        y = reading.chromaticityY ?? 0
+        chromaticityReliable = reading.chromaticityX != nil && reading.chromaticityY != nil
+        source = "Direct USB · " + instrument
+        method = DisplayMeasurementMode.direct.rawValue
+        observer = "1931_2"
+        observerName = "CIE 1931 · 2° (standard)"
+        observerSHA256 = "fa663e3535a7e0763a745993a1f0a192eb0275ac46ad2d1befd7626841e713c1"
+        instrumentName = instrument
+        correctionPath = ""
     }
     public init?(output: String) {
         let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#

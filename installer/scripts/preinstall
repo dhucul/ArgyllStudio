@@ -5,18 +5,14 @@ SCRIPT_DIR="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/argyll-requirements.sh"
 
 if [[ "${3:-/}" != "/" ]]; then
-    echo "Argyll Studio must be installed on the startup disk, where the ArgyllCMS installation is available." >&2
+    echo "Argyll Studio must be installed on the startup disk." >&2
     exit 1
 fi
 
 # Installer runs this as root. Check executable permissions; do not run user-owned
 # Homebrew executables or change the Homebrew installation with root privileges.
 if ARGYLL_BIN_FOUND="$(argyll_find_directory)"; then
-    echo "ArgyllCMS dependency check passed: $ARGYLL_BIN_FOUND"
+    echo "Optional ArgyllCMS tools found: $ARGYLL_BIN_FOUND"
 else
-    echo "ArgyllCMS dependency check failed: the required monitor tools are missing or not executable." >&2
-    echo "Run 'brew install argyll-cms' as your normal user, then reopen this installer." >&2
-    echo "Required tools: ${ARGYLL_REQUIRED_TOOLS[*]}" >&2
-    echo "Checked directories: ${ARGYLL_CANDIDATES[*]}" >&2
-    exit 1
+    echo "Optional ArgyllCMS tools unavailable. The Direct USB monitor workflow is ready to install."
 fi

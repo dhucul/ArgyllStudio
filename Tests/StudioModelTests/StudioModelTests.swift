@@ -5,6 +5,15 @@ import ArgyllCore
 
 final class StudioModelTests: XCTestCase {
     @MainActor
+    func testDirectCalibrationRemainsAvailableWithoutArgyll() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        fixture.model.useNativeCalibration = true
+        XCTAssertTrue(fixture.model.available.isEmpty)
+        XCTAssertTrue(fixture.model.canStartNativeCalibration)
+        XCTAssertFalse(fixture.model.canStart)
+    }
+
+    @MainActor
     func testFixturePreferencesAreIsolatedAndRestoreSettingsAcrossModelRecreation() throws {
         let first = try fixture(); defer { first.cleanup() }
         let second = try fixture(); defer { second.cleanup() }
@@ -73,6 +82,51 @@ final class StudioModelTests: XCTestCase {
         XCTAssertEqual(restored.savedCorrectionURL, savedURL)
         fixture.defaults.removeObject(forKey: "lastSavedCorrectionPath")
         XCTAssertEqual(StudioModel(defaults: fixture.defaults).savedCorrectionURL, savedURL, "Recover the location saved by earlier app versions")
+    }
+
+    @MainActor
+    func testNativeCorrelationFromFilesNeedsNoArgyllAndSavesHoldoutReport() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let rows = """
+            100 0 0 10 2 1
+            0 100 0 1 15 2
+            0 0 100 1 2 20
+            5 5 5 0.5 0.5 0.5
+            """
+        for (file, instrument) in [("reference", "X-Rite i1 Pro 3"), ("target", "i1Display Pro")] {
+            let data = """
+                CTI3
+                DEVICE_CLASS "DISPLAY"
+                COLOR_REP "RGB_XYZ"
+                TARGET_INSTRUMENT "\(instrument)"
+                DISPLAY_TYPE_BASE_ID "1"
+                NORMALIZED_TO_Y_100 "NO"
+                NUMBER_OF_FIELDS 6
+                BEGIN_DATA_FORMAT
+                RGB_R RGB_G RGB_B XYZ_X XYZ_Y XYZ_Z
+                END_DATA_FORMAT
+                NUMBER_OF_SETS 4
+                BEGIN_DATA
+                \(rows)
+                END_DATA
+                """
+            try data.write(to: fixture.root.appendingPathComponent(file + ".ti3"), atomically: true, encoding: .utf8)
+        }
+        fixture.model.correctionSettings.kind = .ccmx
+        fixture.model.correctionSettings.source = .files
+        fixture.model.correctionSettings.referenceFile = fixture.root.appendingPathComponent("reference.ti3").path
+        fixture.model.correctionSettings.colorimeterFile = fixture.root.appendingPathComponent("target.ti3").path
+        XCTAssertTrue(fixture.model.available.isEmpty)
+        XCTAssertTrue(fixture.model.canStartCorrection)
+        fixture.model.startCorrection()
+        try await waitUntil { !fixture.model.running }
+        XCTAssertEqual(fixture.model.status, "Complete")
+        XCTAssertNil(fixture.model.error)
+        XCTAssertEqual(fixture.model.correlationResult?.validationCount, 1)
+        let csv = try String(contentsOf: XCTUnwrap(fixture.model.correlationReportURL), encoding: .utf8)
+        XCTAssertTrue(csv.contains("Within reference range"))
+        XCTAssertEqual(fixture.model.correctionDocument?.metadata["ORIGINATOR"], "ArgyllStudio native correlation")
+        XCTAssertTrue(fixture.model.settings.correction.isEmpty)
     }
 
     @MainActor
@@ -619,6 +673,56 @@ final class StudioModelTests: XCTestCase {
     }
 
     @MainActor
+    func testUSBErrorFloodEndsDisplayReportAndAllowsRetry() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        fixture.model.measurementMode = .native
+        try fixture.executable("dispcal", """
+            import signal, sys, time
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            sys.stdout.write("icoms_usb_transaction: ReadPipeAsync failed with 0xe0000")
+            sys.stdout.flush()
+            time.sleep(0.1)
+            print("2c0", flush=True)
+            while True:
+                print("icoms_usb_transaction: ReadPipeAsync failed with 0xe00002c0", flush=True)
+            """)
+        fixture.model.startWhiteMeasurement()
+        try await waitUntil { !fixture.model.running }
+        XCTAssertEqual(fixture.model.status, "Failed")
+        XCTAssertTrue(fixture.model.error?.contains("The instrument disconnected") == true)
+        XCTAssertTrue(fixture.model.log.contains("dispcal exited with status 137"))
+        XCTAssertLessThan(fixture.model.completeSessionLog.utf8.count, 16_384)
+
+        let correction = fixture.root.appendingPathComponent("test matrix.ccmx")
+        fixture.model.settings.correction = correction.path
+        let report = "Product Name: i1Display3\n" + displayReport
+        try fixture.executable("dispcal", "print(\(String(reflecting: report)),flush=True)")
+        fixture.model.startWhiteMeasurement()
+        try await waitUntil { !fixture.model.running }
+        XCTAssertNil(fixture.model.error)
+        let reading = try XCTUnwrap(fixture.model.latestReading)
+        XCTAssertEqual(reading.instrumentName, "i1Display3")
+        XCTAssertEqual(reading.correctionPath, correction.path)
+        XCTAssertTrue(WhiteReading.csv([reading]).contains(correction.path))
+    }
+
+    @MainActor
+    func testI1Pro3ReconnectEndsSpotSessionEvenWithoutTerminalErrors() async throws {
+        var connections: Set<UInt64> = [123]
+        let fixture = try Fixture(i1Pro3Connections: { connections }); defer { fixture.cleanup() }
+        fixture.model.available = [.spotread, .dispwin]
+        try fixture.executable("spotread", "import time\nprint('Instrument Type: X-Rite i1 Pro 3 Plus',flush=True)\ntime.sleep(30)")
+        try fixture.executable("dispwin", "import time\ntime.sleep(30)")
+        fixture.model.startWhiteMeasurement()
+        try await waitUntil { fixture.model.log.contains("Instrument Type:") }
+        connections = [456]
+        try await waitUntil { !fixture.model.running && fixture.model.canStartMeasurement }
+        XCTAssertEqual(fixture.model.status, "Failed")
+        XCTAssertTrue(fixture.model.error?.contains("Reconnect it") == true)
+        XCTAssertTrue(fixture.model.readings.isEmpty)
+    }
+
+    @MainActor
     func testWhitePatchFailureStopsAndReapsMeasurementProcess() async throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
         try fixture.executable("spotread", "import time\nprint('Waiting for instrument',flush=True)\ntime.sleep(30)")
@@ -735,17 +839,18 @@ private final class Fixture {
     let defaults = InMemoryPreferences()
     let model: StudioModel
 
-    init() throws {
+    init(i1Pro3Connections: @escaping () -> Set<UInt64>? = { [] }) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("ArgyllStudioTests-\(UUID())")
         output = root.appendingPathComponent("sessions")
         externalProfile = root.appendingPathComponent("external.icc")
         let bin = root.appendingPathComponent("bin")
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         try Data().write(to: externalProfile)
-        model = StudioModel(defaults: defaults)
+        model = StudioModel(defaults: defaults, i1Pro3Connections: i1Pro3Connections)
         model.binaryPath = bin.path
         model.outputPath = output.path
         model.measurementMode = .spot // These fixtures exercise the explicit spot workflow.
+        model.useNativeCalibration = false
     }
 
     func executable(_ name: String, _ script: String) throws {

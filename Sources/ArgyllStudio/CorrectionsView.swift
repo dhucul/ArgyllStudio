@@ -53,7 +53,11 @@ struct CorrectionsView: View {
             }
             if model.correctionSettings.source == .files { inputFiles }
             else { measurementControls }
-            if model.correctionSettings.kind == .ccmx {
+            if model.usesNativeCorrelation {
+                FormField(label: "Reference observer", hint: "Use recorded CIE 1931 2° XYZ from both meters.") {
+                    CIEObserverPicker(model: model)
+                }
+            } else if model.correctionSettings.kind == .ccmx {
                 FormField(label: "Reference observer (-o)", hint: "Shared observer selection. CIE 1931 uses Argyll's default; other choices require reference spectra. 1964_10c is unavailable in this tool.") {
                     CIEObserverPicker(model: model)
                 }
@@ -61,20 +65,53 @@ struct CorrectionsView: View {
                 Text("CCSS stores display spectra, so no observer flag is applied. A CCSS is separate from an Apple CMF 2026 observer file.")
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary)
             }
-            FormField(label: "Additional ccxxmake flags", hint: "Options without a named control go here. Command lab keeps unrestricted CLI access.") {
-                TextField("For example: -N or -D 1", text: $model.correctionSettings.extra)
-                    .textFieldStyle(.roundedBorder).font(.system(size: 11, design: .monospaced))
+            if !model.usesNativeCorrelation {
+                FormField(label: "Additional ccxxmake flags", hint: "CIE 1931 2° CCMX from files uses native correlation when this field is empty.") {
+                    TextField("For example: -N or -D 1", text: $model.correctionSettings.extra)
+                        .textFieldStyle(.roundedBorder).font(.system(size: 11, design: .monospaced))
+                }
             }
         }.disabled(model.running || model.detecting)
-        Panel(title: "Command to run", subtitle: "ccxxmake", icon: "terminal") {
-            CommandPreviewView(commands: model.correctionCommand.map { [$0] } ?? [], error: model.correctionPreviewError)
-            if !model.available.contains(.ccxxmake) { Hint(text: "ccxxmake is missing from the selected ArgyllCMS folder. Choose a complete installation in Settings.") }
-            HStack {
+        if model.usesNativeCorrelation {
+            Panel(title: "Monitor correlation", icon: "chart.xyaxis.line") {
+                if let error = model.correctionPreviewError { Hint(text: error) }
+                if let result = model.correlationResult {
+                    Text("Last fit · \(result.fitPatchCount) fit patches · \(result.validationCount) of \(result.validation.count) near-black patches scored")
+                        .font(.system(size: 12))
+                    if let minimumY = result.referenceMinimumY {
+                        Text("Reference lower limit · \(minimumY, specifier: "%.1f") cd/m²").font(.system(size: 11))
+                    } else {
+                        Hint(text: "The reference meter’s low-light limit is unknown. Verify its range before drawing conclusions.")
+                    }
+                    if let error = result.nearBlackLuminanceError {
+                        LabeledContent("Mean absolute luminance error",
+                                       value: String(format: "%.4f → %.4f cd/m²", error.raw, error.corrected))
+                            .font(.system(size: 12))
+                    } else {
+                        Hint(text: "Near-black accuracy is unverified. Include neutral patches at 0–10% drive above the reference meter’s low-light limit.")
+                    }
+                    if let error = result.nearBlackChromaticityError {
+                        LabeledContent("Mean chromaticity error (Δu′v′)",
+                                       value: String(format: "%.5f → %.5f", error.raw, error.corrected))
+                            .font(.system(size: 12))
+                    }
+                    if let report = model.correlationReportURL {
+                        Button("Reveal validation CSV") { model.reveal(report) }.buttonStyle(SmallButton())
+                    }
+                }
                 createButton
-                Spacer()
-                Button("Installed help & technology codes (-??)") { model.showCorrectionHelp() }
-                    .buttonStyle(SmallButton()).disabled(model.running || model.detecting || !model.available.contains(.ccxxmake))
-                Link("Official reference", destination: ArgyllTool.ccxxmake.documentationURL).font(.system(size: 11))
+            }
+        } else {
+            Panel(title: "Command to run", subtitle: "ccxxmake", icon: "terminal") {
+                CommandPreviewView(commands: model.correctionCommand.map { [$0] } ?? [], error: model.correctionPreviewError)
+                if !model.available.contains(.ccxxmake) { Hint(text: "ccxxmake is missing from the selected ArgyllCMS folder. Choose a complete installation in Settings.") }
+                HStack {
+                    createButton
+                    Spacer()
+                    Button("Installed help & technology codes (-??)") { model.showCorrectionHelp() }
+                        .buttonStyle(SmallButton()).disabled(model.running || model.detecting || !model.available.contains(.ccxxmake))
+                    Link("Official reference", destination: ArgyllTool.ccxxmake.documentationURL).font(.system(size: 11))
+                }
             }
         }
         existingCorrection
@@ -110,11 +147,13 @@ struct CorrectionsView: View {
 
     private var inputFiles: some View {
         VStack(alignment: .leading, spacing: 12) {
-            inputFile("Reference measurements (-f)", path: model.correctionSettings.referenceFile, reference: true)
-            if model.correctionSettings.kind == .ccmx { inputFile("Colorimeter measurements (-f)", path: model.correctionSettings.colorimeterFile, reference: false) }
+            inputFile("Reference measurements", path: model.correctionSettings.referenceFile, reference: true)
+            if model.correctionSettings.kind == .ccmx { inputFile("Uncorrected colorimeter measurements", path: model.correctionSettings.colorimeterFile, reference: false) }
             Text(model.correctionSettings.kind == .ccss
                  ? "Choose spectral .ti3 measurements of the display, such as dispread -s output. They are copied to reference.ti3 in the new session before conversion."
-                 : "Choose reference and colorimeter .ti3 files measuring matching RGB patches in the same order. Both inputs are copied into the new session before conversion.")
+                 : model.usesNativeCorrelation
+                    ? "Use the same RGB patches and display settings for both meters. Neutral patches at 0–10% drive are held out for validation. Repeat shadow patches to measure variability."
+                    : "Use matching RGB patches in the same order for both meters.")
                 .font(.system(size: 11)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             refreshMode
         }

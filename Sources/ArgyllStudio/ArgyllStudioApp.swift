@@ -30,7 +30,10 @@ struct ArgyllStudioApp: App {
                     delegate.model = model
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
-                    model.refresh()
+                    model.refresh(discoverLegacy: false)
+                }
+                .onChange(of: model.useNativeCalibration) { _, native in
+                    if !native, model.discovery.displays.isEmpty { model.refresh() }
                 }
                 .alert("Session needs attention", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
                     Button("OK") { model.error = nil }
@@ -59,12 +62,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model, model.running else { return .terminateNow }
-        let alert = NSAlert(); alert.messageText = "Stop the active ArgyllCMS session?"
-        alert.informativeText = "Quitting will stop the command and any remaining profiling steps."
+        let alert = NSAlert(); alert.messageText = "Stop the active measurement session?"
+        alert.informativeText = "Quitting will stop the session and any remaining profiling steps."
         alert.addButton(withTitle: "Keep working"); alert.addButton(withTitle: "Stop and quit")
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         model.stop()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { NSApp.reply(toApplicationShouldTerminate: true) }
+        Task {
+            while model.running { try? await Task.sleep(for: .milliseconds(100)) }
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
         return .terminateLater
     }
 }

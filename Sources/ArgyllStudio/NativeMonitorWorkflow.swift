@@ -1,0 +1,259 @@
+import AppKit
+import ArgyllCore
+import CoreGraphics
+import Foundation
+
+enum NativeMonitorWorkflowKind: String, CaseIterable, Identifiable {
+    case calibrateAndProfile = "Calibrate + profile"
+    case calibrate = "Calibrate only"
+    case profile = "Profile current response"
+
+    var id: String { rawValue }
+    var includesCalibration: Bool { self != .profile }
+    var includesProfile: Bool { self != .calibrate }
+}
+
+struct NativeMonitorOptions {
+    let name: String
+    let target: MonitorCalibrationTarget?
+    let buildProfile: Bool
+    let correction: URL?
+}
+
+struct NativeDisplayRestoreError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+struct NativeMonitorReport: Codable {
+    let displayName: String
+    let displayUUID: String
+    let startingProfileHash: String?
+    let meter: String
+    let correction: String?
+    let requested: MonitorCalibrationTarget?
+    let calibrationUnavailable: String?
+    let calibrated: Bool
+    let targetsMet: Bool?
+    let targetY: Double?
+    let white: SIMD3<Double>
+    let black: SIMD3<Double>
+    let whiteError: Double?
+    let maximumToneError: Double?
+    let maximumProfileYError: Double
+    let meanProfileChromaticityError: Double?
+    let calibrationChart: [MonitorPatchReading]
+    let profileChart: [MonitorPatchReading]
+    let holdout: [MonitorPatchReading]
+    let shadow: MonitorShadowCalibration.Report?
+}
+
+@MainActor
+final class NativeMonitorWorkflow {
+    let patch: NativeDisplayPatch
+    private let display: CGDirectDisplayID
+    private let displayName: String
+    private let uuid: String
+    private let startingProfileHash: String?
+    private let meter: String
+    private let correction: String?
+    private let lowLightLimit: Double
+    private let read: @MainActor () async throws -> SIMD3<Double>
+    private var originalGamma: MonitorGammaTable?
+    private var gammaTouched = false
+    private var colorSyncCalibration: NativeColorSyncCalibration?
+
+    init(screen: NSScreen, meter: String, correction: String?, lowLightLimit: Double,
+         read: @escaping @MainActor () async throws -> SIMD3<Double>) throws {
+        let id = NativeDisplayPatch.id(of: screen)
+        guard let uuid = NativeProfileAssignment.identifier(display: id) else {
+            throw ArgumentError.invalid("Could not identify the selected display in ColorSync.")
+        }
+        display = id
+        displayName = screen.localizedName
+        self.uuid = uuid
+        self.startingProfileHash = NativeProfileAssignment.fingerprint(display: id)
+        self.meter = meter
+        self.correction = correction
+        self.lowLightLimit = lowLightLimit
+        self.read = read
+        patch = NativeDisplayPatch(screen: screen, level: 1)
+    }
+
+    func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, directory: URL,
+             progress: (String, Double?) -> Void) async throws -> (NativeMonitorReport, URL?) {
+        do {
+            let (report, profileData, table) = try await measure(name: name, target: target, profile: profile,
+                                                                 directory: directory, progress: progress)
+            try restore()
+            try Task.checkCancellation()
+            if let table {
+                try JSONEncoder().encode(table).write(to: directory.appendingPathComponent("calibrated-gamma.json"), options: .atomic)
+            }
+            let reportURL = directory.appendingPathComponent("monitor-report.json")
+            try JSONEncoder().encode(report).write(to: reportURL, options: .atomic)
+            guard let profileData else { return (report, nil) }
+            let url = directory.appendingPathComponent("monitor.icc")
+            try profileData.write(to: url, options: .atomic)
+            return (report, url)
+        } catch let failure {
+            do { try restore() }
+            catch {
+                throw NativeDisplayRestoreError(message: "The previous gamma table could not be restored. The original table is saved in the session folder. \(error.localizedDescription)")
+            }
+            throw failure
+        }
+    }
+
+    func restore() throws {
+        if gammaTouched, let originalGamma {
+            if let colorSyncCalibration {
+                try colorSyncCalibration.restore()
+            } else {
+                try NativeDisplayGamma.apply(originalGamma, display: display)
+            }
+            gammaTouched = false
+        }
+    }
+
+    private func measure(name: String, target: MonitorCalibrationTarget?, profile: Bool, directory: URL,
+                         progress: (String, Double?) -> Void) async throws -> (NativeMonitorReport, Data?, MonitorGammaTable?) {
+        var plan: MonitorCalibrationPlan?
+        var calibrationChart: [MonitorPatchReading] = []
+        var unavailable: String?
+        originalGamma = try? NativeDisplayGamma.read(display)
+
+        if let target {
+            progress("Check optical gamma control", nil)
+            if let originalGamma {
+                try JSONEncoder().encode(originalGamma).write(to: directory.appendingPathComponent("original-gamma.json"), options: .atomic)
+                if displayName == "Studio Display XDR" {
+                    do {
+                        colorSyncCalibration = try NativeColorSyncCalibration(display: display, original: originalGamma, directory: directory)
+                    } catch {
+                        unavailable = error.localizedDescription
+                    }
+                }
+                if unavailable == nil { unavailable = try await checkGamma(originalGamma) }
+                if unavailable == nil {
+                    try setGamma(MonitorGammaTable.identity(count: originalGamma.count))
+                    calibrationChart = try await chart(MonitorCharacterization.chart, label: "Measure uncalibrated RGB ramps", progress: progress)
+                    let originalResponse = try MonitorCharacterization(readings: calibrationChart)
+                    let candidate = try originalResponse.calibration(to: target, count: originalGamma.count)
+                    try setGamma(candidate.table)
+                    plan = candidate
+                }
+            } else {
+                unavailable = "macOS did not expose the display’s current gamma table."
+            }
+            if let unavailable, !profile { throw ArgumentError.invalid(unavailable) }
+        }
+
+        let captured = try await chart(MonitorCharacterization.chart, label: plan == nil ? "Measure current RGB ramps" : "Measure calibrated RGB ramps", progress: progress)
+        let characterization = try MonitorCharacterization(readings: captured)
+        var table = plan?.table
+        var shadow: MonitorShadowCalibration.Report?
+        if let plan {
+            let black = characterization.black.y >= lowLightLimit ? characterization.black.y : 0
+            let refinement = try await MonitorShadowCalibration.refine(
+                base: plan.table, targetY: plan.targetY(at: 0.06, black: black), minimumY: lowLightLimit,
+                read: { try await self.measure($0).xyz }, apply: setGamma, progress: { progress($0, nil) }
+            )
+            table = refinement.table ?? plan.table
+            shadow = refinement.report
+        }
+        let holdout = try await chart(MonitorCharacterization.holdout, label: "Measure independent verification patches", progress: progress)
+        let report = score(plan: plan, target: target, unavailable: unavailable,
+                           characterization: characterization, calibrationChart: calibrationChart, captured: captured,
+                           holdout: holdout, shadow: shadow)
+        try Task.checkCancellation()
+
+        guard profile else { return (report, nil, table) }
+        progress("Build and validate the ICC profile", nil)
+        // Keep the base characterization when embedding the measured shadow adjustment in vcgt.
+        let existingTable = unavailable == nil ? originalGamma : nil
+        let profileData = try NativeMonitorProfile.make(name: name, display: characterization, calibration: table ?? existingTable)
+        return (report, profileData, table)
+    }
+
+    private func score(plan: MonitorCalibrationPlan?, target: MonitorCalibrationTarget?, unavailable: String?,
+                       characterization: MonitorCharacterization, calibrationChart: [MonitorPatchReading],
+                       captured: [MonitorPatchReading], holdout: [MonitorPatchReading],
+                       shadow: MonitorShadowCalibration.Report?) -> NativeMonitorReport {
+        let whiteError = plan.flatMap { monitorChromaticityError(characterization.white, $0.white) }
+        let toneError = plan.flatMap { plan in
+            holdout.filter { $0.rgb.x == $0.rgb.y && $0.rgb.y == $0.rgb.z && $0.xyz.y >= lowLightLimit }
+                .map { abs($0.xyz.y - plan.targetY(at: $0.rgb.x, black: characterization.black.y)) / plan.white.y }.max()
+        }
+        let targetsMet = plan.map {
+            let yError = abs($0.white.y - characterization.white.y) / $0.white.y
+            return (whiteError ?? .infinity) <= 0.003 && yError <= 0.03 && (toneError ?? .infinity) <= 0.025
+                && ($0.desiredLuminance.map { abs($0 - characterization.white.y) / $0 <= 0.03 } ?? true)
+        }
+        let predictions = holdout.map { ($0.xyz, characterization.predict(rgb: $0.rgb)) }
+        let errors = predictions.filter { $0.0.y >= lowLightLimit }.compactMap { monitorChromaticityError($0.0, $0.1) }
+        return NativeMonitorReport(displayName: displayName, displayUUID: uuid, startingProfileHash: startingProfileHash,
+                                   meter: meter, correction: correction,
+                                   requested: target, calibrationUnavailable: unavailable, calibrated: plan != nil,
+                                   targetsMet: targetsMet, targetY: plan?.white.y, white: characterization.white,
+                                   black: characterization.black, whiteError: whiteError, maximumToneError: toneError,
+                                   maximumProfileYError: predictions.map { abs($0.0.y - $0.1.y) }.max() ?? 0,
+                                   meanProfileChromaticityError: errors.isEmpty ? nil : errors.reduce(0, +) / Double(errors.count),
+                                   calibrationChart: calibrationChart, profileChart: captured, holdout: holdout, shadow: shadow)
+    }
+
+    private func checkGamma(_ original: MonitorGammaTable) async throws -> String? {
+        let gray = SIMD3<Double>(repeating: 0.5)
+        let baseline = try await measure(gray)
+        do { try setGamma(original.scaled(by: 0.8)) }
+        catch let failure {
+            try restore()
+            return failure.localizedDescription
+        }
+        let attenuated = try await measure(gray)
+        try restore()
+        let restored = try await measure(gray)
+        guard baseline.xyz.y > 1, abs(restored.xyz.y - baseline.xyz.y) <= 0.08 * baseline.xyz.y else {
+            throw ArgumentError.invalid("The baseline patch changed during the gamma check. Keep the meter and display settings fixed.")
+        }
+        return attenuated.xyz.y <= 0.92 * baseline.xyz.y ? nil
+            : "macOS read back the requested gamma change, but the meter detected no corresponding luminance change."
+    }
+
+    private func setGamma(_ table: MonitorGammaTable) throws {
+        let previouslyTouched = gammaTouched
+        gammaTouched = true
+        if let colorSyncCalibration {
+            try colorSyncCalibration.apply(table)
+            return
+        }
+        do { try NativeDisplayGamma.apply(table, display: display) }
+        catch let rejection as NativeDisplayGamma.Rejected {
+            if !previouslyTouched, let originalGamma, let measured = try? NativeDisplayGamma.read(display),
+               measured.matches(originalGamma) {
+                gammaTouched = false
+            }
+            throw rejection
+        }
+    }
+
+    private func chart(_ patches: [SIMD3<Double>], label: String, progress: (String, Double?) -> Void) async throws -> [MonitorPatchReading] {
+        var result: [MonitorPatchReading] = []
+        for (index, point) in patches.enumerated() {
+            progress("\(label) · \(index + 1) of \(patches.count)", Double(index) / Double(patches.count))
+            result.append(try await measure(point))
+        }
+        return result
+    }
+
+    private func measure(_ rgb: SIMD3<Double>) async throws -> MonitorPatchReading {
+        try Task.checkCancellation()
+        guard CGDisplayIsOnline(display) != 0 else { throw ArgumentError.invalid("The selected display disconnected.") }
+        patch.update(rgb: rgb)
+        try await Task.sleep(for: .milliseconds(350))
+        let xyz = try await read()
+        try Task.checkCancellation()
+        guard (0..<3).allSatisfy({ xyz[$0].isFinite }) else { throw ArgumentError.invalid("The meter returned invalid XYZ.") }
+        return MonitorPatchReading(rgb: rgb, xyz: xyz)
+    }
+}
