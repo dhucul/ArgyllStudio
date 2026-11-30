@@ -1,18 +1,41 @@
 import Foundation
 import CMonitorUSB
 
+public enum NativeSpectralGrid: String, CaseIterable, Codable, Sendable {
+    case standard
+    case fine
+
+    public var startNanometers: Double { 380 }
+    public var endNanometers: Double { 730 }
+    public var spacingNanometers: Double { self == .standard ? 10 : 10.0 / 3.0 }
+    public var sampleCount: Int { self == .standard ? 36 : 106 }
+}
+
 public struct NativeMeterReading: Codable, Sendable {
     public let x: Double
     public let y: Double
     public let z: Double
     public let spectrum: [Double]
+    public let spectralGrid: NativeSpectralGrid?
     public let minimumChromaticityLuminance: Double
-    public var chromaticityX: Double? { chromaticity(x) }
-    public var chromaticityY: Double? { chromaticity(y) }
 
-    private func chromaticity(_ component: Double) -> Double? {
+    init(x: Double, y: Double, z: Double, spectrum: [Double], spectralGrid: NativeSpectralGrid? = nil,
+         minimumChromaticityLuminance: Double) {
+        self.x = x
+        self.y = y
+        self.z = z
+        self.spectrum = spectrum
+        self.spectralGrid = spectralGrid
+        self.minimumChromaticityLuminance = minimumChromaticityLuminance
+    }
+
+    public var chromaticityX: Double? { chromaticity?.x }
+    public var chromaticityY: Double? { chromaticity?.y }
+
+    var chromaticity: SIMD2<Double>? {
         let total = x + y + z
-        return y >= minimumChromaticityLuminance && total > 0 ? component / total : nil
+        guard y > 0, y >= minimumChromaticityLuminance, x >= 0, z >= 0, total.isFinite else { return nil }
+        return SIMD2(x, y) / total
     }
 }
 
@@ -91,7 +114,19 @@ public actor NativeI1Pro3Plus {
                                       created: ContinuousClock.now)
     }
 
-    public func measure() throws -> NativeMeterReading {
+    public func measure(grid: NativeSpectralGrid = .standard) throws -> NativeMeterReading {
+        let spectra = try captureSpectra(includeFine: grid == .fine)
+        return try CIE1931.reading(spectrum: grid == .standard ? spectra.standard : spectra.fine, grid: grid)
+    }
+
+    /// Both reconstructions use the same exposure, dark correction, and raw detector samples.
+    public func measureSpectralPair() throws -> (standard: NativeMeterReading, fine: NativeMeterReading) {
+        let spectra = try captureSpectra(includeFine: true)
+        return (try CIE1931.reading(spectrum: spectra.standard),
+                try CIE1931.reading(spectrum: spectra.fine, grid: .fine))
+    }
+
+    private func captureSpectra(includeFine: Bool) throws -> (standard: [Double], fine: [Double]) {
         guard let usb, let factory, let calibration else { throw invalid("Calibrate the meter on its tile first.") }
         guard calibration.created.duration(to: .now) < .seconds(30 * 60) else {
             throw invalid("The spectrometer calibration expired. Recalibrate on its tile.")
@@ -127,9 +162,10 @@ public actor NativeI1Pro3Plus {
             }
             let normalized = counts.map { $0 / (Double(frames.count) * exposure) }
             let deltaTemperature = boardTemperature - calibration.temperature
-            let spectrum = factory.spectrum(counts: normalized, shift: calibration.shift, deltaTemperature: deltaTemperature)
+            let spectra = factory.spectra(counts: normalized, shift: calibration.shift, deltaTemperature: deltaTemperature,
+                                          includeFine: includeFine)
             try Task.checkCancellation()
-            return try CIE1931.reading(spectrum: spectrum)
+            return spectra
         }
         throw invalid("The spectrometer saturated. Lower the displayed patch brightness and retry.")
     }
@@ -299,24 +335,47 @@ struct I1Pro3Factory {
         return best.0
     }
 
-    func spectrum(counts: [Double], shift: Double, deltaTemperature: Double) -> [Double] {
-        let values = Array(counts.reversed())
+    func spectra(counts: [Double], shift: Double, deltaTemperature: Double,
+                 includeFine: Bool) -> (standard: [Double], fine: [Double]) {
         let calibrated = wavelengths.indices.map {
             Self.interpolate(wavelengths, index: Double($0) + shift) + thermalSlope * deltaTemperature
         }
-        let bands = (0..<36).map { band -> Double in
-            let center = Double(380 + band * 10)
-            // Midpoint quadrature through the triangular 10 nm bandpass.
-            return (0..<80).reduce(0) { sum, step in
-                let delta = (Double(step) + 0.5) / 4 - 10
-                let sensor = Self.interpolateSpectrum(at: center + delta, wavelengths: calibrated, values: values)
-                return sum + sensor * (1 - abs(delta) / 10) / 40
+        return Self.reconstructSpectra(detector: Array(counts.reversed()), wavelengths: calibrated,
+                                       gains: gains, strayLight: strayLight, includeFine: includeFine)
+    }
+
+    static func reconstructSpectra(detector: [Double], wavelengths: [Double], gains: [Double],
+                                   strayLight: [Double], includeFine: Bool) -> (standard: [Double], fine: [Double]) {
+        func bands(on grid: NativeSpectralGrid) -> [Double] {
+            let width = grid.spacingNanometers
+            return (0..<grid.sampleCount).map { band in
+                let center = grid.startNanometers + Double(band) * width
+                // Sample the calibrated detector curve with a normalized triangular filter.
+                return (0..<80).reduce(0.0) { sum, step in
+                    let delta = ((Double(step) + 0.5) / 40 - 1) * width
+                    let sensor = interpolateSpectrum(at: center + delta, wavelengths: wavelengths, values: detector)
+                    return sum + sensor * (1 - abs(delta) / width) / 40
+                }
             }
         }
-        return (0..<36).map { band in
-            let leakage = (0..<36).reduce(0.0) { $0 + bands[$1] * strayLight[band * 36 + $1] }
-            return (bands[band] + leakage) * gains[band]
+
+        let rawStandard = bands(on: .standard)
+        let count = rawStandard.count
+        let leakage = (0..<count).map { band in
+            (0..<count).reduce(0.0) { $0 + rawStandard[$1] * strayLight[band * count + $1] }
         }
+        let standard = rawStandard.indices.map { (rawStandard[$0] + leakage[$0]) * gains[$0] }
+        guard includeFine else { return (standard, []) }
+
+        let rawFine = bands(on: .fine)
+        // The factory provides gain and stray-light data on the 10 nm grid. Evaluate the
+        // factory stray-light model there, then interpolate its correction and the factory gains.
+        // The fine-grid signal itself comes from the wavelength-calibrated detector samples.
+        let fine = rawFine.indices.map { index in
+            let coarseIndex = Double(index) / 3
+            return (rawFine[index] + interpolate(leakage, index: coarseIndex)) * interpolate(gains, index: coarseIndex)
+        }
+        return (standard, fine)
     }
 
     private static func interpolate(_ samples: [Double], index: Double) -> Double {
@@ -350,17 +409,20 @@ enum CIE1931 {
         }
     }
 
-    static func reading(spectrum: [Double]) throws -> NativeMeterReading {
-        guard spectrum.count == 36, spectrum.allSatisfy(\.isFinite) else { throw invalid("The meter produced an invalid spectrum.") }
+    static func reading(spectrum: [Double], grid: NativeSpectralGrid = .standard) throws -> NativeMeterReading {
+        guard spectrum.count == grid.sampleCount, spectrum.allSatisfy(\.isFinite) else { throw invalid("The meter produced an invalid spectrum.") }
         let observer = try curves.get()
         var xyz = SIMD3<Double>.zero
-        for row in observer where (380...730).contains(row[0]) {
-            let band = (row[0] - 380) / 10
-            let index = min(34, Int(band))
+        for row in observer where (grid.startNanometers...grid.endNanometers).contains(row[0]) {
+            let band = (row[0] - grid.startNanometers) / grid.spacingNanometers
+            let index = min(grid.sampleCount - 2, Int(band))
             let intensity = spectrum[index] + (band - Double(index)) * (spectrum[index + 1] - spectrum[index])
-            let edgeWeight = row[0] == 380 || row[0] == 730 ? 0.5 : 1.0
+            let edgeWeight = row[0] == grid.startNanometers || row[0] == grid.endNanometers ? 0.5 : 1.0
+            // Factory radiance is in mW/(m²·sr·nm); photopic efficacy is 0.683 lm/mW.
+            // The observer table is sampled at 1 nm, so each integration step is 1 nm.
             xyz += (0.683 * intensity * edgeWeight) * SIMD3(row[1], row[2], row[3])
         }
-        return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: spectrum, minimumChromaticityLuminance: 0.2)
+        return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: spectrum, spectralGrid: grid,
+                                  minimumChromaticityLuminance: 0.2)
     }
 }

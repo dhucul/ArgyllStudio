@@ -25,11 +25,17 @@ enum NativeProfileAssignment {
         }
         try NativeMonitorProfile.verify(data)
         let gamma = try transferTable(in: data)
+        let useColorSyncGamma = NSScreen.screens.contains {
+            NativeDisplayPatch.id(of: $0) == display && $0.localizedName == "Studio Display XDR"
+        }
         if let report, report.calibrated, gamma == nil {
             throw ArgumentError.invalid("The calibrated ICC profile is missing its embedded gamma table.")
         }
         if activeProfile(display) == data {
-            if let gamma { try applySafely(gamma, display: display) }
+            if let gamma {
+                if useColorSyncGamma { try confirmColorSyncGamma(gamma, display: display) }
+                else { try applySafely(gamma, display: display) }
+            }
             return
         }
         if let report { try verifyDisplayPreset(report, display: display) }
@@ -54,10 +60,7 @@ enum NativeProfileAssignment {
         }
         let previousProfile = activeProfile(display)
         let previousTable = try? NativeDisplayGamma.read(display)
-        let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-        let folder = library.appendingPathComponent("ColorSync/Profiles/Argyll Studio", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let destination = folder.appendingPathComponent("Monitor-\(UUID().uuidString).icc")
+        let destination = try libraryProfileURL(prefix: "Monitor")
         try data.write(to: destination, options: .atomic)
 
         do {
@@ -71,7 +74,10 @@ enum NativeProfileAssignment {
             guard activeProfile(display) == data else {
                 throw ArgumentError.invalid("ColorSync did not activate the profile for this display preset.")
             }
-            if let gamma { try NativeDisplayGamma.apply(gamma, display: display) }
+            if let gamma {
+                if useColorSyncGamma { try confirmColorSyncGamma(gamma, display: display) }
+                else { try NativeDisplayGamma.apply(gamma, display: display) }
+            }
         } catch let failure {
             let restored = ColorSyncDeviceSetCustomProfiles(displayClass, uuid, [profileID: previous as Any? ?? NSNull()] as CFDictionary)
             if restored {
@@ -84,9 +90,17 @@ enum NativeProfileAssignment {
                 guard activeProfile(display) == previousProfile else {
                     throw NativeDisplayRestoreError(message: "ColorSync did not reactivate the previous profile after rollback.")
                 }
-                if let previousTable {
-                    do { try NativeDisplayGamma.apply(previousTable, display: display) }
-                    catch { throw NativeDisplayRestoreError(message: "Could not restore the previous gamma table. \(error.localizedDescription)") }
+                do {
+                    if useColorSyncGamma {
+                        let systemTable = try previousProfile.flatMap { try transferTable(in: $0) }
+                        if let table = systemTable ?? previousTable {
+                            try confirmColorSyncGamma(table, display: display)
+                        }
+                    } else if let previousTable {
+                        try NativeDisplayGamma.apply(previousTable, display: display)
+                    }
+                } catch {
+                    throw NativeDisplayRestoreError(message: "Could not restore the previous gamma table. \(error.localizedDescription)")
                 }
                 try? FileManager.default.removeItem(at: destination)
             } else {
@@ -94,6 +108,29 @@ enum NativeProfileAssignment {
             }
             throw failure
         }
+    }
+
+    static func libraryProfileURL(prefix: String) throws -> URL {
+        let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        let folder = library.appendingPathComponent("ColorSync/Profiles/Argyll Studio", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent("\(prefix)-\(UUID().uuidString).icc")
+    }
+
+    static func confirmColorSyncGamma(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws {
+        func matches() -> Bool {
+            (try? NativeDisplayGamma.read(display).matches(table, tolerance: 0.0001)) == true
+        }
+        if matches() { return }
+        var count: UInt32 = 0
+        if CGGetOnlineDisplayList(0, nil, &count) == .success, count == 1 {
+            CGDisplayRestoreColorSyncSettings()
+        }
+        for _ in 0..<12 {
+            if matches() { return }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        throw ArgumentError.invalid("macOS did not load the assigned ICC’s calibration curves.")
     }
 
     static func verifyInstalled(_ source: URL, display: CGDirectDisplayID) throws {

@@ -48,12 +48,102 @@ final class NativeMonitorWorkflowTests: XCTestCase {
         XCTAssertEqual(xyz[0], 0.9642, accuracy: 0.01)
         XCTAssertEqual(xyz[1], 1, accuracy: 0.01)
         XCTAssertEqual(xyz[2], 0.8249, accuracy: 0.01)
+        let luminance = try XCTUnwrap(ColorSyncProfileCopyTag(colorSync, "lumi" as CFString)?.takeRetainedValue() as Data?)
+        let luminanceXYZ = luminance.withUnsafeBytes { bytes in
+            [8, 12, 16].map { offset in
+                Double(Int32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int32.self))) / 65_536
+            }
+        }
+        XCTAssertEqual(luminanceXYZ[0], 0)
+        XCTAssertEqual(luminanceXYZ[1], response.white.y, accuracy: 1.0 / 65_536)
+        XCTAssertEqual(luminanceXYZ[2], 0)
         var count = 0
         let curveData = try XCTUnwrap(ColorSyncProfileCreateDisplayTransferTablesFromVCGT(colorSync, &count)?.takeRetainedValue() as Data?)
         XCTAssertEqual(count, 256)
         XCTAssertEqual(curveData.count, 3 * count * MemoryLayout<Float>.size)
         let red = curveData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: (count - 1) * MemoryLayout<Float>.size, as: Float.self) }
         XCTAssertEqual(red, 0.8, accuracy: 0.0001)
+    }
+
+    func testGammaReadbackChecksSamplePositionsFromBothTables() throws {
+        let endpoints = try MonitorGammaTable.identity(count: 2)
+        let resampled = try MonitorGammaTable.identity(count: 256)
+        XCTAssertTrue(endpoints.matches(resampled))
+        XCTAssertTrue(resampled.matches(endpoints))
+
+        let shifted = try MonitorGammaTable(channels: [[0, 0.5, 1], [0, 0.47, 1], [0, 0.5, 1]])
+        XCTAssertFalse(endpoints.matches(shifted))
+        XCTAssertFalse(shifted.matches(endpoints))
+    }
+
+    func testICCEncodesMeasuredBlackInItsTransformAndKeepsWhite() throws {
+        let coloredBlack = primaries * SIMD3(0.002, 0.003, 0.001)
+        let outOfGamutBlack = SIMD3(0.30, 0.40, 0.01)
+        let d50 = SIMD3(0.9642, 1.0, 0.8249)
+        let pcs = try XCTUnwrap(CGColorSpace(name: CGColorSpace.genericXYZ))
+        for (black, representable) in [(coloredBlack, true), (outOfGamutBlack, false)] {
+            let chart = MonitorCharacterization.chart.map {
+                MonitorPatchReading(rgb: $0, xyz: measured($0) + black)
+            }
+            let display = try MonitorCharacterization(readings: chart, minimumBlackLuminance: 0.2)
+            let profile = try NativeMonitorProfile.make(name: "Measured black", display: display, calibration: nil)
+            let space = try XCTUnwrap(CGColorSpace(iccData: profile as CFData))
+            let colorsync = try XCTUnwrap(ColorSyncProfileCreate(profile as CFData, nil)?.takeRetainedValue())
+            let tag = try XCTUnwrap(ColorSyncProfileCopyTag(colorsync, "chad" as CFString)?.takeRetainedValue() as Data?)
+            let matrix = tag.withUnsafeBytes { bytes in
+                (0..<9).map { index in
+                    Double(Int32(bigEndian: bytes.loadUnaligned(fromByteOffset: 8 + 4 * index, as: Int32.self))) / 65_536
+                }
+            }
+            func adapt(_ xyz: SIMD3<Double>) -> SIMD3<Double> {
+                SIMD3(dot(SIMD3(matrix[0...2]), xyz), dot(SIMD3(matrix[3...5]), xyz), dot(SIMD3(matrix[6...8]), xyz)) / display.white.y
+            }
+            func convert(level: CGFloat) throws -> [CGFloat] {
+                let color = try XCTUnwrap(CGColor(colorSpace: space, components: [level, level, level, 1]))
+                return try XCTUnwrap(color.converted(to: pcs, intent: .relativeColorimetric,
+                                                     options: [CGColor.conversionBlackPointCompensation: false] as CFDictionary)?.components)
+            }
+            let encodedBlack = try convert(level: 0)
+            let encodedWhite = try convert(level: 1)
+            let expectedBlack = representable ? adapt(black) : d50 * (black.y / display.white.y)
+            XCTAssertEqual(encodedWhite[1], 1, accuracy: 0.001)
+            for channel in 0..<3 {
+                XCTAssertEqual(encodedBlack[channel], expectedBlack[channel], accuracy: 0.00005)
+                XCTAssertEqual(encodedWhite[channel] / encodedWhite[1], d50[channel], accuracy: 0.00005)
+            }
+            if representable {
+                let gray = try convert(level: 0.06)
+                let expectedGray = adapt(display.predict(rgb: SIMD3(repeating: 0.06)))
+                for channel in 0..<3 {
+                    XCTAssertEqual(gray[channel], expectedGray[channel], accuracy: 0.00005)
+                }
+            }
+        }
+    }
+
+    func testBlackSamplesBelowTheMeterRangeStayInTheChartWithoutBecomingAnICCOffset() throws {
+        let black = SIMD3(0.01, 0.015, 0.02)
+        let chart = MonitorCharacterization.chart.map {
+            MonitorPatchReading(rgb: $0, xyz: measured($0) + black)
+        }
+        let display = try MonitorCharacterization(readings: chart, minimumBlackLuminance: 0.2)
+        XCTAssertEqual(display.black, .zero)
+        XCTAssertEqual(chart.filter { $0.rgb == .zero }.map(\.xyz), [black, black, black])
+    }
+
+    func testTransferCurvesMatchPublishedValuesAndEndpoints() {
+        let black = 0.1, white = 120.0
+        let references: [(MonitorToneCurve, Double)] = [
+            (.gamma22, 0.2176376408), (.gamma24, 0.1894645708),
+            (.sRGB, 0.2140411405), (.bt1886, 0.2133796218)
+        ]
+        for (curve, midpoint) in references {
+            XCTAssertEqual(curve.fraction(0, black: black, white: white), 0, accuracy: 1e-12)
+            XCTAssertEqual(curve.fraction(0.5, black: black, white: white), midpoint, accuracy: 1e-9)
+            XCTAssertEqual(curve.fraction(1, black: black, white: white), 1, accuracy: 1e-12)
+        }
+        XCTAssertEqual(MonitorToneCurve.sRGB.fraction(0.04045, black: black, white: white), 0.00313080495, accuracy: 1e-11)
+        XCTAssertEqual(MonitorToneCurve.bt1886.fraction(0.5, black: 0, white: white), 0.1894645708, accuracy: 1e-9)
     }
 
     func testReplacementCalibrationPreservesProfileCharacterization() throws {
@@ -185,6 +275,106 @@ final class NativeMonitorWorkflowTests: XCTestCase {
             XCTAssertEqual(writes, 2)
             XCTAssertEqual(active.channels, base.channels)
         }
+    }
+
+    @MainActor
+    func testInstalledShadowRequiresIndependentGrayAndD65Checks() async throws {
+        let base = try MonitorGammaTable.identity(count: 1024)
+        let targetY = 120 * pow(0.06, 2.2)
+        var active = base
+        let trial = try await MonitorShadowCalibration.refine(
+            base: base, targetY: targetY, minimumY: 0.2, phase: .installedD65,
+            read: { self.shadowReading($0, table: active) },
+            apply: { active = $0 }, progress: { _ in }
+        )
+        XCTAssertEqual(trial.report.outcome, .applied)
+        XCTAssertEqual(trial.report.baseline.filter { $0.rgb == SIMD3(repeating: 0.06) }.count, 6)
+        XCTAssertNotNil(trial.table)
+
+        let verified = try await MonitorShadowCalibration.verifyInstalledD65(
+            trial.report, targetY: targetY, minimumY: 0.2,
+            read: { self.shadowReading($0, table: active) }
+        )
+        XCTAssertTrue(verified.passed)
+        XCTAssertEqual(verified.readings.filter { $0.rgb == SIMD3(repeating: 0.06) }.count, 7)
+        XCTAssertEqual(verified.readings.filter { $0.rgb == SIMD3(repeating: 1) }.count, 3)
+        XCTAssertLessThan(try XCTUnwrap(verified.d65Error), 0.00075)
+
+        let unchangedGray = try await MonitorShadowCalibration.verifyInstalledD65(
+            trial.report, targetY: targetY, minimumY: 0.2,
+            read: { self.shadowReading($0, table: base) }
+        )
+        XCTAssertFalse(unchangedGray.passed)
+
+        let shiftedWhite = try await MonitorShadowCalibration.verifyInstalledD65(
+            trial.report, targetY: targetY, minimumY: 0.2,
+            read: { rgb in
+                let xyz = self.shadowReading(rgb, table: active)
+                return rgb == SIMD3(repeating: 1) ? xyz * SIMD3(0.97, 1, 1) : xyz
+            }
+        )
+        XCTAssertFalse(shiftedWhite.passed)
+        XCTAssertGreaterThan(try XCTUnwrap(shiftedWhite.whiteShift), 0.00075)
+    }
+
+    @MainActor
+    func testInstalledShadowAccountsForMeasuredLuminanceVariation() async throws {
+        // Replay the borderline XDR readings that motivated the uncertainty allowance.
+        let targetY = 0.245623837988529
+        let baselineWhite = SIMD3(113.838223420, 119.604685020, 130.793021116)
+        let baseline = MonitorPatchReading(rgb: SIMD3(repeating: 1), xyz: baselineWhite)
+        let trial = MonitorShadowCalibration.Report(outcome: .applied, baseline: [baseline], candidate: [],
+                                                     baselineError: 0.009910187837630506, candidateError: nil,
+                                                     whiteShift: nil, failedNeighbor: nil)
+        let installedWhite = SIMD3(113.632176907, 119.423872829, 130.750343294)
+        let readings: [SIMD3<Double>] = [
+            SIMD3(0.283488974, 0.293184425, 0.338403426),
+            SIMD3(0.264691742, 0.276854257, 0.323539125),
+            SIMD3(0.269129510, 0.283401447, 0.324325071),
+            SIMD3(0.281111886, 0.294410477, 0.343953625),
+            SIMD3(0.268764902, 0.281354458, 0.335492552),
+            SIMD3(0.280905768, 0.290714244, 0.345060049),
+            SIMD3(0.264855890, 0.280460851, 0.324174968)
+        ]
+        let mean = readings.reduce(.zero, +) / Double(readings.count)
+        XCTAssertGreaterThan(mean.y - targetY, 0.04)
+
+        func verify(_ readings: [SIMD3<Double>]) async throws -> MonitorShadowCalibration.InstalledCheck {
+            var index = 0
+            return try await MonitorShadowCalibration.verifyInstalledD65(trial, targetY: targetY, minimumY: 0.2) { rgb in
+                guard rgb == SIMD3(repeating: 0.06) else { return installedWhite }
+                defer { index += 1 }
+                return readings[index]
+            }
+        }
+
+        let observed = try await verify(readings)
+        XCTAssertTrue(observed.passed)
+        XCTAssertGreaterThan(try XCTUnwrap(observed.luminanceAllowance), mean.y - targetY - 0.04)
+
+        let repeatableMiss = try await verify(Array(repeating: mean, count: readings.count))
+        XCTAssertFalse(repeatableMiss.passed)
+        XCTAssertEqual(try XCTUnwrap(repeatableMiss.luminanceAllowance), 0, accuracy: 1e-10)
+
+        let noisyMiss = try await verify(readings.enumerated().map { index, xyz in
+            xyz * (1.2 + (index.isMultiple(of: 2) ? 0.2 : -0.2))
+        })
+        XCTAssertFalse(noisyMiss.passed)
+        XCTAssertEqual(try XCTUnwrap(noisyMiss.luminanceAllowance), 0.01, accuracy: 1e-10)
+    }
+
+    @MainActor
+    func testInstalledShadowLeavesAnOffTargetWhiteAlone() async throws {
+        let base = try MonitorGammaTable.identity(count: 1024)
+        var writes = 0
+        let result = try await MonitorShadowCalibration.refine(
+            base: base, targetY: 120 * pow(0.06, 2.2), minimumY: 0.2, phase: .installedD65,
+            read: { self.shadowReading($0, table: base) * SIMD3(0.97, 1, 1) },
+            apply: { _ in writes += 1 }, progress: { _ in }
+        )
+        XCTAssertEqual(result.report.outcome, .whiteCheckFailed)
+        XCTAssertNil(result.table)
+        XCTAssertEqual(writes, 0)
     }
 
     private func shadowReading(_ rgb: SIMD3<Double>, table: MonitorGammaTable) -> SIMD3<Double> {

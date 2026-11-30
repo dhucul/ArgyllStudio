@@ -77,7 +77,7 @@ final class NativeMonitorWorkflow {
         self.correction = correction
         self.lowLightLimit = lowLightLimit
         self.read = read
-        patch = NativeDisplayPatch(screen: screen, level: 1)
+        patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true)
     }
 
     func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, directory: URL,
@@ -121,6 +121,8 @@ final class NativeMonitorWorkflow {
         var plan: MonitorCalibrationPlan?
         var calibrationChart: [MonitorPatchReading] = []
         var unavailable: String?
+        // The uncorrected i1Display Pro has a lower black measurement limit than the spectrometer.
+        let minimumBlackLuminance = max(0.1, lowLightLimit)
         originalGamma = try? NativeDisplayGamma.read(display)
 
         if let target {
@@ -138,7 +140,7 @@ final class NativeMonitorWorkflow {
                 if unavailable == nil {
                     try setGamma(MonitorGammaTable.identity(count: originalGamma.count))
                     calibrationChart = try await chart(MonitorCharacterization.chart, label: "Measure uncalibrated RGB ramps", progress: progress)
-                    let originalResponse = try MonitorCharacterization(readings: calibrationChart)
+                    let originalResponse = try MonitorCharacterization(readings: calibrationChart, minimumBlackLuminance: minimumBlackLuminance)
                     let candidate = try originalResponse.calibration(to: target, count: originalGamma.count)
                     try setGamma(candidate.table)
                     plan = candidate
@@ -150,7 +152,7 @@ final class NativeMonitorWorkflow {
         }
 
         let captured = try await chart(MonitorCharacterization.chart, label: plan == nil ? "Measure current RGB ramps" : "Measure calibrated RGB ramps", progress: progress)
-        let characterization = try MonitorCharacterization(readings: captured)
+        let characterization = try MonitorCharacterization(readings: captured, minimumBlackLuminance: minimumBlackLuminance)
         var table = plan?.table
         var shadow: MonitorShadowCalibration.Report?
         if let plan {
@@ -249,8 +251,7 @@ final class NativeMonitorWorkflow {
     private func measure(_ rgb: SIMD3<Double>) async throws -> MonitorPatchReading {
         try Task.checkCancellation()
         guard CGDisplayIsOnline(display) != 0 else { throw ArgumentError.invalid("The selected display disconnected.") }
-        patch.update(rgb: rgb)
-        try await Task.sleep(for: .milliseconds(350))
+        try await patch.settleForReading(rgb: rgb)
         let xyz = try await read()
         try Task.checkCancellation()
         guard (0..<3).allSatisfy({ xyz[$0].isFinite }) else { throw ArgumentError.invalid("The meter returned invalid XYZ.") }

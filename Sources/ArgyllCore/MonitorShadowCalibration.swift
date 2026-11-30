@@ -2,6 +2,8 @@ import simd
 
 /// Refines the 6% neutral patch using the response measured under the base calibration.
 public enum MonitorShadowCalibration {
+    public enum Phase { case calibration, installedD65 }
+
     public enum Outcome: String, Codable, Sendable {
         case applied
         case alreadyNeutral
@@ -29,6 +31,16 @@ public enum MonitorShadowCalibration {
         public let report: Report
     }
 
+    public struct InstalledCheck: Codable, Sendable {
+        public let readings: [MonitorPatchReading]
+        public let white: SIMD3<Double>
+        public let shadowError: Double?
+        public let whiteShift: Double?
+        public let d65Error: Double?
+        public let luminanceAllowance: Double?
+        public let passed: Bool
+    }
+
     private static let shadow = 0.06
     private static let lower = 0.04
     private static let upper = 0.078
@@ -40,7 +52,7 @@ public enum MonitorShadowCalibration {
     /// Leaves a verified table applied. Restores the base table if a trial is rejected or throws.
     @MainActor
     public static func refine(
-        base: MonitorGammaTable, targetY: Double, minimumY: Double,
+        base: MonitorGammaTable, targetY: Double, minimumY: Double, phase: Phase = .calibration,
         read: (SIMD3<Double>) async throws -> SIMD3<Double>,
         apply: (MonitorGammaTable) throws -> Void,
         progress: (String) -> Void
@@ -52,7 +64,7 @@ public enum MonitorShadowCalibration {
 
         progress("Measure white and nearby grays before shadow correction")
         let white = try await capture(1, count: 3)
-        let before = try await capture(shadow, count: 3)
+        let before = try await capture(shadow, count: phase == .installedD65 ? 6 : 3)
         var nearby: [[MonitorPatchReading]] = []
         for level in neighbors {
             nearby.append(try await capture(level, count: 2))
@@ -73,7 +85,8 @@ public enum MonitorShadowCalibration {
                                               whiteShift: whiteShift, failedNeighbor: failedNeighbor))
         }
 
-        guard white.allSatisfy({ usable($0.xyz, minimumY: minimumY) }) else { return result(.whiteCheckFailed) }
+        guard white.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
+              phase != .installedD65 || closeToD65(reference) else { return result(.whiteCheckFailed) }
         guard let baselineError, targetY >= minimumY, targetY > 0 else { return result(.belowMeterRange) }
         guard baselineError > neutralTolerance else { return result(.alreadyNeutral) }
 
@@ -84,8 +97,9 @@ public enum MonitorShadowCalibration {
             var minus = plus
             plus[channel] += responseStep
             minus[channel] -= responseStep
-            let high = try await read(plus)
-            let low = try await read(minus)
+            let repeats = phase == .installedD65 ? 2 : 1
+            let high = try await mean(collect(rgb: plus, count: repeats, read: read))
+            let low = try await mean(collect(rgb: minus, count: repeats, read: read))
             let highUsable = usable(high, minimumY: minimumY)
             let lowUsable = usable(low, minimumY: minimumY)
             switch (highUsable, lowUsable) {
@@ -105,27 +119,38 @@ public enum MonitorShadowCalibration {
         var tableTouched = false
         var outcome = Outcome.unreliableResponse
         do {
-            for attempt in 1...2 {
+            var best: (table: MonitorGammaTable, readings: [MonitorPatchReading], error: Double)?
+            var lastTrial: MonitorGammaTable?
+            let attempts = phase == .installedD65 ? 4 : 2
+            for attempt in 1...attempts {
                 guard let trial = try correctedTable(base, shift: shift) else { break }
                 try Task.checkCancellation()
                 tableTouched = true
                 try apply(trial)
-                progress("Verify 6% gray correction · attempt \(attempt) of 2")
-                let after = try await capture(shadow, count: 4)
+                lastTrial = trial
+                progress("Verify 6% gray correction · attempt \(attempt) of \(attempts)")
+                let after = try await capture(shadow, count: phase == .installedD65 ? 5 : 4)
                 candidate = after
                 let measured = mean(after)
                 let withinRange = after.allSatisfy { usable($0.xyz, minimumY: minimumY) }
                 let delta = withinRange ? monitorChromaticityError(measured, reference) : nil
                 candidateError = delta
                 let toneAllowance = max(0.02, 0.05 * targetY)
-                guard let delta, delta <= 0.75 * baselineError, baselineError - delta >= 0.001,
-                      abs(measured.y - targetY) <= abs(initial.y - targetY) + toneAllowance else {
-                    outcome = .shadowCheckFailed
-                    // An out-of-range trial cannot supply a reliable chromaticity residual.
-                    shift = withinRange ? bounded(shift + 0.65 * (response.inverse * (goal - measured))) : 0.5 * shift
-                    continue
+                if let delta, improves(delta, from: baselineError, factor: 0.75),
+                   abs(measured.y - targetY) <= abs(initial.y - targetY) + toneAllowance,
+                   delta < (best?.error ?? .infinity) {
+                    best = (trial, after, delta)
+                    if phase == .calibration || delta <= 0.0035 { break }
                 }
+                outcome = .shadowCheckFailed
+                // An out-of-range trial cannot supply a reliable chromaticity residual.
+                shift = withinRange ? bounded(shift + 0.65 * (response.inverse * (goal - measured))) : 0.5 * shift
+            }
 
+            if let best {
+                if lastTrial?.channels != best.table.channels { try apply(best.table) }
+                candidate = best.readings
+                candidateError = best.error
                 progress("Check nearby grays and confirm the white point")
                 var verifiedNeighbors: [[MonitorPatchReading]] = []
                 for level in neighbors {
@@ -135,25 +160,23 @@ public enum MonitorShadowCalibration {
                 candidate += verifiedNeighbors.flatMap { $0 } + newWhite
                 let verifiedWhite = mean(newWhite)
                 whiteShift = monitorChromaticityError(verifiedWhite, reference)
-                guard newWhite.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
-                      (whiteShift ?? .infinity) <= 0.00075,
-                      abs(verifiedWhite.y - reference.y) <= 0.005 * reference.y else {
-                    outcome = .whiteCheckFailed
-                    break
-                }
-
-                for (index, pair) in zip(nearby, verifiedNeighbors).enumerated() {
-                    if !checksNeighbor(before: pair.0, after: pair.1, white: reference, minimumY: minimumY) {
-                        failedNeighbor = neighbors[index]
-                        break
+                if newWhite.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
+                   stableWhite(verifiedWhite, from: reference),
+                   phase != .installedD65 || closeToD65(verifiedWhite) {
+                    for (index, pair) in zip(nearby, verifiedNeighbors).enumerated() {
+                        if !checksNeighbor(before: pair.0, after: pair.1, white: reference, minimumY: minimumY) {
+                            failedNeighbor = neighbors[index]
+                            break
+                        }
                     }
-                }
-                guard failedNeighbor == nil else {
+                    if failedNeighbor == nil {
+                        try Task.checkCancellation()
+                        return result(.applied, table: best.table)
+                    }
                     outcome = .neighborCheckFailed
-                    break
+                } else {
+                    outcome = .whiteCheckFailed
                 }
-                try Task.checkCancellation()
-                return result(.applied, table: trial)
             }
         } catch {
             if tableTouched { try apply(base) }
@@ -161,6 +184,53 @@ public enum MonitorShadowCalibration {
         }
         if tableTouched { try apply(base) }
         return result(outcome)
+    }
+
+    /// Remeasures the production ICC after the shadow table has been assigned in its durable location.
+    @MainActor
+    public static func verifyInstalledD65(
+        _ trial: Report, targetY: Double, minimumY: Double,
+        read: (SIMD3<Double>) async throws -> SIMD3<Double>
+    ) async throws -> InstalledCheck {
+        let whiteDrive = SIMD3<Double>(repeating: 1)
+        let baselineWhite = trial.baseline.filter { $0.rgb == whiteDrive }
+        let shadowReadings = try await collect(rgb: SIMD3(repeating: shadow), count: 7, read: read)
+        let whiteReadings = try await collect(rgb: whiteDrive, count: 3, read: read)
+        let shadowXYZ = mean(shadowReadings)
+        let white = mean(whiteReadings)
+        let oldWhite = baselineWhite.isEmpty ? nil : mean(baselineWhite)
+        let reliableShadow = shadowReadings.allSatisfy { usable($0.xyz, minimumY: minimumY) }
+        let shadowError = reliableShadow ? monitorChromaticityError(shadowXYZ, white) : nil
+        let whiteShift = oldWhite.flatMap { monitorChromaticityError(white, $0) }
+        let d65Error = monitorChromaticityError(white, MonitorWhitePoint.d65.unitXYZ(measured: white))
+        let toneTolerance = max(0.04, 0.05 * targetY)
+        let repeatCount = Double(shadowReadings.count)
+        let squaredDeviations = shadowReadings.reduce(0.0) { sum, reading in
+            let deviation = reading.xyz.y - shadowXYZ.y
+            return sum + deviation * deviation
+        }
+        // Two estimated standard errors cover borderline readings. Cap the added margin
+        // so an inconsistent series cannot excuse a substantial tone error.
+        let standardError = sqrt(squaredDeviations / (repeatCount * (repeatCount - 1)))
+        let luminanceAllowance = min(0.25 * toneTolerance, 2 * standardError)
+        let passed = whiteReadings.allSatisfy { usable($0.xyz, minimumY: minimumY) }
+            && closeToD65(white) && (oldWhite.map { stableWhite(white, from: $0) } ?? false)
+            && abs(shadowXYZ.y - targetY) <= toneTolerance + luminanceAllowance
+            && (shadowError.flatMap { error in trial.baselineError.map { improves(error, from: $0, factor: 0.85) } } ?? false)
+        return InstalledCheck(readings: shadowReadings + whiteReadings, white: white, shadowError: shadowError,
+                              whiteShift: whiteShift, d65Error: d65Error, luminanceAllowance: luminanceAllowance, passed: passed)
+    }
+
+    private static func improves(_ error: Double, from baseline: Double, factor: Double) -> Bool {
+        error <= factor * baseline && baseline - error >= 0.001
+    }
+
+    private static func closeToD65(_ white: SIMD3<Double>) -> Bool {
+        (monitorChromaticityError(white, MonitorWhitePoint.d65.unitXYZ(measured: white)) ?? .infinity) <= 0.00075
+    }
+
+    private static func stableWhite(_ white: SIMD3<Double>, from reference: SIMD3<Double>) -> Bool {
+        (monitorChromaticityError(white, reference) ?? .infinity) <= 0.00075 && abs(white.y - reference.y) <= 0.005 * reference.y
     }
 
     private static func collect(rgb: SIMD3<Double>, count: Int,

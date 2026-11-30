@@ -134,6 +134,14 @@ struct MeasurementView: View {
                     Text(screen.localizedName).tag(NativeDisplayPatch.id(of: screen))
                 }
             }.disabled(model.directStage != nil)
+            if model.directInstrument == .spectrometer {
+                Picker("Spectrum grid", selection: $model.directSpectralGrid) {
+                    Text("Standard · 10 nm").tag(NativeSpectralGrid.standard)
+                    Text("Fine grid · 3.33 nm").tag(NativeSpectralGrid.fine)
+                }
+                .help("The fine grid uses the detector samples and this meter’s factory calibration. Spectral sampling does not change the instrument’s optical resolution.")
+                .disabled(model.directStage != nil && model.directStage != .ready)
+            }
             HStack {
                 Slider(value: $model.directPatchLevel, in: 0...100, step: 1) { Text("Neutral patch") }
                 Text("\(model.directPatchLevel, specifier: "%.0f")%").monospacedDigit().frame(width: 42, alignment: .trailing)
@@ -141,7 +149,7 @@ struct MeasurementView: View {
             if model.directStage == .tile {
                 Text("Seat the spectrometer on its matching white calibration tile and click Calibrate on tile.")
             } else if model.directStage == .ready {
-                Text("Place the meter flat against the test patch. Change the patch level between readings as needed.")
+                Text("Align the meter’s measuring aperture with the center dot. The target disappears during each reading.")
             }
             HStack {
                 actionButton
@@ -156,7 +164,7 @@ struct MeasurementView: View {
     }
 
     private func displayLuminance(_ reading: WhiteReading, digits: Int) -> String {
-        let precision = reading.method == DisplayMeasurementMode.direct.rawValue && abs(reading.luminance) < 10 ? 4 : digits
+        let precision = reading.method?.hasPrefix(DisplayMeasurementMode.direct.rawValue) == true && abs(reading.luminance) < 10 ? 4 : digits
         return String(format: "%.*f", precision, reading.luminance)
     }
 

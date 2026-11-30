@@ -42,7 +42,7 @@ final class NativeColorSyncCalibration {
         originalURL = url
         originalProfile = profile
         originalTable = original
-        folder = directory.appendingPathComponent("Temporary ColorSync Calibration-\(UUID().uuidString)", isDirectory: true)
+        folder = directory.appendingPathComponent(".Temporary ColorSync Calibration-\(UUID().uuidString)", isDirectory: true)
     }
 
     func apply(_ table: MonitorGammaTable) throws {
@@ -75,6 +75,36 @@ final class NativeColorSyncCalibration {
         try? FileManager.default.removeItem(at: folder)
     }
 
+    func activatePermanent(_ url: URL, table: MonitorGammaTable) throws -> Data {
+        try confirmDisplay()
+        guard ownsActiveProfile() else {
+            throw ArgumentError.invalid("The active display profile changed before the final assignment.")
+        }
+        let profile = try NativeMonitorProfile.replacingCalibration(in: originalProfile, with: table)
+        guard temporaryProfiles.contains(profile) else {
+            throw ArgumentError.invalid("The final display profile does not match a measured trial.")
+        }
+        try profile.write(to: url, options: .atomic)
+        guard setProfile(url) else { throw ArgumentError.invalid("ColorSync declined the final profile.") }
+        try confirmProfile(profile, table: table)
+        return profile
+    }
+
+    func finishPermanent(_ url: URL, profile: Data, table: MonitorGammaTable) throws {
+        try confirmDisplay()
+        try confirmProfile(profile, table: table)
+        let customKey = kColorSyncCustomProfiles.takeUnretainedValue() as String
+        let urlKey = kColorSyncDeviceProfileURL.takeUnretainedValue() as String
+        let info = ColorSyncDeviceCopyDeviceInfo(deviceClass, uuid)?.takeRetainedValue() as? [String: Any]
+        let value = (info?[customKey] as? [String: Any])?[slot]
+        let assigned = value as? URL ?? (value as? [String: Any])?[urlKey] as? URL
+        guard assigned?.standardizedFileURL == url.standardizedFileURL else {
+            throw ArgumentError.invalid("ColorSync did not keep the final library profile assigned.")
+        }
+        temporaryProfiles.removeAll()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
     private func ownsActiveProfile() -> Bool {
         guard let active = NativeProfileAssignment.activeProfile(display) else { return false }
         return active == originalProfile || temporaryProfiles.contains(active)
@@ -100,18 +130,6 @@ final class NativeColorSyncCalibration {
         guard NativeProfileAssignment.activeProfile(display) == profile else {
             throw ArgumentError.invalid("ColorSync did not confirm the XDR profile assignment.")
         }
-        func matches() -> Bool {
-            (try? NativeDisplayGamma.read(display).matches(table, tolerance: 0.0001)) == true
-        }
-        if matches() { return }
-        var count: UInt32 = 0
-        if CGGetOnlineDisplayList(0, nil, &count) == .success, count == 1 {
-            CGDisplayRestoreColorSyncSettings()
-        }
-        for _ in 0..<12 {
-            if matches() { return }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        throw ArgumentError.invalid("macOS did not load the assigned XDR profile’s calibration curves.")
+        try NativeProfileAssignment.confirmColorSyncGamma(table, display: display)
     }
 }

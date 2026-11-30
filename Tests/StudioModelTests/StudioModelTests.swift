@@ -4,6 +4,18 @@ import ArgyllCore
 @testable import ArgyllStudio
 
 final class StudioModelTests: XCTestCase {
+    func testNativeColorimeterCorrectionsStayWithTheirInstrumentModel() {
+        let hl = "Calibrite Display Plus HL"
+        let legacy = "X-Rite i1 DisplayPro, ColorMunki Display"
+        XCTAssertTrue(DirectInstrument.displayPlusHL.matchesCorrectionInstrument(hl))
+        XCTAssertTrue(DirectInstrument.colorimeter.matchesCorrectionInstrument(legacy))
+        XCTAssertFalse(DirectInstrument.displayPlusHL.matchesCorrectionInstrument(legacy))
+        XCTAssertFalse(DirectInstrument.displayPlusHL.matchesCorrectionInstrument("i1Display3"))
+        XCTAssertFalse(DirectInstrument.displayPlusHL.matchesCorrectionInstrument("Calibrite Display Pro HL"))
+        XCTAssertFalse(DirectInstrument.colorimeter.matchesCorrectionInstrument(hl))
+        XCTAssertFalse(DirectInstrument.spectrometer.matchesCorrectionInstrument(hl))
+    }
+
     @MainActor
     func testDirectCalibrationRemainsAvailableWithoutArgyll() throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
@@ -846,9 +858,9 @@ private final class Fixture {
         let bin = root.appendingPathComponent("bin")
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         try Data().write(to: externalProfile)
+        defaults.set(output.path, forKey: "outputPath")
         model = StudioModel(defaults: defaults, i1Pro3Connections: i1Pro3Connections)
         model.binaryPath = bin.path
-        model.outputPath = output.path
         model.measurementMode = .spot // These fixtures exercise the explicit spot workflow.
         model.useNativeCalibration = false
     }

@@ -1,12 +1,12 @@
 # Argyll Studio
 
-A macOS monitor measurement, calibration, and ICC profiling app built with SwiftUI and AppKit. Direct USB supports the X-Rite **i1Pro3 Plus** and **i1Display Pro**. The optional [ArgyllCMS](https://www.argyllcms.com) workflow supports other instruments and command-line options.
+A macOS monitor measurement, calibration, and ICC profiling app built with SwiftUI and AppKit. Direct USB supports the X-Rite **i1Pro3 Plus**, X-Rite **i1Display Pro**, and **Calibrite Display Plus HL**. The optional [ArgyllCMS](https://www.argyllcms.com) workflow supports other instruments and command-line options.
 
 ## Build and open
 
 Requires macOS 14 or later. Building from source requires Swift 6 and the Xcode command-line tools. The build uses the source tree and the bundled observer data.
 
-**Direct USB monitor readings.** In **White point → Direct USB**, choose the i1Pro3 Plus or the retail i1Display Pro, select a display and start a session. Calibrate the i1Pro3 Plus on its matching tile when prompted. Place the meter over the centered patch and take a reading. Adjust the neutral patch between readings to sample different light levels. The session records absolute XYZ, and the spectrometer records 36 bands from 380 to 730 nm. The native colorimeter uses its factory sensor sensitivities in non-refresh mode.
+**Direct USB monitor readings.** In **White point → Direct USB**, choose the meter and display, then start a session. Calibrate the i1Pro3 Plus on its matching tile when prompted. Align the meter’s aperture with the patch’s center dot and take a reading. Adjust the neutral patch between readings to sample different levels. The session records absolute XYZ, and the spectrometer records its spectrum. The colorimeter uses its own factory sensor sensitivities in non-refresh mode. The Display Plus HL shares the i1Display Pro’s USB identity, so connect one of these colorimeters at a time and select the physical model in the Meter picker. Native calibration accepts a CCMX identified for the selected model and display.
 
 **Native SDR calibration and profiling.** Open **Calibration → Direct USB**, choose a meter, display, workflow and targets, then measure the chart. For calibration, the app uses the meter to confirm that changing the macOS gamma table changes measured light. It measures RGB ramps, computes monotonic calibration curves, and measures fresh ramps and independent patches with the curves applied. Choose **Profile current response** for ICC characterization of the existing display state. A display that ignores gamma changes can still be profiled. The session saves its measurements and validation metrics alongside the matrix/shaper ICC profile and applicable calibration curves. The app restores the original gamma table after the run and applies a new table or profile when you choose the corresponding action.
 

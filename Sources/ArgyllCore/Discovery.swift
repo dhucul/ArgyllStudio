@@ -104,12 +104,14 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     }
 
     public init(native reading: NativeMeterReading, instrument: String) {
+        let chromaticity = reading.chromaticity
         luminance = reading.y
-        x = reading.chromaticityX ?? 0
-        y = reading.chromaticityY ?? 0
-        chromaticityReliable = reading.chromaticityX != nil && reading.chromaticityY != nil
+        x = chromaticity?.x ?? 0
+        y = chromaticity?.y ?? 0
+        cct = chromaticity.flatMap { CorrelatedColorTemperature.kelvin(for: $0) }
+        chromaticityReliable = chromaticity != nil
         source = "Direct USB · " + instrument
-        method = DisplayMeasurementMode.direct.rawValue
+        method = reading.spectralGrid == .fine ? "Direct USB · 3.33 nm" : DisplayMeasurementMode.direct.rawValue
         observer = "1931_2"
         observerName = "CIE 1931 · 2° (standard)"
         observerSHA256 = "fa663e3535a7e0763a745993a1f0a192eb0275ac46ad2d1befd7626841e713c1"

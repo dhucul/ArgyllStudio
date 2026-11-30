@@ -2,6 +2,7 @@ import Foundation
 import simd
 import CMonitorUSB
 
+/// Native reader for the retail i1Display family, including Calibrite Display Plus HL.
 public actor NativeI1DisplayPro {
     private var transport: MonitorHID?
     private var matrix = matrix_identity_double3x3
@@ -18,7 +19,7 @@ public actor NativeI1DisplayPro {
             let challenge = try command(hid, code: 0x99)
             let answer = try command(hid, code: 0x9a, payload: Self.authentication(challenge))
             guard answer[2] == 0x77 else {
-                throw ArgumentError.invalid("This i1Display Pro variant did not accept the retail instrument handshake.")
+                throw ArgumentError.invalid("This colorimeter did not accept the retail instrument handshake.")
             }
         }
         let baseline = try command(hid, code: 8, payload: [4, 12])
@@ -42,7 +43,7 @@ public actor NativeI1DisplayPro {
     }
 
     public func measure() throws -> NativeMeterReading {
-        guard let hid = transport else { throw ArgumentError.invalid("Connect the i1Display Pro first.") }
+        guard let hid = transport else { throw ArgumentError.invalid("Connect the USB colorimeter first.") }
         let diffuser = try command(hid, code: 0x94, echo: false)
         guard diffuser[1] == 0 else { throw ArgumentError.invalid("Move the ambient diffuser away from the colorimeter’s lens.") }
         var rate = try frequencies(hid, exposure: 0.5)
@@ -83,7 +84,7 @@ public actor NativeI1DisplayPro {
         let bytes = [UInt8](try hid.exchange(report, timeout: timeout))
         guard bytes.count == 64, bytes[0] == 0 || bytes[0] == allowedStatus,
               !echo || bytes[1] == code else {
-            throw ArgumentError.invalid("The i1Display Pro rejected command \(String(code, radix: 16)) or returned an unexpected reply.")
+            throw ArgumentError.invalid("The colorimeter rejected command \(String(code, radix: 16)) or returned an unexpected reply.")
         }
         return bytes
     }
@@ -103,7 +104,7 @@ public actor NativeI1DisplayPro {
             let nm = Int(row[0])
             let sensor = SIMD3(sensitivity(0, nm), sensitivity(1, nm), sensitivity(2, nm))
             guard sensor.min() >= 0, sensor.max().isFinite else {
-                throw ArgumentError.invalid("The i1Display Pro returned invalid spectral sensitivities.")
+                throw ArgumentError.invalid("The colorimeter returned invalid spectral sensitivities.")
             }
             let cmf = SIMD3(row[1], row[2], row[3])
             let weight = nm == 380 || nm == 730 ? 0.5 : 1.0

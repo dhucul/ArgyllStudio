@@ -24,7 +24,7 @@ struct NativeCalibrationView: View {
                     Text(meter.rawValue).tag(meter)
                 }
             }
-            if model.directInstrument == .colorimeter, !model.settings.correction.isEmpty {
+            if model.directInstrument.isColorimeter, !model.settings.correction.isEmpty {
                 Toggle("Use \(URL(fileURLWithPath: model.settings.correction).lastPathComponent)", isOn: $model.nativeUsesColorimeterCorrection)
                     .toggleStyle(.checkbox)
             }
@@ -59,10 +59,12 @@ struct NativeCalibrationView: View {
             Panel(title: "Measurement", icon: "scope") {
                 Text(model.currentTitle)
                 if model.directStage == .tile {
-                    Hint(text: "Place the i1Pro3 Plus on its matching white calibration tile.")
+                    Hint(text: model.checkingInstalledProfile
+                         ? "Connect the i1Pro3 Plus and seat it on its matching white calibration tile to check the active ICC."
+                         : "Place the i1Pro3 Plus on its matching white calibration tile.")
                 }
                 if model.directStage == .ready {
-                    Hint(text: "Place the meter flat against the center of the patch. Leave it in position while the colors change.")
+                    Hint(text: "Align the meter’s measuring aperture with the center dot. Keep it in place while the patch colors change.")
                 }
                 if let progress = model.patchProgress { ProgressView(value: progress) }
                 HStack {
@@ -75,6 +77,9 @@ struct NativeCalibrationView: View {
         if let report = model.nativeMonitorReport, let folder = model.nativeMonitorFolder {
             results(report, folder: folder)
         }
+        if let report = model.nativeInstalledProfileReport {
+            installedResults(report)
+        }
     }
 
     private var action: some View {
@@ -84,7 +89,9 @@ struct NativeCalibrationView: View {
                 case .tile:
                     Button("Calibrate meter on tile") { model.calibrateDirectMeter() }.buttonStyle(PrimaryButton())
                 case .ready:
-                    Button("Measure chart") { model.measureNativeChart() }.buttonStyle(PrimaryButton())
+                    Button(model.checkingInstalledProfile ? "Verify active ICC" : "Measure chart") {
+                        model.measureNativeChart()
+                    }.buttonStyle(PrimaryButton())
                 default:
                     ProgressView().controlSize(.small)
                 }
@@ -123,6 +130,30 @@ struct NativeCalibrationView: View {
         }
     }
 
+    private func installedResults(_ report: NativeInstalledProfileReport) -> some View {
+        Panel(title: "Installed ICC verification", subtitle: report.displayName, icon: "display") {
+            if let result = report.verification {
+                if result.passed {
+                    if let before = report.trial.baselineError, let after = result.shadowError {
+                        LabeledContent("Active 6% gray error (Δu′v′)", value: String(format: "%.5f → %.5f", before, after))
+                    }
+                    if let d65 = result.d65Error {
+                        LabeledContent("Active white error from D65 (Δu′v′)", value: String(format: "%.5f", d65))
+                    }
+                    LabeledContent("Measured white", value: String(format: "%.2f cd/m²", result.white.y))
+                    Hint(text: "The verified shadow correction is active and saved with the session.")
+                } else {
+                    Hint(text: "The final installed measurements missed the 6% or D65 check. The original installed ICC is active.")
+                }
+            } else {
+                shadowResults(report.trial)
+            }
+            if let folder = model.nativeInstalledProfileFolder {
+                Button("Reveal verification session") { model.reveal(folder) }.buttonStyle(SmallButton())
+            }
+        }
+    }
+
     private func results(_ report: NativeMonitorReport, folder: URL) -> some View {
         Panel(title: "Measured results", subtitle: report.displayName, icon: "checkmark.circle") {
             if let unavailable = report.calibrationUnavailable {
@@ -133,6 +164,13 @@ struct NativeCalibrationView: View {
                     .font(.system(size: 12))
             }
             LabeledContent("Measured white", value: String(format: "%.2f cd/m²", report.white.y))
+            if let profile = model.lastProfile, profile.deletingLastPathComponent() == folder {
+                if report.black.y > 0 {
+                    LabeledContent("ICC black luminance", value: String(format: "%.4f cd/m²", report.black.y))
+                } else {
+                    Hint(text: "The black patch was below the meter’s usable range. The ICC uses a zero black point.")
+                }
+            }
             if let feasible = report.targetY, let requested = report.requested?.luminance, feasible < requested - 0.05 {
                 Hint(text: String(format: "At this white point the fitted display response is limited to %.2f cd/m².", feasible))
             }
@@ -152,7 +190,10 @@ struct NativeCalibrationView: View {
             HStack {
                 Button("Reveal session") { model.reveal(folder) }.buttonStyle(SmallButton())
                 if let profile = model.lastProfile, profile.deletingLastPathComponent() == folder {
-                    Button("Install ICC for \(report.displayName)") { model.installNativeProfile(profile, report: report) }
+                    Button(report.calibrated && report.requested?.whitePoint == .d65 && report.displayName == "Studio Display XDR"
+                           ? "Install and verify ICC" : "Install ICC for \(report.displayName)") {
+                        model.installNativeProfile(profile, report: report)
+                    }
                         .buttonStyle(PrimaryButton())
                 } else if report.calibrated {
                     Button("Apply saved curves") { model.applyNativeGamma(report: report, directory: folder, restore: false) }

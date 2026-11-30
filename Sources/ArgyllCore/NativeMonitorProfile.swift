@@ -17,13 +17,23 @@ public enum NativeMonitorProfile {
             throw ArgumentError.invalid("Enter a profile name of up to 160 characters.")
         }
 
-        let deviceWhite = (display.white - display.black) / (display.white.y - display.black.y)
+        let deviceWhite = display.white / display.white.y
         let coneWhite = bradford * deviceWhite
         guard coneWhite.min() > 0 else { throw ArgumentError.invalid("The display returned an invalid adopted white.") }
         let scale = (bradford * pcsWhite) / coneWhite
         let adaptation = bradford.inverse * simd_double3x3(diagonal: scale) * bradford
-        let colorants = simd_mul(adaptation, display.fittedBasis)
-        let luminanceSpan = display.white.y - display.black.y
+        let basis = display.fittedBasis
+        let blackDrive = basis.inverse * display.black
+        let scales = SIMD3(repeating: 1.0) + blackDrive
+        guard scales.min() > 0 else {
+            throw ArgumentError.invalid("The measured primaries and black point cannot represent the display white.")
+        }
+        let colorants = simd_mul(adaptation, basis) * simd_double3x3(diagonal: scales)
+        // The matrix/TRC format can represent a black pedestal as the starting
+        // value of each channel. For out-of-gamut black, preserve its measured
+        // luminance with a neutral pedestal instead of encoding negative curves.
+        let blackFraction = display.black.y / display.white.y
+        let offsets = blackDrive.min() >= 0 ? blackDrive / scales : SIMD3(repeating: blackFraction)
         var chad = ICCBytes(type: "sf32")
         for row in 0..<3 {
             for column in 0..<3 { try chad.fixed(adaptation[column][row]) }
@@ -32,12 +42,14 @@ public enum NativeMonitorProfile {
         var tags: [(String, ICCBytes)] = [
             ("desc", .localized(description)), ("cprt", .localized("Created with Argyll Studio Direct USB")),
             ("wtpt", try .xyz(pcsWhite)), ("chad", chad),
-            ("lumi", try .xyz(display.white))
+            ("lumi", try .xyz(SIMD3(0, display.white.y, 0)))
         ]
         for (index, signature) in ["r", "g", "b"].enumerated() {
-            tags.append((signature + "XYZ", try .xyz(colorants[index] / luminanceSpan)))
+            tags.append((signature + "XYZ", try .xyz(colorants[index] / display.white.y)))
             let ramp = display.ramps[index]
-            tags.append((signature + "TRC", .curve((0..<1024).map { ramp.response(at: Double($0) / 1023) })))
+            let floor = offsets[index]
+            let curve = (0..<1024).map { floor + (1 - floor) * ramp.response(at: Double($0) / 1023) }
+            tags.append((signature + "TRC", .curve(curve)))
         }
         if let calibration { tags.append(("vcgt", .videoTable(calibration))) }
 

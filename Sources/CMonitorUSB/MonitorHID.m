@@ -55,13 +55,13 @@ static void DeviceRemoved(void *context, IOReturn result, void *sender) {
     if (devices.count == 1) CFRetain(device);
     CFRelease(manager);
     if (devices.count != 1) {
-        if (error) *error = HIDError(devices.count ? @"Connect one i1Display Pro for the native session." : @"The i1Display Pro is disconnected.");
+        if (error) *error = HIDError(devices.count ? @"Connect just one USB colorimeter for the native session." : @"The USB colorimeter is disconnected.");
         return nil;
     }
     IOReturn result = IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone);
     if (result != kIOReturnSuccess) {
         CFRelease(device);
-        if (error) *error = HIDError([NSString stringWithFormat:@"macOS could not open the i1Display Pro (0x%08x).", result]);
+        if (error) *error = HIDError([NSString stringWithFormat:@"macOS could not open the USB colorimeter (0x%08x).", result]);
         return nil;
     }
     NSMutableData *buffer = [NSMutableData dataWithLength:64];
@@ -88,13 +88,13 @@ static void DeviceRemoved(void *context, IOReturn result, void *sender) {
 
 - (NSData *)exchange:(NSData *)report timeout:(NSTimeInterval)timeout error:(NSError **)error {
     if (report.length != 64) {
-        if (error) *error = HIDError(@"Invalid i1Display Pro output report.");
+        if (error) *error = HIDError(@"Invalid colorimeter output report.");
         return nil;
     }
     [_reports.condition lock];
     if (_reports.disconnected || _reports.failed) {
         [_reports.condition unlock];
-        if (error) *error = HIDError(@"The i1Display Pro connection was interrupted. Start a new session.");
+        if (error) *error = HIDError(@"The USB colorimeter connection was interrupted. Start a new session.");
         return nil;
     }
     _reports.reply = nil;
@@ -111,8 +111,8 @@ static void DeviceRemoved(void *context, IOReturn result, void *sender) {
     _reports.failed = reply == nil;
     BOOL disconnected = _reports.disconnected;
     [_reports.condition unlock];
-    if (!reply && error) *error = HIDError(disconnected ? @"The i1Display Pro disconnected."
-                    : [NSString stringWithFormat:@"The i1Display Pro did not complete its HID exchange (0x%08x).", sent]);
+    if (!reply && error) *error = HIDError(disconnected ? @"The USB colorimeter disconnected."
+                    : [NSString stringWithFormat:@"The USB colorimeter did not complete its HID exchange (0x%08x).", sent]);
     return reply;
 }
 @end

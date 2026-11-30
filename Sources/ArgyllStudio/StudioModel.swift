@@ -32,6 +32,18 @@ enum DirectMeasurementStage {
 enum DirectInstrument: String, CaseIterable {
     case spectrometer = "X-Rite i1Pro3 Plus"
     case colorimeter = "X-Rite i1Display Pro"
+    case displayPlusHL = "Calibrite Display Plus HL"
+
+    var isColorimeter: Bool { self != .spectrometer }
+
+    func matchesCorrectionInstrument(_ description: String?) -> Bool {
+        guard let name = description?.lowercased().filter(\.isLetter) else { return false }
+        switch self {
+        case .spectrometer: return false
+        case .colorimeter: return name.contains("idisplay") && !name.contains("displayplushl")
+        case .displayPlusHL: return name.contains("displayplushl")
+        }
+    }
 }
 
 // Tests provide a memory-only store so fixtures never create macOS preference domains.
@@ -92,6 +104,11 @@ final class StudioModel: ObservableObject {
     @Published private(set) var nativeMonitorReport: NativeMonitorReport?
     @Published private(set) var nativeMonitorFolder: URL?
     @Published private(set) var nativeWorkflowActive = false
+    @Published private(set) var nativeInstalledProfileReport: NativeInstalledProfileReport?
+    @Published private(set) var nativeInstalledProfileFolder: URL?
+    @Published private var pendingNativeProfileCheck: InstalledProfileCheck?
+    var checkingInstalledProfile: Bool { pendingNativeProfileCheck != nil }
+    @Published var directSpectralGrid: NativeSpectralGrid = .standard
     @Published var directPatchLevel = 100.0 {
         didSet { directPatch?.update(level: directPatchLevel / 100) }
     }
@@ -155,6 +172,11 @@ final class StudioModel: ObservableObject {
     private var watchingInstrumentCommand = false
     private let defaults: any StudioPreferences
     private var ready = false
+
+    private struct InstalledProfileCheck {
+        let source: URL
+        let session: NativeMonitorReport
+    }
 
     private struct DirectReading: Encodable {
         let date: Date
@@ -454,7 +476,7 @@ final class StudioModel: ObservableObject {
             return
         }
         let target = nativeWorkflowKind.includesCalibration ? MonitorCalibrationTarget(luminance: y, whitePoint: nativeWhitePoint, tone: nativeTone) : nil
-        let correction = nativeUsesColorimeterCorrection && directInstrument == .colorimeter && !settings.correction.isEmpty
+        let correction = nativeUsesColorimeterCorrection && directInstrument.isColorimeter && !settings.correction.isEmpty
             ? URL(fileURLWithPath: settings.correction) : nil
         startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target, buildProfile: nativeWorkflowKind.includesProfile,
                                                                correction: correction))
@@ -505,6 +527,7 @@ final class StudioModel: ObservableObject {
             nativeWorkflowActive = options != nil
             if options != nil {
                 lastProfile = nil; nativeMonitorReport = nil; nativeMonitorFolder = nil
+                nativeInstalledProfileReport = nil; nativeInstalledProfileFolder = nil
             }
             running = true; cancelled = false; sessionFailure = nil
             currentDirectory = directory; currentTitle = "Connect the \(directInstrument.rawValue)"
@@ -528,7 +551,7 @@ final class StudioModel: ObservableObject {
                 } else {
                     let firmware = try await self.directColorimeter.connect()
                     try Task.checkCancellation()
-                    self.appendLog("Connected to i1Display Pro, firmware \(firmware).\n")
+                    self.appendLog("Connected to \(self.directInstrument.rawValue), firmware \(firmware).\n")
                     try self.showDirectPatch()
                 }
             }
@@ -539,8 +562,23 @@ final class StudioModel: ObservableObject {
         guard directStage == .tile else { return }
         directStage = .calibrating
         currentTitle = "Calibrate wavelength and dark reference"
+        error = nil
         runDirectOperation {
-            try await self.directMeter.calibrate()
+            if self.checkingInstalledProfile {
+                do {
+                    _ = try await self.directMeter.connect()
+                    try await self.directMeter.calibrate()
+                } catch {
+                    await self.directMeter.close()
+                    try Task.checkCancellation()
+                    self.error = error.localizedDescription
+                    self.currentTitle = "Connect the i1Pro3 Plus and place it on its calibration tile"
+                    self.directStage = .tile
+                    return
+                }
+            } else {
+                try await self.directMeter.calibrate()
+            }
             try Task.checkCancellation()
             self.appendLog("Dark and wavelength calibration complete.\n")
             try self.showDirectPatch()
@@ -548,17 +586,27 @@ final class StudioModel: ObservableObject {
     }
 
     private func showDirectPatch() throws {
+        if let pending = pendingNativeProfileCheck {
+            let display = try NativeProfileAssignment.display(for: pending.session.displayUUID)
+            guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else {
+                throw ArgumentError.invalid("The profiled display is disconnected.")
+            }
+            directPatch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true)
+            currentTitle = "Center the i1Pro3 Plus on the white patch"
+            directStage = .ready
+            return
+        }
+
         let screen = try selectedNativeDisplay()
         directDisplayID = NativeDisplayPatch.id(of: screen)
         if let options = nativeOptions {
             let matrix: [[Double]]?
             if let correction = options.correction {
                 let document = try CorrectionDocument(url: correction)
-                let meter = document.metadata["INSTRUMENT"]?.lowercased().filter(\.isLetter)
                 guard let coefficients = document.matrix, document.metadata["DISPLAY_TYPE_BASE_ID"] == "1",
-                      meter?.contains("idisplaypro") == true || meter?.contains("idisplay") == true,
+                      directInstrument.matchesCorrectionInstrument(document.metadata["INSTRUMENT"]),
                       document.metadata["DISPLAY"]?.localizedCaseInsensitiveContains(screen.localizedName) == true else {
-                    throw ArgumentError.invalid("Use a CCMX for this display and the i1Display Pro’s non-refresh base mode (1).")
+                    throw ArgumentError.invalid("Use a CCMX for this display and the \(directInstrument.rawValue)’s non-refresh base mode (1).")
                 }
                 matrix = coefficients
             } else {
@@ -580,23 +628,25 @@ final class StudioModel: ObservableObject {
             nativeWorkflow = workflow
             directPatch = workflow.patch
         } else {
-            directPatch = NativeDisplayPatch(screen: screen, level: directPatchLevel / 100)
+            directPatch = NativeDisplayPatch(screen: screen, level: directPatchLevel / 100, showsAlignmentTarget: true)
         }
         appendLog("Test patch on \(screen.localizedName).\n")
-        currentTitle = "Place the meter on the display patch"
+        currentTitle = "Center the meter on the display patch"
         directStage = .ready
     }
 
     func takeDirectReading() {
-        guard directStage == .ready, nativeOptions == nil, let directory = currentDirectory else { return }
+        guard directStage == .ready, nativeOptions == nil, !checkingInstalledProfile,
+              let patch = directPatch, let directory = currentDirectory else { return }
         directStage = .reading; currentTitle = "Measure the display patch"
         let level = directPatchLevel
+        let grid = directSpectralGrid
         runDirectOperation {
             guard NSScreen.screens.contains(where: { NativeDisplayPatch.id(of: $0) == self.directDisplayID }) else {
                 throw ArgumentError.invalid("The selected display is disconnected.")
             }
-            try await Task.sleep(for: .milliseconds(350))
-            let reading = try await self.readDirectMeter()
+            try await patch.settleForReading()
+            let reading = try await self.readDirectMeter(grid: grid)
             try Task.checkCancellation()
             let record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue)
             let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue, measurement: reading)
@@ -605,20 +655,27 @@ final class StudioModel: ObservableObject {
             self.directReadings = samples
             self.saveReading(record)
             self.whiteReadoutNotice = record.chromaticityReliable == false
-                ? self.directInstrument == .spectrometer ? "Below the i1Pro3 Plus’s specified 0.2 cd/m² range. Chromaticity is withheld." : "Chromaticity is unavailable for this reading."
+                ? self.directInstrument == .spectrometer && reading.y < reading.minimumChromaticityLuminance
+                    ? "Below the i1Pro3 Plus’s specified 0.2 cd/m² range. Chromaticity is withheld."
+                    : "Chromaticity is unavailable for this reading."
                 : nil
             self.appendLog("Patch \(level)% · XYZ \(reading.x), \(reading.y), \(reading.z).\n")
+            patch.showAlignmentTarget()
             self.currentTitle = "Ready to measure"
             self.directStage = .ready
         }
     }
 
-    private func readDirectMeter() async throws -> NativeMeterReading {
-        if directInstrument == .spectrometer { return try await directMeter.measure() }
+    private func readDirectMeter(grid: NativeSpectralGrid = .standard) async throws -> NativeMeterReading {
+        if directInstrument == .spectrometer { return try await directMeter.measure(grid: grid) }
         return try await directColorimeter.measure()
     }
 
     func measureNativeChart() {
+        if let pending = pendingNativeProfileCheck {
+            measureInstalledProfile(pending)
+            return
+        }
         guard directStage == .ready, let options = nativeOptions, let workflow = nativeWorkflow,
               let directory = currentDirectory else { return }
         directStage = .reading
@@ -635,6 +692,27 @@ final class StudioModel: ObservableObject {
                 self.notice = "The measured calibration missed one or more targets."
             } else {
                 self.notice = report.calibrated ? "Calibration verified and saved" : "ICC profile measured and saved"
+            }
+            await self.endDirectMeasurement()
+        }
+    }
+
+    private func measureInstalledProfile(_ pending: InstalledProfileCheck) {
+        guard directStage == .ready, let patch = directPatch, let directory = currentDirectory else { return }
+        directStage = .reading
+        runDirectOperation {
+            let result = try await NativeInstalledProfileVerification.run(
+                source: pending.source, session: pending.session, patch: patch, directory: directory,
+                meter: self.directMeter
+            ) { title in self.currentTitle = title }
+            self.nativeInstalledProfileReport = result
+            self.nativeInstalledProfileFolder = directory
+            if result.keptCorrection {
+                self.notice = "Installed ICC verified and 6% gray correction saved."
+            } else if result.trial.outcome == .alreadyNeutral {
+                self.notice = "Installed ICC verified. 6% gray and D65 white are within tolerance."
+            } else {
+                self.notice = "Installed ICC active with its saved calibration."
             }
             await self.endDirectMeasurement()
         }
@@ -659,7 +737,7 @@ final class StudioModel: ObservableObject {
         await directMeter.close()
         await directColorimeter.close()
         nativeOptions = nil; nativeWorkflow = nil; nativeWorkflowActive = false
-        directStage = nil
+        pendingNativeProfileCheck = nil; directStage = nil
         if let message { error = message }
         finish(success: message == nil)
     }
@@ -672,7 +750,8 @@ final class StudioModel: ObservableObject {
 
     func installNativeProfile(_ url: URL, report: NativeMonitorReport?) {
         guard !running, !detecting else { return }
-        running = true; cancelled = false; status = "Running"; error = nil
+        running = true; cancelled = false; status = "Running"; error = nil; sessionFailure = nil
+        nativeInstalledProfileReport = nil; nativeInstalledProfileFolder = nil
         currentTitle = "Assign ICC profile in ColorSync"
         nativeAssignment = Task { [weak self] in
             guard let self else { return }
@@ -690,12 +769,32 @@ final class StudioModel: ObservableObject {
                 }
                 try await NativeProfileAssignment.install(url, display: display, report: report)
                 self.notice = "ICC profile active on \(name)"
-                self.finish(success: true)
+                try Task.checkCancellation()
+                if let report, report.calibrated, report.requested?.whitePoint == .d65,
+                   NSScreen.screens.contains(where: {
+                       NativeDisplayPatch.id(of: $0) == display && $0.localizedName == "Studio Display XDR"
+                   }) {
+                    try self.beginInstalledProfileCheck(source: url, report: report)
+                } else {
+                    self.finish(success: true)
+                }
             } catch {
                 if !self.cancelled || error is NativeDisplayRestoreError { self.error = error.localizedDescription }
                 self.finish(success: false)
             }
         }
+    }
+
+    private func beginInstalledProfileCheck(source: URL, report: NativeMonitorReport) throws {
+        currentDirectory = try newSession(kind: "Installed ICC verification")
+        pendingNativeProfileCheck = InstalledProfileCheck(source: source, session: report)
+        nativeWorkflowActive = true
+        page = .calibration
+        patchProgress = nil
+        currentTitle = "ICC active. Connect the i1Pro3 Plus and place it on its calibration tile"
+        directStage = .tile
+        awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
+                                                           reason: "Verify installed display calibration")
     }
 
     func applyNativeGamma(report: NativeMonitorReport, directory: URL, restore: Bool) {

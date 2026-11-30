@@ -94,17 +94,19 @@ public struct MonitorGammaTable: Codable, Sendable {
     }
 
     public func matches(_ other: MonitorGammaTable, tolerance: Float = 0.002) -> Bool {
-        // Some macOS drivers round or resample a requested table on readback.
-        (0..<3).allSatisfy { channel in
-            let ours = channels[channel]
-            let theirs = other.channels[channel]
-            return ours.enumerated().allSatisfy { index, value in
-                let position = Double(index) * Double(theirs.count - 1) / Double(ours.count - 1)
-                let lower = min(theirs.count - 2, Int(position))
+        // Drivers can resample a table. The difference between the linear curves
+        // reaches its maximum at a sample position from either table.
+        func matchesSamples(_ samples: [Float], interpolating curve: [Float]) -> Bool {
+            samples.enumerated().allSatisfy { index, value in
+                let position = Double(index) * Double(curve.count - 1) / Double(samples.count - 1)
+                let lower = min(curve.count - 2, Int(position))
                 let fraction = Float(position - Double(lower))
-                let interpolated = theirs[lower] + (theirs[lower + 1] - theirs[lower]) * fraction
+                let interpolated = curve[lower] + (curve[lower + 1] - curve[lower]) * fraction
                 return abs(value - interpolated) <= tolerance
             }
+        }
+        return zip(channels, other.channels).allSatisfy { ours, theirs in
+            matchesSamples(ours, interpolating: theirs) && matchesSamples(theirs, interpolating: ours)
         }
     }
 }
@@ -119,13 +121,13 @@ public struct MonitorCharacterization {
 
     public static var chart: [SIMD3<Double>] {
         // Round-robin channels to distribute display and meter drift across the ramps.
-        [.zero, SIMD3(repeating: 1)] + rampLevels.flatMap { level in
+        [.zero, .zero, SIMD3(repeating: 1)] + rampLevels.flatMap { level in
             (0..<3).map { channel in
                 var drive = SIMD3<Double>.zero
                 drive[channel] = level
                 return drive
             }
-        } + [SIMD3(repeating: 1)]
+        } + [SIMD3(repeating: 1), .zero]
     }
 
     public static let holdout: [SIMD3<Double>] = [
@@ -134,7 +136,7 @@ public struct MonitorCharacterization {
         SIMD3(0.7, 0.4, 0.2), SIMD3(0.16, 0.62, 0.4), SIMD3(0.22, 0.37, 0.81)
     ]
 
-    public init(readings: [MonitorPatchReading]) throws {
+    public init(readings: [MonitorPatchReading], minimumBlackLuminance: Double = 0) throws {
         guard readings.allSatisfy({ sample in
             (0..<3).allSatisfy { (0...1).contains(sample.rgb[$0]) && sample.xyz[$0].isFinite }
         }) else { throw ArgumentError.invalid("The monitor chart contains invalid RGB or XYZ.") }
@@ -143,11 +145,13 @@ public struct MonitorCharacterization {
             guard !values.isEmpty else { throw ArgumentError.invalid("A required monitor patch is missing.") }
             return values.reduce(.zero, +) / Double(values.count)
         }
-        let dark = try average(.zero)
+        let dark = readings.filter { $0.rgb == .zero }.map(\.xyz)
+        guard !dark.isEmpty else { throw ArgumentError.invalid("A required monitor patch is missing.") }
         let white = try average(SIMD3(repeating: 1))
-        // Preserve signed instrument values in the capture log. For the display model,
-        // use a physical black estimate so near-black noise cannot give negative light output.
-        let black = simd_max(.zero, dark)
+        // The original signed measurements are kept in the chart. Only use a
+        // nonnegative black point when the repeated measurements are in range.
+        let black = dark.allSatisfy { $0.y >= minimumBlackLuminance && $0.min() >= 0 }
+            ? dark.reduce(.zero, +) / Double(dark.count) : .zero
         let span = white - black
         guard span.y > 1, white.x > 0, white.z > 0 else {
             throw ArgumentError.invalid("The chart has no usable measured white. Check the meter’s position.")
