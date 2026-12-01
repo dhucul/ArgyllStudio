@@ -1,4 +1,5 @@
 import ColorSync
+import CoreGraphics
 import Foundation
 import simd
 
@@ -113,6 +114,39 @@ public enum NativeMonitorProfile {
         let error = validationError?.takeRetainedValue()
         guard passed else {
             throw ArgumentError.invalid(error?.localizedDescription ?? "ColorSync rejected the generated ICC profile.")
+        }
+    }
+
+    /// Evaluate the serialized colorimetric transform and return display-relative results in absolute XYZ.
+    public static func predict(_ patches: [SIMD3<Double>], using data: Data, whiteY: Double) throws -> [SIMD3<Double>] {
+        guard let source = CGColorSpace(iccData: data as CFData),
+              let pcs = CGColorSpace(name: CGColorSpace.genericXYZ),
+              let profile = ColorSyncProfileCreate(data as CFData, nil)?.takeRetainedValue(),
+              let chad = ColorSyncProfileCopyTag(profile, "chad" as CFString)?.takeRetainedValue() as Data?,
+              chad.count == 44 else {
+            throw ArgumentError.invalid("ColorSync could not open the ICC’s colorimetric transform.")
+        }
+        let adaptation = chad.withUnsafeBytes { bytes in
+            func column(_ column: Int) -> SIMD3<Double> {
+                SIMD3<Double>((0..<3).map { row in
+                    let offset = 8 + (row * 3 + column) * 4
+                    return Double(Int32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int32.self))) / 65_536
+                })
+            }
+            return simd_double3x3(columns: (column(0), column(1), column(2)))
+        }
+        guard abs(adaptation.determinant) > 1e-8 else {
+            throw ArgumentError.invalid("The ICC’s chromatic adaptation is singular.")
+        }
+        let absolute = adaptation.inverse * whiteY
+        let options = [CGColor.conversionBlackPointCompensation: false] as CFDictionary
+        return try patches.map { rgb in
+            guard let color = CGColor(colorSpace: source, components: [CGFloat(rgb.x), CGFloat(rgb.y), CGFloat(rgb.z), 1]),
+                  let xyz = color.converted(to: pcs, intent: .relativeColorimetric, options: options)?.components,
+                  xyz.count == 4 else {
+                throw ArgumentError.invalid("ColorSync could not evaluate an ICC verification patch.")
+            }
+            return absolute * SIMD3(Double(xyz[0]), Double(xyz[1]), Double(xyz[2]))
         }
     }
 }

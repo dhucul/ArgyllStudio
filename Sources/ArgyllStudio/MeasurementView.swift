@@ -112,6 +112,8 @@ struct MeasurementView: View {
                     Button("Calibrate on tile") { model.calibrateDirectMeter() }.buttonStyle(PrimaryButton())
                 case .ready:
                     Button("Take reading") { model.takeDirectReading() }.buttonStyle(PrimaryButton())
+                case .reviewing:
+                    Button("Show patch") { model.showDirectSpotPatch() }.buttonStyle(PrimaryButton())
                 case .opening, .calibrating, .reading, .stopping:
                     ProgressView().controlSize(.small)
                 }
@@ -140,12 +142,12 @@ struct MeasurementView: View {
                     Text("Fine grid · 3.33 nm").tag(NativeSpectralGrid.fine)
                 }
                 .help("The fine grid uses the detector samples and this meter’s factory calibration. Spectral sampling does not change the instrument’s optical resolution.")
-                .disabled(model.directStage != nil && model.directStage != .ready)
+                .disabled(!model.canAdjustDirectSpotPatch)
             }
             HStack {
                 Slider(value: $model.directPatchLevel, in: 0...100, step: 1) { Text("Neutral patch") }
                 Text("\(model.directPatchLevel, specifier: "%.0f")%").monospacedDigit().frame(width: 42, alignment: .trailing)
-            }.disabled(model.directStage != nil && model.directStage != .ready)
+            }.disabled(!model.canAdjustDirectSpotPatch)
             if model.directStage == .tile {
                 Text("Seat the spectrometer on its matching white calibration tile and click Calibrate on tile.")
             } else if model.directStage == .ready {
@@ -154,7 +156,7 @@ struct MeasurementView: View {
             HStack {
                 actionButton
                 if model.directStage != nil {
-                    Button(model.directStage == .ready || model.directStage == .tile ? "Finish session" : "Stop session") {
+                    Button(model.directStage == .ready || model.directStage == .tile || model.directStage == .reviewing ? "Finish session" : "Stop session") {
                         model.finishDirectMeasurement()
                     }.buttonStyle(SmallButton())
                         .disabled(model.directStage == .stopping)

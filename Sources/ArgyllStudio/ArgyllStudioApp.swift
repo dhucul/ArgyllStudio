@@ -28,6 +28,7 @@ struct ArgyllStudioApp: App {
                 .frame(minWidth: 1120, minHeight: 780)
                 .onAppear {
                     delegate.model = model
+                    delegate.recoverDisplay()
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
                     model.refresh(discoverLegacy: false)
@@ -48,7 +49,7 @@ struct ArgyllStudioApp: App {
                 }
             }
             CommandGroup(after: .newItem) {
-                Button("Refresh devices") { model.refresh() }.keyboardShortcut("r").disabled(model.running)
+                Button("Refresh devices") { delegate.recoverDisplay(); model.refresh() }.keyboardShortcut("r").disabled(model.running)
                 Button("Measure white point") { model.page = .measure }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Show session console") { model.showConsole.toggle() }.keyboardShortcut("j")
             }
@@ -59,6 +60,14 @@ struct ArgyllStudioApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: StudioModel?
+    func recoverDisplay() {
+        guard let model, !model.running else { return }
+        do { try NativeColorSyncCalibration.recoverInterruptedSessions() }
+        catch { model.error = error.localizedDescription }
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) { recoverDisplay() }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model, model.running else { return .terminateNow }

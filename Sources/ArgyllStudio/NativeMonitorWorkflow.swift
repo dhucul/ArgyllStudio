@@ -46,6 +46,7 @@ struct NativeMonitorReport: Codable {
     let profileChart: [MonitorPatchReading]
     let holdout: [MonitorPatchReading]
     let shadow: MonitorShadowCalibration.Report?
+    var evaluatedICC: Bool? = nil
 }
 
 @MainActor
@@ -123,7 +124,10 @@ final class NativeMonitorWorkflow {
         var unavailable: String?
         // The uncorrected i1Display Pro has a lower black measurement limit than the spectrometer.
         let minimumBlackLuminance = max(0.1, lowLightLimit)
-        originalGamma = try? NativeDisplayGamma.read(display)
+        if let table = try? NativeDisplayGamma.read(display),
+           (try? NativeDisplayGamma.validateForWriting(table)) != nil {
+            originalGamma = table
+        }
 
         if let target {
             progress("Check optical gamma control", nil)
@@ -151,8 +155,8 @@ final class NativeMonitorWorkflow {
             if let unavailable, !profile { throw ArgumentError.invalid(unavailable) }
         }
 
-        let captured = try await chart(MonitorCharacterization.chart, label: plan == nil ? "Measure current RGB ramps" : "Measure calibrated RGB ramps", progress: progress)
-        let characterization = try MonitorCharacterization(readings: captured, minimumBlackLuminance: minimumBlackLuminance)
+        var captured = try await chart(MonitorCharacterization.chart, label: plan == nil ? "Measure current RGB ramps" : "Measure calibrated RGB ramps", progress: progress)
+        var characterization = try MonitorCharacterization(readings: captured, minimumBlackLuminance: minimumBlackLuminance)
         var table = plan?.table
         var shadow: MonitorShadowCalibration.Report?
         if let plan {
@@ -163,25 +167,36 @@ final class NativeMonitorWorkflow {
             )
             table = refinement.table ?? plan.table
             shadow = refinement.report
+            if profile, refinement.table != nil {
+                captured = try await chart(MonitorCharacterization.chart, label: "Measure final RGB ramps", progress: progress)
+                characterization = try MonitorCharacterization(readings: captured, minimumBlackLuminance: minimumBlackLuminance)
+            }
         }
         let holdout = try await chart(MonitorCharacterization.holdout, label: "Measure independent verification patches", progress: progress)
+        try Task.checkCancellation()
+        let profileData: Data?
+        let predicted: [SIMD3<Double>]
+        if profile {
+            progress("Build the ICC and evaluate its ColorSync transform", nil)
+            let existingTable = unavailable == nil ? originalGamma : nil
+            let data = try NativeMonitorProfile.make(name: name, display: characterization, calibration: table ?? existingTable)
+            predicted = try NativeMonitorProfile.predict(holdout.map(\.rgb), using: data, whiteY: characterization.white.y)
+            profileData = data
+        } else {
+            predicted = holdout.map { characterization.predict(rgb: $0.rgb) }
+            profileData = nil
+        }
         let report = score(plan: plan, target: target, unavailable: unavailable,
                            characterization: characterization, calibrationChart: calibrationChart, captured: captured,
-                           holdout: holdout, shadow: shadow)
-        try Task.checkCancellation()
-
-        guard profile else { return (report, nil, table) }
-        progress("Build and validate the ICC profile", nil)
-        // Keep the base characterization when embedding the measured shadow adjustment in vcgt.
-        let existingTable = unavailable == nil ? originalGamma : nil
-        let profileData = try NativeMonitorProfile.make(name: name, display: characterization, calibration: table ?? existingTable)
+                           holdout: holdout, shadow: shadow, predicted: predicted, evaluatedICC: profile)
         return (report, profileData, table)
     }
 
     private func score(plan: MonitorCalibrationPlan?, target: MonitorCalibrationTarget?, unavailable: String?,
                        characterization: MonitorCharacterization, calibrationChart: [MonitorPatchReading],
                        captured: [MonitorPatchReading], holdout: [MonitorPatchReading],
-                       shadow: MonitorShadowCalibration.Report?) -> NativeMonitorReport {
+                       shadow: MonitorShadowCalibration.Report?, predicted: [SIMD3<Double>],
+                       evaluatedICC: Bool) -> NativeMonitorReport {
         let whiteError = plan.flatMap { monitorChromaticityError(characterization.white, $0.white) }
         let toneError = plan.flatMap { plan in
             holdout.filter { $0.rgb.x == $0.rgb.y && $0.rgb.y == $0.rgb.z && $0.xyz.y >= lowLightLimit }
@@ -192,7 +207,7 @@ final class NativeMonitorWorkflow {
             return (whiteError ?? .infinity) <= 0.003 && yError <= 0.03 && (toneError ?? .infinity) <= 0.025
                 && ($0.desiredLuminance.map { abs($0 - characterization.white.y) / $0 <= 0.03 } ?? true)
         }
-        let predictions = holdout.map { ($0.xyz, characterization.predict(rgb: $0.rgb)) }
+        let predictions = Array(zip(holdout.map(\.xyz), predicted))
         let errors = predictions.filter { $0.0.y >= lowLightLimit }.compactMap { monitorChromaticityError($0.0, $0.1) }
         return NativeMonitorReport(displayName: displayName, displayUUID: uuid, startingProfileHash: startingProfileHash,
                                    meter: meter, correction: correction,
@@ -201,7 +216,8 @@ final class NativeMonitorWorkflow {
                                    black: characterization.black, whiteError: whiteError, maximumToneError: toneError,
                                    maximumProfileYError: predictions.map { abs($0.0.y - $0.1.y) }.max() ?? 0,
                                    meanProfileChromaticityError: errors.isEmpty ? nil : errors.reduce(0, +) / Double(errors.count),
-                                   calibrationChart: calibrationChart, profileChart: captured, holdout: holdout, shadow: shadow)
+                                   calibrationChart: calibrationChart, profileChart: captured, holdout: holdout, shadow: shadow,
+                                   evaluatedICC: evaluatedICC)
     }
 
     private func checkGamma(_ original: MonitorGammaTable) async throws -> String? {

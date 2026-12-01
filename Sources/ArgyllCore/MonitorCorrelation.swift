@@ -156,6 +156,9 @@ public struct MonitorCorrelation {
                      "INSTRUMENT \"\(value(colorimeter.instrument))\"", "REFERENCE \"\(value(reference.instrument))\"",
                      "DISPLAY \"\(value(display))\"", "DISPLAY_TYPE_BASE_ID \"\(baseID)\"", "COLOR_REP \"XYZ\""]
         if !technology.isEmpty { lines.append("TECHNOLOGY \"\(value(technology))\"") }
+        if let serial = colorimeter.metadata["TARGET_INSTRUMENT_SERIAL"] ?? colorimeter.metadata["INSTRUMENT_SERIAL"], !serial.isEmpty {
+            lines.append("INSTRUMENT_SERIAL \"\(value(serial))\"")
+        }
         let refresh = colorimeter.metadata["DISPLAY_TYPE_REFRESH"] ?? (["r": "YES", "n": "NO"][refresh])
         if let refresh, ["YES", "NO"].contains(refresh) { lines.append("DISPLAY_TYPE_REFRESH \"\(refresh)\"") }
         lines += ["NUMBER_OF_FIELDS 3", "BEGIN_DATA_FORMAT", "XYZ_X XYZ_Y XYZ_Z", "END_DATA_FORMAT",

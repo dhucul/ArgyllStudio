@@ -7,6 +7,7 @@ public actor NativeI1DisplayPro {
     private var transport: MonitorHID?
     private var matrix = matrix_identity_double3x3
     private var dark = SIMD3<Double>.zero
+    public private(set) var serialNumber: String?
 
     public init() {}
 
@@ -22,7 +23,8 @@ public actor NativeI1DisplayPro {
                 throw ArgumentError.invalid("This colorimeter did not accept the retail instrument handshake.")
             }
         }
-        let baseline = try command(hid, code: 8, payload: [4, 12])
+        // The internal EEPROM range contains the three dark offsets followed by the unit serial.
+        let baseline = try command(hid, code: 8, payload: [4, 32])
         let capped = (0..<3).map { index -> Double in
             let value = Self.word(baseline, at: 4 + 4 * index)
             return value == UInt32.max ? 0 : Double(value) / 6_000_000
@@ -37,6 +39,7 @@ public actor NativeI1DisplayPro {
         let nextMatrix = try Self.factoryMatrix(data)
         matrix = nextMatrix
         dark = SIMD3(capped[0], capped[1], capped[2])
+        serialNumber = Self.serialNumber(in: baseline)
         transport = hid
         return String(decoding: firmware.dropFirst(2).prefix { $0 != 0 }, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -57,7 +60,19 @@ public actor NativeI1DisplayPro {
         return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: [], minimumChromaticityLuminance: 0)
     }
 
-    public func close() { transport = nil }
+    public func close() {
+        transport = nil
+        serialNumber = nil
+    }
+
+    static func serialNumber(in reply: [UInt8]) -> String? {
+        guard reply.count == 64 else { return nil }
+        let serial = String(decoding: reply[16..<36].prefix { $0 != 0 && $0 != 0xff }, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !serial.isEmpty, serial.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }),
+              serial.contains(where: { $0 != "0" }) else { return nil }
+        return serial
+    }
 
     private func frequencies(_ hid: MonitorHID, exposure: Double) throws -> SIMD3<Double> {
         var ticks = UInt32(exposure * 12_000_000).littleEndian

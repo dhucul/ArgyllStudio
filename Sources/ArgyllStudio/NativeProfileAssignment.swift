@@ -19,18 +19,8 @@ enum NativeProfileAssignment {
     }
 
     static func install(_ source: URL, display: CGDirectDisplayID, report: NativeMonitorReport?) async throws {
-        let data = try Data(contentsOf: source)
-        guard data.count >= 128, data[12..<20].elementsEqual("mntrRGB ".utf8) else {
-            throw ArgumentError.invalid("Choose an RGB monitor ICC profile.")
-        }
-        try NativeMonitorProfile.verify(data)
-        let gamma = try transferTable(in: data)
-        let useColorSyncGamma = NSScreen.screens.contains {
-            NativeDisplayPatch.id(of: $0) == display && $0.localizedName == "Studio Display XDR"
-        }
-        if let report, report.calibrated, gamma == nil {
-            throw ArgumentError.invalid("The calibrated ICC profile is missing its embedded gamma table.")
-        }
+        let (data, gamma) = try validatedProfile(at: source, calibrated: report?.calibrated == true)
+        let useColorSyncGamma = usesColorSyncGamma(display)
         if activeProfile(display) == data {
             if let gamma {
                 if useColorSyncGamma { try confirmColorSyncGamma(gamma, display: display) }
@@ -39,6 +29,37 @@ enum NativeProfileAssignment {
             return
         }
         if let report { try verifyDisplayPreset(report, display: display) }
+        if useColorSyncGamma {
+            let original = try NativeDisplayGamma.read(display)
+            let table = try gamma ?? MonitorGammaTable.identity(count: original.count)
+            let control = try NativeColorSyncCalibration(display: display, original: original)
+            try control.install(profile: data, table: table, prefix: "Monitor")
+            return
+        }
+        try await installWithCoreGraphics(data, gamma: gamma, display: display)
+    }
+
+    static func validatedProfile(at source: URL, calibrated: Bool) throws -> (Data, MonitorGammaTable?) {
+        let data = try Data(contentsOf: source)
+        guard data.count >= 128, data[12..<20].elementsEqual("mntrRGB ".utf8) else {
+            throw ArgumentError.invalid("Choose an RGB monitor ICC profile.")
+        }
+        try NativeMonitorProfile.verify(data)
+        let gamma = try transferTable(in: data)
+        if let gamma { try NativeDisplayGamma.validateForWriting(gamma) }
+        if calibrated, gamma == nil {
+            throw ArgumentError.invalid("The calibrated ICC profile is missing its embedded gamma table.")
+        }
+        return (data, gamma)
+    }
+
+    static func usesColorSyncGamma(_ display: CGDirectDisplayID) -> Bool {
+        NSScreen.screens.contains {
+            NativeDisplayPatch.id(of: $0) == display && $0.localizedName == "Studio Display XDR"
+        }
+    }
+
+    private static func installWithCoreGraphics(_ data: Data, gamma: MonitorGammaTable?, display: CGDirectDisplayID) async throws {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else {
             throw ArgumentError.invalid("The display is unavailable in ColorSync.")
         }
@@ -59,7 +80,14 @@ enum NativeProfileAssignment {
             throw ArgumentError.invalid("ColorSync’s prior profile assignment could not be read for rollback.")
         }
         let previousProfile = activeProfile(display)
-        let previousTable = try? NativeDisplayGamma.read(display)
+        let previousTable: MonitorGammaTable?
+        if gamma != nil {
+            let table = try NativeDisplayGamma.read(display)
+            try NativeDisplayGamma.validateForWriting(table)
+            previousTable = table
+        } else {
+            previousTable = try? NativeDisplayGamma.read(display)
+        }
         let destination = try libraryProfileURL(prefix: "Monitor")
         try data.write(to: destination, options: .atomic)
 
@@ -74,10 +102,7 @@ enum NativeProfileAssignment {
             guard activeProfile(display) == data else {
                 throw ArgumentError.invalid("ColorSync did not activate the profile for this display preset.")
             }
-            if let gamma {
-                if useColorSyncGamma { try confirmColorSyncGamma(gamma, display: display) }
-                else { try NativeDisplayGamma.apply(gamma, display: display) }
-            }
+            if let gamma { try NativeDisplayGamma.apply(gamma, display: display) }
         } catch let failure {
             let restored = ColorSyncDeviceSetCustomProfiles(displayClass, uuid, [profileID: previous as Any? ?? NSNull()] as CFDictionary)
             if restored {
@@ -91,12 +116,7 @@ enum NativeProfileAssignment {
                     throw NativeDisplayRestoreError(message: "ColorSync did not reactivate the previous profile after rollback.")
                 }
                 do {
-                    if useColorSyncGamma {
-                        let systemTable = try previousProfile.flatMap { try transferTable(in: $0) }
-                        if let table = systemTable ?? previousTable {
-                            try confirmColorSyncGamma(table, display: display)
-                        }
-                    } else if let previousTable {
+                    if let previousTable {
                         try NativeDisplayGamma.apply(previousTable, display: display)
                     }
                 } catch {
@@ -147,7 +167,16 @@ enum NativeProfileAssignment {
         guard let data = activeProfile(display), let table = try transferTable(in: data) else {
             throw ArgumentError.invalid("The active display profile does not contain calibration curves.")
         }
-        try applySafely(table, display: display)
+        if usesColorSyncGamma(display) {
+            try NativeDisplayGamma.validateForWriting(table)
+            do { try confirmColorSyncGamma(table, display: display) }
+            catch {
+                let control = try NativeColorSyncCalibration(display: display, original: table)
+                try control.install(profile: data, table: table, prefix: "Monitor-Reloaded")
+            }
+        } else {
+            try applySafely(table, display: display)
+        }
     }
 
     static func loadCurves(from source: URL, display: CGDirectDisplayID) throws {
@@ -157,8 +186,23 @@ enum NativeProfileAssignment {
         try applySafely(table, display: display)
     }
 
-    private static func applySafely(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws {
+    static func applySafely(_ table: MonitorGammaTable, display: CGDirectDisplayID, receipt: URL? = nil) throws {
+        try NativeDisplayGamma.validateForWriting(table)
         let previous = try NativeDisplayGamma.read(display)
+        if usesColorSyncGamma(display) {
+            guard let current = activeProfile(display) else { throw ArgumentError.invalid("ColorSync could not read the active display profile.") }
+            let data = try NativeMonitorProfile.replacingCalibration(in: current, with: table)
+            let control = try NativeColorSyncCalibration(display: display, original: previous)
+            if let receipt {
+                let text = (try? String(contentsOf: receipt, encoding: .utf8)) ?? ""
+                var hashes = Set(text.split(whereSeparator: \.isNewline).map(String.init))
+                hashes.insert(fingerprint(data))
+                try Data(hashes.sorted().joined(separator: "\n").utf8).write(to: receipt, options: .atomic)
+            }
+            try control.install(profile: data, table: table, prefix: "Monitor-Curves")
+            return
+        }
+        try NativeDisplayGamma.validateForWriting(previous)
         do { try NativeDisplayGamma.apply(table, display: display) }
         catch let failure {
             try NativeDisplayGamma.apply(previous, display: display)
@@ -171,7 +215,12 @@ enum NativeProfileAssignment {
             throw ArgumentError.invalid("ColorSync could not read the ICC profile.")
         }
         var count = 0
-        guard let result = ColorSyncProfileCreateDisplayTransferTablesFromVCGT(profile, &count)?.takeRetainedValue() as Data? else { return nil }
+        guard let result = ColorSyncProfileCreateDisplayTransferTablesFromVCGT(profile, &count)?.takeRetainedValue() as Data? else {
+            if ColorSyncProfileCopyTag(profile, "vcgt" as CFString)?.takeRetainedValue() != nil {
+                throw ArgumentError.invalid("The ICC profile’s calibration table could not be decoded.")
+            }
+            return nil
+        }
         let size = MemoryLayout<Float>.size
         guard (2...65_535).contains(count), result.count == size * count * 3 else {
             throw ArgumentError.invalid("The ICC profile’s calibration table is malformed.")
@@ -190,7 +239,11 @@ enum NativeProfileAssignment {
     }
 
     static func fingerprint(display: CGDirectDisplayID) -> String? {
-        activeProfile(display).map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+        activeProfile(display).map(fingerprint)
+    }
+
+    static func fingerprint(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     static func verifyDisplayPreset(_ report: NativeMonitorReport, display: CGDirectDisplayID) throws {

@@ -58,11 +58,14 @@ struct StudioView: View {
             Spacer(minLength: 30)
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 7) {
-                    Circle().fill(model.available.isEmpty ? Palette.accent : Palette.green).frame(width: 6, height: 6)
-                    Text(model.available.isEmpty ? "ArgyllCMS unavailable" : "ArgyllCMS \(model.discovery.version)").font(.system(size: 11, weight: .medium))
+                    Circle().fill(model.usesNativeToolsOnCurrentPage || !model.available.isEmpty ? Palette.green : Palette.accent)
+                        .frame(width: 6, height: 6)
+                    Text(model.usesNativeToolsOnCurrentPage ? "Native monitor tools" : model.legacyToolStatus)
+                        .font(.system(size: 11, weight: .medium))
                 }
-                Text("X-Rite i1Pro3 Plus").font(.system(size: 11)).foregroundStyle(Palette.secondary)
-                Text("Monitor tools only").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.secondary.opacity(0.65))
+                if model.usesNativeToolsOnCurrentPage && (model.page == .measure || model.page == .calibration) {
+                    Text(model.directInstrument.rawValue).font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                }
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Palette.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 10)).padding(15)
             navButton(.settings).padding(.bottom, 22)
@@ -103,6 +106,15 @@ struct StudioView: View {
             Text(model.running ? model.currentTitle : model.status == "Idle" ? "Ready when you are" : model.currentTitle).font(.system(size: 11)).foregroundStyle(Palette.secondary)
             if model.running, model.stageCount > 1 { Text("\(model.stageIndex) / \(model.stageCount)").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.accent) }
             Spacer()
+            if model.directSpotPatchVisible {
+                Button("Close patch") { model.closeDirectSpotPatch() }
+                    .buttonStyle(SmallButton())
+                    .keyboardShortcut(.escape, modifiers: [])
+            } else if model.directStage == .reviewing {
+                Button("Finish session") { model.finishDirectMeasurement() }.buttonStyle(SmallButton())
+            } else if model.whiteSession {
+                Button("Stop measurement") { model.stop() }.buttonStyle(SmallButton())
+            }
             Button { model.showConsole.toggle() } label: { Label(model.showConsole ? "Hide console" : "Session console", systemImage: "terminal") }.buttonStyle(.plain).font(.system(size: 11))
         }.padding(.horizontal, 25).padding(.vertical, 13)
             .background(Palette.sidebar).overlay(alignment: .top) { Rectangle().fill(Palette.line).frame(height: 1) }

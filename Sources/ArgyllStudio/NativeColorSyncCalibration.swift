@@ -3,34 +3,53 @@ import ColorSync
 import CoreGraphics
 import Foundation
 
-/// Keeps temporary XDR calibration curves under ColorSync ownership across process exit.
+/// The journal survives a crash or force-quit during a temporary ColorSync assignment.
 @MainActor
 final class NativeColorSyncCalibration {
+    struct Recovery: Codable {
+        enum Action: Equatable { case restore, confirmRestored, discard, waitForPreset }
+        let displayUUID: String
+        let slot: String
+        let originalURL: URL?
+        let originalHash: String
+        let originalTable: MonitorGammaTable
+        let temporaryFolder: URL
+        var assignedTrials: [URL] = []
+
+        func owns(_ url: URL?) -> Bool {
+            guard let url else { return false }
+            return assignedTrials.contains { $0.standardizedFileURL == url.standardizedFileURL }
+        }
+
+        func action(slot currentSlot: String, url: URL?, activeHash: String?) -> Action {
+            guard currentSlot == slot else { return .waitForPreset }
+            if owns(url) { return .restore }
+            if url?.standardizedFileURL == originalURL?.standardizedFileURL, activeHash == originalHash {
+                return .confirmRestored
+            }
+            return .discard
+        }
+    }
+
+    private static let deviceClass = kColorSyncDisplayDeviceClass.takeUnretainedValue()
     private let display: CGDirectDisplayID
     private let uuid: CFUUID
-    private let deviceClass = kColorSyncDisplayDeviceClass.takeUnretainedValue()
-    private let slot: String
-    private let originalURL: URL?
+    private let journal: URL
     private let originalProfile: Data
-    private let originalTable: MonitorGammaTable
-    private let folder: URL
-    private var temporaryProfiles: Set<Data> = []
+    private var baseProfile: Data
+    private var recovery: Recovery
 
-    init(display: CGDirectDisplayID, original: MonitorGammaTable, directory: URL) throws {
+    init(display: CGDirectDisplayID, original: MonitorGammaTable, directory: URL? = nil) throws {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue(),
-              let profile = NativeProfileAssignment.activeProfile(display),
-              let info = ColorSyncDeviceCopyDeviceInfo(deviceClass, uuid)?.takeRetainedValue() as? [String: Any] else {
+              let profile = NativeProfileAssignment.activeProfile(display) else {
             throw ArgumentError.invalid("ColorSync could not read the starting display profile.")
         }
-        let factoryKey = kColorSyncFactoryProfiles.takeUnretainedValue() as String
-        let customKey = kColorSyncCustomProfiles.takeUnretainedValue() as String
-        let defaultKey = kColorSyncDeviceDefaultProfileID.takeUnretainedValue() as String
-        let urlKey = kColorSyncDeviceProfileURL.takeUnretainedValue() as String
-        let slot = (info[factoryKey] as? [String: Any])?[defaultKey] as? String ?? defaultKey
-        let stored = (info[customKey] as? [String: Any])?[slot]
-        let url = stored as? URL ?? (stored as? [String: Any])?[urlKey] as? URL
-        guard stored == nil || stored is NSNull || url != nil else {
-            throw ArgumentError.invalid("ColorSync could not read the original profile assignment for this preset.")
+        let name = CFUUIDCreateString(nil, uuid) as String
+        let assignment = try Self.assignment(for: uuid)
+        let root = try Self.recoveryRoot()
+        let journal = root.appendingPathComponent(name).appendingPathExtension("json")
+        guard !FileManager.default.fileExists(atPath: journal.path) else {
+            throw ArgumentError.invalid("An interrupted ColorSync session is pending for this display. Recover it before changing calibration.")
         }
         let systemTable = try NativeProfileAssignment.transferTable(in: profile) ?? MonitorGammaTable.identity(count: original.count)
         guard original.matches(systemTable, tolerance: 0.0001) else {
@@ -38,76 +57,141 @@ final class NativeColorSyncCalibration {
         }
         self.display = display
         self.uuid = uuid
-        self.slot = slot
-        originalURL = url
-        originalProfile = profile
-        originalTable = original
-        folder = directory.appendingPathComponent(".Temporary ColorSync Calibration-\(UUID().uuidString)", isDirectory: true)
+        self.journal = journal
+        self.originalProfile = profile
+        self.baseProfile = profile
+        let folder = (directory ?? root).appendingPathComponent(".Temporary ColorSync Calibration-\(UUID().uuidString)", isDirectory: true)
+        recovery = Recovery(displayUUID: name, slot: assignment.slot, originalURL: assignment.url,
+                            originalHash: NativeProfileAssignment.fingerprint(profile), originalTable: original,
+                            temporaryFolder: folder)
+    }
+
+    func applyBase(profile: Data, table: MonitorGammaTable) throws {
+        try applyTemporary(profile, table: table)
+        baseProfile = profile
     }
 
     func apply(_ table: MonitorGammaTable) throws {
-        try confirmDisplay()
-        guard ownsActiveProfile() else {
-            throw ArgumentError.invalid("The XDR display profile changed during calibration.")
+        if try NativeProfileAssignment.transferTable(in: baseProfile)?.channels == table.channels {
+            try applyTemporary(baseProfile, table: table)
+        } else {
+            try applyTemporary(NativeMonitorProfile.replacingCalibration(in: baseProfile, with: table), table: table)
         }
-        let data = try NativeMonitorProfile.replacingCalibration(in: originalProfile, with: table)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent("\(UUID().uuidString).icc")
-        try data.write(to: url, options: .atomic)
-        guard setProfile(url) else {
-            throw ArgumentError.invalid("ColorSync declined the temporary calibration profile.")
-        }
-        temporaryProfiles.insert(data)
-        try confirmProfile(data, table: table)
     }
 
-    func restore() throws {
-        guard !temporaryProfiles.isEmpty else { return }
-        try confirmDisplay()
-        guard ownsActiveProfile() else {
-            throw ArgumentError.invalid("The XDR display profile was changed outside the calibration session.")
-        }
-        guard setProfile(originalURL) else {
-            throw ArgumentError.invalid("ColorSync could not restore the original profile assignment.")
-        }
-        try confirmProfile(originalProfile, table: originalTable)
-        temporaryProfiles.removeAll()
-        try? FileManager.default.removeItem(at: folder)
+    private func applyTemporary(_ profile: Data, table: MonitorGammaTable) throws {
+        try FileManager.default.createDirectory(at: recovery.temporaryFolder, withIntermediateDirectories: true)
+        try assign(profile, table: table, to: recovery.temporaryFolder.appendingPathComponent("\(UUID().uuidString).icc"))
     }
 
     func activatePermanent(_ url: URL, table: MonitorGammaTable) throws -> Data {
-        try confirmDisplay()
-        guard ownsActiveProfile() else {
-            throw ArgumentError.invalid("The active display profile changed before the final assignment.")
+        guard let data = NativeProfileAssignment.activeProfile(display),
+              let active = try NativeProfileAssignment.transferTable(in: data),
+              active.matches(table, tolerance: 0.0001) else {
+            throw ArgumentError.invalid("The final calibration does not match an active ColorSync trial.")
         }
-        let profile = try NativeMonitorProfile.replacingCalibration(in: originalProfile, with: table)
-        guard temporaryProfiles.contains(profile) else {
-            throw ArgumentError.invalid("The final display profile does not match a measured trial.")
-        }
-        try profile.write(to: url, options: .atomic)
-        guard setProfile(url) else { throw ArgumentError.invalid("ColorSync declined the final profile.") }
-        try confirmProfile(profile, table: table)
-        return profile
+        try assign(data, table: table, to: url)
+        return data
     }
 
     func finishPermanent(_ url: URL, profile: Data, table: MonitorGammaTable) throws {
         try confirmDisplay()
-        try confirmProfile(profile, table: table)
-        let customKey = kColorSyncCustomProfiles.takeUnretainedValue() as String
-        let urlKey = kColorSyncDeviceProfileURL.takeUnretainedValue() as String
-        let info = ColorSyncDeviceCopyDeviceInfo(deviceClass, uuid)?.takeRetainedValue() as? [String: Any]
-        let value = (info?[customKey] as? [String: Any])?[slot]
-        let assigned = value as? URL ?? (value as? [String: Any])?[urlKey] as? URL
-        guard assigned?.standardizedFileURL == url.standardizedFileURL else {
+        try Self.confirmProfile(NativeProfileAssignment.fingerprint(profile), table: table, display: display)
+        guard try Self.assignment(for: uuid).url?.standardizedFileURL == url.standardizedFileURL else {
             throw ArgumentError.invalid("ColorSync did not keep the final library profile assigned.")
         }
-        temporaryProfiles.removeAll()
-        try? FileManager.default.removeItem(at: folder)
+        try clearJournal(keeping: url)
     }
 
-    private func ownsActiveProfile() -> Bool {
-        guard let active = NativeProfileAssignment.activeProfile(display) else { return false }
-        return active == originalProfile || temporaryProfiles.contains(active)
+    func install(profile: Data, table: MonitorGammaTable, prefix: String) throws {
+        do {
+            let url = try NativeProfileAssignment.libraryProfileURL(prefix: prefix)
+            try assign(profile, table: table, to: url)
+            try finishPermanent(url, profile: profile, table: table)
+        } catch let failure {
+            try restore()
+            throw failure
+        }
+    }
+
+    func restore() throws {
+        guard !recovery.assignedTrials.isEmpty else { return }
+        do {
+            try confirmDisplay()
+            let current = try Self.assignment(for: uuid)
+            guard current.slot == recovery.slot else {
+                throw ArgumentError.invalid("Select the display preset used for the interrupted session.")
+            }
+            if recovery.owns(current.url) {
+                try Self.restore(recovery, uuid: uuid, display: display)
+            } else if current.url == recovery.originalURL,
+                      NativeProfileAssignment.activeProfile(display) == originalProfile {
+                try Self.confirmProfile(recovery.originalHash, table: recovery.originalTable, display: display)
+            } else {
+                throw ArgumentError.invalid("The display profile was changed outside this session.")
+            }
+            try clearJournal(keeping: nil)
+        } catch {
+            throw NativeDisplayRestoreError(message: "The prior calibration could not be restored. Recovery information is saved. \(error.localizedDescription)")
+        }
+    }
+
+    static func recoverInterruptedSessions() throws {
+        let root = try recoveryRoot()
+        guard FileManager.default.fileExists(atPath: root.path) else { return }
+        let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        var failures: [String] = []
+        for file in files where file.pathExtension == "json" {
+            do {
+                let record = try JSONDecoder().decode(Recovery.self, from: Data(contentsOf: file))
+                guard let display = try? NativeProfileAssignment.display(for: record.displayUUID),
+                      let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else { continue }
+                let current = try assignment(for: uuid)
+                switch record.action(slot: current.slot, url: current.url, activeHash: NativeProfileAssignment.fingerprint(display: display)) {
+                case .restore: try restore(record, uuid: uuid, display: display)
+                case .confirmRestored: try confirmProfile(record.originalHash, table: record.originalTable, display: display)
+                case .waitForPreset: continue
+                case .discard: break
+                }
+                try cleanup(record, journal: file, keeping: nil)
+            } catch { failures.append(error.localizedDescription) }
+        }
+        if !failures.isEmpty {
+            throw NativeDisplayRestoreError(message: "An interrupted ColorSync session needs recovery. \(failures.joined(separator: "\n"))")
+        }
+    }
+
+    private func assign(_ profile: Data, table: MonitorGammaTable, to url: URL) throws {
+        try NativeDisplayGamma.validateForWriting(table)
+        try confirmDisplay()
+        let current = try Self.assignment(for: uuid)
+        guard current.slot == recovery.slot,
+              recovery.owns(current.url) || (current.url == recovery.originalURL && NativeProfileAssignment.activeProfile(display) == originalProfile) else {
+            throw ArgumentError.invalid("The display preset or profile changed during calibration.")
+        }
+        let pending = recovery.assignedTrials + [url]
+        let encoded = try JSONEncoder().encode(Recovery(displayUUID: recovery.displayUUID, slot: recovery.slot,
+            originalURL: recovery.originalURL, originalHash: recovery.originalHash, originalTable: recovery.originalTable,
+            temporaryFolder: recovery.temporaryFolder, assignedTrials: pending))
+        try FileManager.default.createDirectory(at: journal.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try encoded.write(to: journal, options: .atomic)
+        recovery.assignedTrials = pending
+        try profile.write(to: url, options: .atomic)
+        try Self.setProfile(url, slot: recovery.slot, uuid: uuid)
+        try Self.confirmProfile(NativeProfileAssignment.fingerprint(profile), table: table, display: display)
+    }
+
+    private func clearJournal(keeping: URL?) throws {
+        try Self.cleanup(recovery, journal: journal, keeping: keeping)
+        recovery.assignedTrials.removeAll()
+    }
+
+    private static func cleanup(_ record: Recovery, journal: URL, keeping: URL?) throws {
+        try FileManager.default.removeItem(at: journal)
+        for url in record.assignedTrials where url.standardizedFileURL != keeping?.standardizedFileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        try? FileManager.default.removeItem(at: record.temporaryFolder)
     }
 
     private func confirmDisplay() throws {
@@ -118,18 +202,47 @@ final class NativeColorSyncCalibration {
         }
     }
 
-    private func setProfile(_ url: URL?) -> Bool {
-        ColorSyncDeviceSetCustomProfiles(deviceClass, uuid, [slot: (url as Any?) ?? NSNull()] as CFDictionary)
+    private static func recoveryRoot() throws -> URL {
+        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+            .appendingPathComponent("ArgyllStudio/Display Recovery", isDirectory: true)
     }
 
-    private func confirmProfile(_ profile: Data, table: MonitorGammaTable) throws {
+    private static func assignment(for uuid: CFUUID) throws -> (slot: String, url: URL?) {
+        guard let info = ColorSyncDeviceCopyDeviceInfo(deviceClass, uuid)?.takeRetainedValue() as? [String: Any] else {
+            throw ArgumentError.invalid("ColorSync could not read the display assignment.")
+        }
+        let factoryKey = kColorSyncFactoryProfiles.takeUnretainedValue() as String
+        let customKey = kColorSyncCustomProfiles.takeUnretainedValue() as String
+        let defaultKey = kColorSyncDeviceDefaultProfileID.takeUnretainedValue() as String
+        let urlKey = kColorSyncDeviceProfileURL.takeUnretainedValue() as String
+        let slot = (info[factoryKey] as? [String: Any])?[defaultKey] as? String ?? defaultKey
+        let stored = (info[customKey] as? [String: Any])?[slot]
+        let url = stored as? URL ?? (stored as? [String: Any])?[urlKey] as? URL
+        guard stored == nil || stored is NSNull || url != nil else {
+            throw ArgumentError.invalid("ColorSync could not read the profile assignment for this preset.")
+        }
+        return (slot, url)
+    }
+
+    private static func restore(_ record: Recovery, uuid: CFUUID, display: CGDirectDisplayID) throws {
+        try setProfile(record.originalURL, slot: record.slot, uuid: uuid)
+        try confirmProfile(record.originalHash, table: record.originalTable, display: display)
+    }
+
+    private static func setProfile(_ url: URL?, slot: String, uuid: CFUUID) throws {
+        guard ColorSyncDeviceSetCustomProfiles(deviceClass, uuid, [slot: (url as Any?) ?? NSNull()] as CFDictionary) else {
+            throw ArgumentError.invalid("ColorSync declined the display profile assignment.")
+        }
+    }
+
+    private static func confirmProfile(_ hash: String, table: MonitorGammaTable, display: CGDirectDisplayID) throws {
         for _ in 0..<12 {
-            if NativeProfileAssignment.activeProfile(display) == profile { break }
+            if NativeProfileAssignment.fingerprint(display: display) == hash {
+                try NativeProfileAssignment.confirmColorSyncGamma(table, display: display)
+                return
+            }
             Thread.sleep(forTimeInterval: 0.1)
         }
-        guard NativeProfileAssignment.activeProfile(display) == profile else {
-            throw ArgumentError.invalid("ColorSync did not confirm the XDR profile assignment.")
-        }
-        try NativeProfileAssignment.confirmColorSyncGamma(table, display: display)
+        throw ArgumentError.invalid("ColorSync did not confirm the XDR profile assignment.")
     }
 }

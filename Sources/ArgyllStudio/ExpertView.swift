@@ -62,7 +62,7 @@ struct SettingsView: View {
     @ObservedObject var model: StudioModel
     var body: some View {
         PageIntro(eyebrow: "Workspace settings", title: "Connected to your tools.", detail: "Argyll Studio uses your local ArgyllCMS installation. No Argyll binaries are bundled or downloaded.")
-        Panel(title: "ArgyllCMS installation", subtitle: model.discovery.version, icon: "shippingbox") {
+        Panel(title: "ArgyllCMS installation", subtitle: model.legacyToolStatus, icon: "shippingbox") {
             HStack {
                 FormField(label: "Executable folder") { TextField("/opt/homebrew/bin", text: $model.binaryPath).textFieldStyle(.roundedBorder).font(.system(size: 12, design: .monospaced)) }
                 Button("Choose…") { model.chooseFolder(for: "binary") }.buttonStyle(SmallButton()).padding(.top, 20)

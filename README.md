@@ -31,7 +31,17 @@ Build the native `.pkg` installer with:
 bash scripts/build-installer.sh
 ```
 
-This rebuilds the app and creates `installer/ArgyllStudio-1.3.7-arm64.pkg` on Apple Silicon (the filename uses the app version and actual executable architecture). Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. It asks you to close Argyll Studio before updating it and does not relocate a source build from your GitHub folder.
+The current release is **1.3.9** (build 15). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.9-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+
+In **White point → Direct USB**, the patch hides after a reading is saved. Use **Show patch** for another reading or **Finish session** to release the meter. While the patch is visible, use **Close patch** or press Esc. The sidebar shows **Native monitor tools** in native workflows and reads the Homebrew ArgyllCMS version for workflows that use it.
+
+### Calibration and verification in 1.3.8
+
+- The app checks embedded gamma curves before assigning an ICC. Studio Display XDR curve changes use ColorSync, including the manual load and restore controls.
+- **Install and verify ICC** prepares the i1Pro 3 Plus first. The app temporarily assigns the profile for optical measurement, checks 6% gray luminance and chromaticity along with D65 white, and keeps the profile after verification passes. If a check fails, the app restores the previous profile and gamma.
+- The app saves enough information to recover interrupted ColorSync changes when it next opens and the matching display and preset are available.
+- ICC holdout errors use the ColorSync transform from the exported profile. Profiles with a retained shadow correction are characterized again with the final curves active.
+- Native calibration verifies the connected colorimeter’s serial against the CCMX. For older files without a serial, confirm the physical meter once to bind that file to it.
 
 ArgyllCMS is optional. The app discovers compatible Homebrew installs for the ArgyllCMS workflow. In Settings you can select the `bin` folder for a custom installation.
 
@@ -48,7 +58,7 @@ Node.js is used only to test Installer's JavaScript; end users do not need Pytho
 ## White point and brightness, without profiling
 
 1. Connect the i1Pro3 Plus by USB and **Refresh devices**.
-2. Open **White point**. **Native display · -R** is the default method and runs `dispcal -R -v`, with your selected monitor and instrument. **Current calibration · -r** runs `dispcal -r -v` instead. Both use Argyll's own monitor patches, report, and exit; they do not create an ICC profile.
+2. Open **White point** and select **Native display · -R** to run `dispcal -R -v` with your selected monitor and instrument. **Current calibration · -r** runs `dispcal -r -v` instead. Both use Argyll's monitor patches and return a report. The app opens this page in **Direct USB** mode by default.
 3. Choose **Measure display**. If requested, place the instrument on the reflective white reference whose serial number matches the prompt, then press any key in the console or click **Continue (Space)**. Move the instrument onto Argyll's test window when instructed.
 4. White brightness in **cd/m²**, **x/y** chromaticity, and classic **CCT** appear in the result cards. Black level, gamma, contrast, daylight temperatures, and the rest of the monitor report remain in the output. Repeat **Measure display** for another report.
 

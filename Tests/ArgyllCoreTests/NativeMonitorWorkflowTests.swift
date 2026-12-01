@@ -65,6 +65,47 @@ final class NativeMonitorWorkflowTests: XCTestCase {
         XCTAssertEqual(red, 0.8, accuracy: 0.0001)
     }
 
+    func testHoldoutEvaluatesSerializedICCInAbsoluteXYZ() throws {
+        let model = try MonitorCharacterization(readings: MonitorCharacterization.chart.map {
+            MonitorPatchReading(rgb: $0, xyz: measured($0))
+        })
+        let input = [SIMD3(repeating: 0.06), SIMD3(0.7, 0.4, 0.2), SIMD3(repeating: 1.0)]
+        let profile = try NativeMonitorProfile.make(name: "Holdout", display: model, calibration: nil)
+        let predicted = try NativeMonitorProfile.predict(input, using: profile, whiteY: model.white.y)
+        for (value, rgb) in zip(predicted, input) {
+            let expected = model.predict(rgb: rgb)
+            XCTAssertEqual(value.y, expected.y, accuracy: 0.075)
+            XCTAssertLessThan(try XCTUnwrap(monitorChromaticityError(value, expected)), 0.0002)
+        }
+        XCTAssertThrowsError(try NativeMonitorProfile.predict(input, using: Data(), whiteY: model.white.y))
+    }
+
+    @MainActor
+    func testNeutralInstalledGrayNeedsCorrectLuminanceBeforeAndAfterAssignment() async throws {
+        let white = MonitorWhitePoint.d65.unitXYZ(measured: .zero) * 120
+        let base = try MonitorGammaTable.identity(count: 64)
+        func read(_ rgb: SIMD3<Double>, shadow: Double) -> SIMD3<Double> {
+            let y = rgb == SIMD3(repeating: 0.06) ? shadow : max(0.1, 120 * rgb.y * rgb.y)
+            return white * (y / white.y)
+        }
+        let wrong = try await MonitorShadowCalibration.refine(
+            base: base, targetY: 0.25, minimumY: 0.2, phase: .installedD65,
+            read: { read($0, shadow: 1) }, apply: { _ in XCTFail("No table should be accepted") }, progress: { _ in })
+        XCTAssertEqual(wrong.report.outcome, .shadowCheckFailed)
+        let neutral = try await MonitorShadowCalibration.refine(
+            base: base, targetY: 0.25, minimumY: 0.2, phase: .installedD65,
+            read: { read($0, shadow: 0.25) }, apply: { _ in XCTFail("No refinement needed") }, progress: { _ in })
+        XCTAssertEqual(neutral.report.outcome, .alreadyNeutral)
+        let passed = try await MonitorShadowCalibration.verifyInstalledD65(neutral.report, targetY: 0.25, minimumY: 0.2) {
+            read($0, shadow: 0.25)
+        }
+        let failed = try await MonitorShadowCalibration.verifyInstalledD65(neutral.report, targetY: 0.25, minimumY: 0.2) {
+            read($0, shadow: 1)
+        }
+        XCTAssertTrue(passed.passed)
+        XCTAssertFalse(failed.passed)
+    }
+
     func testGammaReadbackChecksSamplePositionsFromBothTables() throws {
         let endpoints = try MonitorGammaTable.identity(count: 2)
         let resampled = try MonitorGammaTable.identity(count: 256)

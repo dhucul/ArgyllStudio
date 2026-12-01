@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ArgyllCore
+import CryptoKit
 import UniformTypeIdentifiers
 
 enum Page: String, CaseIterable, Identifiable {
@@ -26,7 +27,7 @@ struct ProfileFile: Identifiable {
 }
 
 enum DirectMeasurementStage {
-    case opening, tile, calibrating, ready, reading, stopping
+    case opening, tile, calibrating, ready, reading, reviewing, stopping
 }
 
 enum DirectInstrument: String, CaseIterable {
@@ -159,6 +160,7 @@ final class StudioModel: ObservableObject {
     private var correlationTask: Task<Void, Never>?
     private let directMeter = NativeI1Pro3Plus()
     private let directColorimeter = NativeI1DisplayPro()
+    private var directColorimeterSerial: String?
     private var directTask: Task<Void, Never>?
     private var directPatch: NativeDisplayPatch?
     private var directReadings: [DirectReading] = []
@@ -182,6 +184,7 @@ final class StudioModel: ObservableObject {
         let date: Date
         let patchPercent: Double
         let meter: String
+        let meterSerial: String?
         let measurement: NativeMeterReading
     }
 
@@ -230,6 +233,31 @@ final class StudioModel: ObservableObject {
     }
     var isSpotMeasurement: Bool { measurementMode == .spot }
     var takingSpotReadings: Bool { whiteSession && activeMeasurementMode == .spot }
+    var usesNativeToolsOnCurrentPage: Bool {
+        if directStage != nil { return true }
+        if whiteSession { return false }
+        switch page {
+        case .calibration, .profiles, .settings: return useNativeCalibration
+        case .measure: return measurementMode == .direct
+        case .corrections: return usesNativeCorrelation
+        case .advanced: return false
+        }
+    }
+
+    var legacyToolStatus: String {
+        if available.isEmpty { return "ArgyllCMS unavailable" }
+        if let version = ToolLocator.homebrewVersion(in: binURL) { return "ArgyllCMS \(version)" }
+        if discovery.version == "Unknown version" { return "ArgyllCMS available" }
+        return "ArgyllCMS \(discovery.version)"
+    }
+
+    var directSpotPatchVisible: Bool {
+        !nativeWorkflowActive && (directStage == .ready || directStage == .reading)
+    }
+
+    var canAdjustDirectSpotPatch: Bool {
+        !running || (!nativeWorkflowActive && (directStage == .ready || directStage == .reviewing))
+    }
     var canStart: Bool { !running && !detecting && !runner.isRunning && !patchRunner.isRunning && available.contains(.dispcal) && calibrationPreviewError == nil }
     var canStartMeasurement: Bool {
         if measurementMode == .direct {
@@ -550,6 +578,7 @@ final class StudioModel: ObservableObject {
                     self.directStage = .tile
                 } else {
                     let firmware = try await self.directColorimeter.connect()
+                    self.directColorimeterSerial = await self.directColorimeter.serialNumber
                     try Task.checkCancellation()
                     self.appendLog("Connected to \(self.directInstrument.rawValue), firmware \(firmware).\n")
                     try self.showDirectPatch()
@@ -604,10 +633,12 @@ final class StudioModel: ObservableObject {
             if let correction = options.correction {
                 let document = try CorrectionDocument(url: correction)
                 guard let coefficients = document.matrix, document.metadata["DISPLAY_TYPE_BASE_ID"] == "1",
+                      document.metadata["DISPLAY_TYPE_REFRESH"] != "YES",
                       directInstrument.matchesCorrectionInstrument(document.metadata["INSTRUMENT"]),
                       document.metadata["DISPLAY"]?.localizedCaseInsensitiveContains(screen.localizedName) == true else {
                     throw ArgumentError.invalid("Use a CCMX for this display and the \(directInstrument.rawValue)’s non-refresh base mode (1).")
                 }
+                try bindCorrection(document)
                 matrix = coefficients
             } else {
                 matrix = nil
@@ -635,6 +666,32 @@ final class StudioModel: ObservableObject {
         directStage = .ready
     }
 
+    private func bindCorrection(_ document: CorrectionDocument) throws {
+        guard let serial = directColorimeterSerial else {
+            throw ArgumentError.invalid("The connected colorimeter did not report a serial number. Take uncorrected readings or use a meter that can identify itself.")
+        }
+        let fingerprint = SHA256.hash(data: Data(document.text.utf8)).map { String(format: "%02x", $0) }.joined()
+        let key = "nativeCorrectionSerial." + fingerprint
+        let declared = document.metadata["INSTRUMENT_SERIAL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let expected = declared.flatMap({ $0.isEmpty ? nil : $0 }) ?? defaults.string(forKey: key) {
+            guard expected == serial else {
+                throw ArgumentError.invalid("This correction belongs to colorimeter \(expected). The connected meter is \(serial).")
+            }
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Bind this correction to colorimeter \(serial)?"
+        alert.informativeText = "Use this correction only if it was measured with this physical \(directInstrument.rawValue) on this display. This file has no meter serial number."
+        alert.addButton(withTitle: "Bind and use correction")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            cancelled = true
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
+        defaults.set(serial, forKey: key)
+    }
+
     func takeDirectReading() {
         guard directStage == .ready, nativeOptions == nil, !checkingInstalledProfile,
               let patch = directPatch, let directory = currentDirectory else { return }
@@ -649,7 +706,8 @@ final class StudioModel: ObservableObject {
             let reading = try await self.readDirectMeter(grid: grid)
             try Task.checkCancellation()
             let record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue)
-            let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue, measurement: reading)
+            let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue,
+                                       meterSerial: self.directColorimeterSerial, measurement: reading)
             let samples = self.directReadings + [sample]
             try JSONEncoder().encode(samples).write(to: directory.appendingPathComponent("spectra.json"), options: .atomic)
             self.directReadings = samples
@@ -660,10 +718,32 @@ final class StudioModel: ObservableObject {
                     : "Chromaticity is unavailable for this reading."
                 : nil
             self.appendLog("Patch \(level)% · XYZ \(reading.x), \(reading.y), \(reading.z).\n")
-            patch.showAlignmentTarget()
-            self.currentTitle = "Ready to measure"
-            self.directStage = .ready
+            self.hideDirectSpotPatch(patch, title: "Reading saved · patch closed")
         }
+    }
+
+    func showDirectSpotPatch() {
+        guard directStage == .reviewing, let patch = directPatch else { return }
+        guard NSScreen.screens.contains(where: { NativeDisplayPatch.id(of: $0) == directDisplayID }) else {
+            error = "The selected display is disconnected."
+            stop()
+            return
+        }
+        patch.showForAlignment()
+        currentTitle = "Center the meter on the display patch"
+        directStage = .ready
+    }
+
+    func closeDirectSpotPatch() {
+        guard directSpotPatchVisible, let patch = directPatch else { return }
+        if directStage == .reading { stop(); return }
+        hideDirectSpotPatch(patch, title: "Patch closed")
+    }
+
+    private func hideDirectSpotPatch(_ patch: NativeDisplayPatch, title: String) {
+        patch.close()
+        currentTitle = title
+        directStage = .reviewing
     }
 
     private func readDirectMeter(grid: NativeSpectralGrid = .standard) async throws -> NativeMeterReading {
@@ -709,10 +789,11 @@ final class StudioModel: ObservableObject {
             self.nativeInstalledProfileFolder = directory
             if result.keptCorrection {
                 self.notice = "Installed ICC verified and 6% gray correction saved."
-            } else if result.trial.outcome == .alreadyNeutral {
+            } else if result.passed {
                 self.notice = "Installed ICC verified. 6% gray and D65 white are within tolerance."
             } else {
-                self.notice = "Installed ICC active with its saved calibration."
+                await self.endDirectMeasurement(error: "The ICC missed the optical checks. The previous display profile and curves were restored.")
+                return
             }
             await self.endDirectMeasurement()
         }
@@ -736,6 +817,7 @@ final class StudioModel: ObservableObject {
         directPatch?.close(); directPatch = nil
         await directMeter.close()
         await directColorimeter.close()
+        directColorimeterSerial = nil
         nativeOptions = nil; nativeWorkflow = nil; nativeWorkflowActive = false
         pendingNativeProfileCheck = nil; directStage = nil
         if let message { error = message }
@@ -751,6 +833,7 @@ final class StudioModel: ObservableObject {
     func installNativeProfile(_ url: URL, report: NativeMonitorReport?) {
         guard !running, !detecting else { return }
         running = true; cancelled = false; status = "Running"; error = nil; sessionFailure = nil
+        notice = nil
         nativeInstalledProfileReport = nil; nativeInstalledProfileFolder = nil
         currentTitle = "Assign ICC profile in ColorSync"
         nativeAssignment = Task { [weak self] in
@@ -767,15 +850,14 @@ final class StudioModel: ObservableObject {
                     display = NativeDisplayPatch.id(of: screen)
                     name = screen.localizedName
                 }
-                try await NativeProfileAssignment.install(url, display: display, report: report)
-                self.notice = "ICC profile active on \(name)"
                 try Task.checkCancellation()
                 if let report, report.calibrated, report.requested?.whitePoint == .d65,
-                   NSScreen.screens.contains(where: {
-                       NativeDisplayPatch.id(of: $0) == display && $0.localizedName == "Studio Display XDR"
-                   }) {
+                   NativeProfileAssignment.usesColorSyncGamma(display) {
+                    _ = try NativeProfileAssignment.validatedProfile(at: url, calibrated: true)
                     try self.beginInstalledProfileCheck(source: url, report: report)
                 } else {
+                    try await NativeProfileAssignment.install(url, display: display, report: report)
+                    self.notice = "ICC profile active on \(name)"
                     self.finish(success: true)
                 }
             } catch {
@@ -791,7 +873,7 @@ final class StudioModel: ObservableObject {
         nativeWorkflowActive = true
         page = .calibration
         patchProgress = nil
-        currentTitle = "ICC active. Connect the i1Pro3 Plus and place it on its calibration tile"
+        currentTitle = "Connect the i1Pro3 Plus and place it on its calibration tile"
         directStage = .tile
         awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
                                                            reason: "Verify installed display calibration")
@@ -801,21 +883,23 @@ final class StudioModel: ObservableObject {
         guard !running, !detecting else { return }
         do {
             let display = try NativeProfileAssignment.display(for: report.displayUUID)
-            try NativeProfileAssignment.verifyDisplayPreset(report, display: display)
+            let xdr = NativeProfileAssignment.usesColorSyncGamma(display)
+            let receipt = directory.appendingPathComponent("applied-curves-profile.sha256")
+            let receipts = xdr ? (try? String(contentsOf: receipt, encoding: .utf8)) : nil
+            let activeHash = NativeProfileAssignment.fingerprint(display: display)
+            let hasReceipt = activeHash.map { receipts?.split(whereSeparator: \.isNewline).contains(Substring($0)) == true } ?? false
+            if !hasReceipt {
+                try NativeProfileAssignment.verifyDisplayPreset(report, display: display)
+            }
             let path = directory.appendingPathComponent(restore ? "original-gamma.json" : "calibrated-gamma.json")
             let table = try JSONDecoder().decode(MonitorGammaTable.self, from: Data(contentsOf: path))
-            let original = try NativeDisplayGamma.read(display)
-            do { try NativeDisplayGamma.apply(table, display: display) }
-            catch let failure {
-                try NativeDisplayGamma.apply(original, display: display)
-                throw failure
-            }
+            try NativeProfileAssignment.applySafely(table, display: display, receipt: xdr ? receipt : nil)
             notice = restore ? "Original gamma curves restored" : "Saved calibration curves applied"
         } catch { self.error = error.localizedDescription }
     }
 
     func finishDirectMeasurement() {
-        guard directStage == .ready || directStage == .tile else { stop(); return }
+        guard directStage == .ready || directStage == .tile || directStage == .reviewing else { stop(); return }
         directStage = .stopping
         Task { await endDirectMeasurement() }
     }

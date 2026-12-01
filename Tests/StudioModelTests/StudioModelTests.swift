@@ -26,6 +26,26 @@ final class StudioModelTests: XCTestCase {
     }
 
     @MainActor
+    func testSidebarReportsTheWorkflowAndUsesAFriendlyLegacyFallback() throws {
+        let fixture = try fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        model.page = .calibration
+        model.useNativeCalibration = true
+        XCTAssertTrue(model.usesNativeToolsOnCurrentPage)
+        model.page = .measure
+        model.measurementMode = .direct
+        XCTAssertTrue(model.usesNativeToolsOnCurrentPage)
+        model.measurementMode = .spot
+        XCTAssertFalse(model.usesNativeToolsOnCurrentPage)
+        XCTAssertEqual(model.legacyToolStatus, "ArgyllCMS unavailable")
+        model.available = [.dispcal]
+        XCTAssertEqual(model.legacyToolStatus, "ArgyllCMS available")
+        model.discovery = Discovery(help: "Version 3.5.0")
+        XCTAssertEqual(model.legacyToolStatus, "ArgyllCMS 3.5.0")
+    }
+
+    @MainActor
     func testFixturePreferencesAreIsolatedAndRestoreSettingsAcrossModelRecreation() throws {
         let first = try fixture(); defer { first.cleanup() }
         let second = try fixture(); defer { second.cleanup() }

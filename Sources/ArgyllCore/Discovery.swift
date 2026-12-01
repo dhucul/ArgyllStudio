@@ -52,6 +52,17 @@ public enum ToolLocator {
     public static func available(in directory: URL) -> [ArgyllTool] {
         ArgyllTool.allCases.filter { FileManager.default.isExecutableFile(atPath: directory.appendingPathComponent($0.rawValue).path) }
     }
+
+    public static func homebrewVersion(in directory: URL) -> String? {
+        let executable = directory.appendingPathComponent(ArgyllTool.dispcal.rawValue)
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
+        let bin = executable.resolvingSymlinksInPath().deletingLastPathComponent()
+        let keg = bin.deletingLastPathComponent()
+        let formula = keg.deletingLastPathComponent()
+        guard bin.lastPathComponent == "bin", formula.lastPathComponent == "argyll-cms",
+              formula.deletingLastPathComponent().lastPathComponent == "Cellar" else { return nil }
+        return TextMatch.first(#"^([0-9]+(?:\.[0-9]+)+(?:_[0-9]+)?)$"#, in: keg.lastPathComponent)
+    }
 }
 
 public enum TextMatch {

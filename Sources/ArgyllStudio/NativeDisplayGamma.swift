@@ -25,13 +25,20 @@ enum NativeDisplayGamma {
     }
 
     static func apply(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws {
-        try validate(table)
+        try validateForWriting(table)
         let result = CGSetDisplayTransferByTable(display, UInt32(table.count), table.channels[0], table.channels[1], table.channels[2])
         guard result == .success else {
             throw Rejected(status: result)
         }
         guard try read(display).matches(table) else {
             throw ArgumentError.invalid("The display’s gamma table could not be verified after writing.")
+        }
+    }
+
+    static func validateForWriting(_ table: MonitorGammaTable) throws {
+        try validate(table)
+        guard table.channels.allSatisfy({ channel in zip(channel, channel.dropFirst()).allSatisfy { $0 <= $1 } }) else {
+            throw ArgumentError.invalid("The display gamma table has a decreasing channel.")
         }
     }
 

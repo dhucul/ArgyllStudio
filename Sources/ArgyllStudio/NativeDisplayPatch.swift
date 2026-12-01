@@ -39,7 +39,10 @@ final class NativeDisplayPatch {
     func update(level: Double) { update(rgb: SIMD3(repeating: level)) }
     func update(rgb: SIMD3<Double>) { content.rgb = rgb }
 
-    func showAlignmentTarget() { content.showsAlignmentTarget = true }
+    func showForAlignment() {
+        content.showsAlignmentTarget = true
+        window.orderFrontRegardless()
+    }
 
     func settleForReading(rgb: SIMD3<Double>? = nil, delay: Duration = .milliseconds(350)) async throws {
         try Task.checkCancellation()

@@ -88,7 +88,9 @@ public enum MonitorShadowCalibration {
         guard white.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
               phase != .installedD65 || closeToD65(reference) else { return result(.whiteCheckFailed) }
         guard let baselineError, targetY >= minimumY, targetY > 0 else { return result(.belowMeterRange) }
-        guard baselineError > neutralTolerance else { return result(.alreadyNeutral) }
+        guard baselineError > neutralTolerance else {
+            return result(abs(initial.y - targetY) <= toneTolerance(at: targetY) ? .alreadyNeutral : .shadowCheckFailed)
+        }
 
         progress("Measure individual channel response around 6% gray")
         var columns: [SIMD3<Double>] = []
@@ -189,7 +191,7 @@ public enum MonitorShadowCalibration {
     /// Remeasures the production ICC after the shadow table has been assigned in its durable location.
     @MainActor
     public static func verifyInstalledD65(
-        _ trial: Report, targetY: Double, minimumY: Double,
+        _ trial: Report, targetY: Double, minimumY: Double, expectedWhiteY: Double? = nil,
         read: (SIMD3<Double>) async throws -> SIMD3<Double>
     ) async throws -> InstalledCheck {
         let whiteDrive = SIMD3<Double>(repeating: 1)
@@ -203,7 +205,7 @@ public enum MonitorShadowCalibration {
         let shadowError = reliableShadow ? monitorChromaticityError(shadowXYZ, white) : nil
         let whiteShift = oldWhite.flatMap { monitorChromaticityError(white, $0) }
         let d65Error = monitorChromaticityError(white, MonitorWhitePoint.d65.unitXYZ(measured: white))
-        let toneTolerance = max(0.04, 0.05 * targetY)
+        let toneTolerance = toneTolerance(at: targetY)
         let repeatCount = Double(shadowReadings.count)
         let squaredDeviations = shadowReadings.reduce(0.0) { sum, reading in
             let deviation = reading.xyz.y - shadowXYZ.y
@@ -213,12 +215,21 @@ public enum MonitorShadowCalibration {
         // so an inconsistent series cannot excuse a substantial tone error.
         let standardError = sqrt(squaredDeviations / (repeatCount * (repeatCount - 1)))
         let luminanceAllowance = min(0.25 * toneTolerance, 2 * standardError)
+        let acceptableGray = shadowError.map { error in
+            if trial.outcome == .alreadyNeutral { return error <= neutralTolerance }
+            return trial.baselineError.map { improves(error, from: $0, factor: 0.85) } ?? false
+        } ?? false
         let passed = whiteReadings.allSatisfy { usable($0.xyz, minimumY: minimumY) }
             && closeToD65(white) && (oldWhite.map { stableWhite(white, from: $0) } ?? false)
+            && (expectedWhiteY.map { abs(white.y - $0) <= 0.03 * $0 } ?? true)
             && abs(shadowXYZ.y - targetY) <= toneTolerance + luminanceAllowance
-            && (shadowError.flatMap { error in trial.baselineError.map { improves(error, from: $0, factor: 0.85) } } ?? false)
+            && acceptableGray
         return InstalledCheck(readings: shadowReadings + whiteReadings, white: white, shadowError: shadowError,
                               whiteShift: whiteShift, d65Error: d65Error, luminanceAllowance: luminanceAllowance, passed: passed)
+    }
+
+    private static func toneTolerance(at luminance: Double) -> Double {
+        max(0.04, 0.05 * luminance)
     }
 
     private static func improves(_ error: Double, from baseline: Double, factor: Double) -> Bool {

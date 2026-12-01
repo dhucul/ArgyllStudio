@@ -40,7 +40,11 @@ final class ToolLocatorTests: XCTestCase {
             try FileManager.default.createSymbolicLink(at: bin.appendingPathComponent(tool.rawValue), withDestinationURL: target)
         }
         XCTAssertEqual(ToolLocator.directory(candidates: [bin.path])?.path, bin.path)
+        XCTAssertEqual(ToolLocator.homebrewVersion(in: bin), "3.5.0")
+        XCTAssertEqual(ToolLocator.homebrewVersion(in: keg), "3.5.0")
         try FileManager.default.removeItem(at: keg.appendingPathComponent("spotread"))
         XCTAssertNil(ToolLocator.directory(candidates: [bin.path]))
+        try FileManager.default.removeItem(at: keg.appendingPathComponent("dispcal"))
+        XCTAssertNil(ToolLocator.homebrewVersion(in: bin))
     }
 }

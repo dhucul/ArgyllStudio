@@ -60,7 +60,7 @@ struct NativeCalibrationView: View {
                 Text(model.currentTitle)
                 if model.directStage == .tile {
                     Hint(text: model.checkingInstalledProfile
-                         ? "Connect the i1Pro3 Plus and seat it on its matching white calibration tile to check the active ICC."
+                         ? "Seat the i1Pro3 Plus on its matching white calibration tile to prepare for ICC verification."
                          : "Place the i1Pro3 Plus on its matching white calibration tile.")
                 }
                 if model.directStage == .ready {
@@ -89,7 +89,7 @@ struct NativeCalibrationView: View {
                 case .tile:
                     Button("Calibrate meter on tile") { model.calibrateDirectMeter() }.buttonStyle(PrimaryButton())
                 case .ready:
-                    Button(model.checkingInstalledProfile ? "Verify active ICC" : "Measure chart") {
+                    Button(model.checkingInstalledProfile ? "Start ICC verification" : "Measure chart") {
                         model.measureNativeChart()
                     }.buttonStyle(PrimaryButton())
                 default:
@@ -141,9 +141,10 @@ struct NativeCalibrationView: View {
                         LabeledContent("Active white error from D65 (Δu′v′)", value: String(format: "%.5f", d65))
                     }
                     LabeledContent("Measured white", value: String(format: "%.2f cd/m²", result.white.y))
-                    Hint(text: "The verified shadow correction is active and saved with the session.")
+                    Hint(text: report.keptCorrection ? "The verified shadow correction is active and saved with the session."
+                              : "The ICC passed the optical checks and is active.")
                 } else {
-                    Hint(text: "The final installed measurements missed the 6% or D65 check. The original installed ICC is active.")
+                    Hint(text: "The final measurements missed the 6% or D65 check. The previous profile and curves were restored.")
                 }
             } else {
                 shadowResults(report.trial)
@@ -184,9 +185,11 @@ struct NativeCalibrationView: View {
                 LabeledContent("Maximum holdout tone error", value: String(format: "%.2f%% of white", 100 * error))
             }
             if let error = report.meanProfileChromaticityError {
-                LabeledContent("Mean profile holdout error (Δu′v′)", value: String(format: "%.5f", error))
+                LabeledContent(report.evaluatedICC == true ? "Mean ICC holdout error (Δu′v′)" : "Mean response-model holdout error (Δu′v′)",
+                               value: String(format: "%.5f", error))
             }
-            LabeledContent("Maximum profile holdout luminance error", value: String(format: "%.3f cd/m²", report.maximumProfileYError))
+            LabeledContent(report.evaluatedICC == true ? "Maximum ICC holdout luminance error" : "Maximum response-model holdout luminance error",
+                           value: String(format: "%.3f cd/m²", report.maximumProfileYError))
             HStack {
                 Button("Reveal session") { model.reveal(folder) }.buttonStyle(SmallButton())
                 if let profile = model.lastProfile, profile.deletingLastPathComponent() == folder {

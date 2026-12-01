@@ -2,6 +2,14 @@ import XCTest
 @testable import ArgyllCore
 
 final class NativeMeterTests: XCTestCase {
+    func testUSBColorimeterSerialComesFromTheConnectedUnit() {
+        var reply = [UInt8](repeating: 0, count: 64)
+        let serial = Array("CB123456".utf8)
+        reply.replaceSubrange(16..<(16 + serial.count), with: serial)
+        XCTAssertEqual(NativeI1DisplayPro.serialNumber(in: reply), "CB123456")
+        XCTAssertNil(NativeI1DisplayPro.serialNumber(in: Array(repeating: 0x30, count: 64)))
+        XCTAssertNil(NativeI1DisplayPro.serialNumber(in: [0, 8]))
+    }
     func testCIEObserverConvertsEqualEnergySpectrumToAbsoluteXYZ() throws {
         let reading = try CIE1931.reading(spectrum: Array(repeating: 1, count: 36))
         XCTAssertEqual(reading.y, 72.98, accuracy: 0.05)
