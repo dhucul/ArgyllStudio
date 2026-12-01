@@ -3,6 +3,20 @@ import simd
 @testable import ArgyllCore
 
 final class MonitorCorrelationTests: XCTestCase {
+    func testCancelledImportStopsParsingAndFitting() async throws {
+        let rows = [(100.0, 0.0, 0.0, SIMD3<Double>(10, 2, 1)),
+                    (0.0, 100.0, 0.0, SIMD3<Double>(1, 15, 2)),
+                    (0.0, 0.0, 100.0, SIMD3<Double>(1, 2, 20))]
+        let text = table(rows, reference: true, whiteY: nil)
+        let reference = try MonitorMeasurements(text: text)
+        let target = try MonitorMeasurements(text: table(rows, reference: false, whiteY: nil))
+        _ = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            XCTAssertThrowsError(try MonitorMeasurements(text: text)) { XCTAssertTrue($0 is CancellationError) }
+            XCTAssertThrowsError(try MonitorCorrelation(reference: reference, colorimeter: target)) { XCTAssertTrue($0 is CancellationError) }
+        }.result
+    }
+
     func testIndependentWhiteCheckCatchesTheRecordedXDRReferenceShift() throws {
         func white(_ x: Double, _ y: Double, _ z: Double) -> NativeMeterReading {
             NativeMeterReading(x: x, y: y, z: z, spectrum: [], minimumChromaticityLuminance: 0.2)

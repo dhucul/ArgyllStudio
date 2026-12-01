@@ -21,19 +21,19 @@ enum NativeProfileAssignment {
     static func install(_ source: URL, display: CGDirectDisplayID, report: NativeMonitorReport?) async throws {
         let (data, gamma) = try validatedProfile(at: source, calibrated: report?.calibrated == true)
         let useColorSyncGamma = usesColorSyncGamma(display)
+        if let report { try verifyDisplayPreset(report, display: display, allowedProfileHash: fingerprint(data)) }
         if activeProfile(display) == data {
             if let gamma {
-                if useColorSyncGamma { try confirmColorSyncGamma(gamma, display: display) }
-                else { try applySafely(gamma, display: display) }
+                if useColorSyncGamma { try await confirmColorSyncGamma(gamma, display: display) }
+                else { try await applySafely(gamma, display: display) }
             }
             return
         }
-        if let report { try verifyDisplayPreset(report, display: display) }
         if useColorSyncGamma {
             let original = try NativeDisplayGamma.read(display)
             let table = try gamma ?? MonitorGammaTable.identity(count: original.count)
             let control = try NativeColorSyncCalibration(display: display, original: original)
-            try control.install(profile: data, table: table, prefix: "Monitor")
+            try await control.install(profile: data, table: table, prefix: "Monitor")
             return
         }
         try await installWithCoreGraphics(data, gamma: gamma, display: display)
@@ -137,7 +137,7 @@ enum NativeProfileAssignment {
         return folder.appendingPathComponent("\(prefix)-\(UUID().uuidString).icc")
     }
 
-    static func confirmColorSyncGamma(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws {
+    static func confirmColorSyncGamma(_ table: MonitorGammaTable, display: CGDirectDisplayID) async throws {
         func matches() -> Bool {
             (try? NativeDisplayGamma.read(display).matches(table, tolerance: 0.0001)) == true
         }
@@ -148,7 +148,7 @@ enum NativeProfileAssignment {
         }
         for _ in 0..<12 {
             if matches() { return }
-            Thread.sleep(forTimeInterval: 0.1)
+            await NativeColorSyncCalibration.waitForColorSync()
         }
         throw ArgumentError.invalid("macOS did not load the assigned ICC’s calibration curves.")
     }
@@ -163,30 +163,41 @@ enum NativeProfileAssignment {
         }
     }
 
-    static func restoreInstalledCurves(display: CGDirectDisplayID) throws {
+    static func restoreInstalledCurves(display: CGDirectDisplayID) async throws {
         guard let data = activeProfile(display), let table = try transferTable(in: data) else {
             throw ArgumentError.invalid("The active display profile does not contain calibration curves.")
         }
         if usesColorSyncGamma(display) {
             try NativeDisplayGamma.validateForWriting(table)
-            do { try confirmColorSyncGamma(table, display: display) }
+            let setup = try NativeCorrectionSetup.current(display: display)
+            do { try await confirmColorSyncGamma(table, display: display) }
             catch {
+                try Task.checkCancellation()
+                try setup.validate(current: NativeCorrectionSetup.current(display: display))
+                guard activeProfile(display) == data else {
+                    throw ArgumentError.invalid("The active display profile changed while reloading its curves.")
+                }
                 let control = try NativeColorSyncCalibration(display: display, original: table)
-                try control.install(profile: data, table: table, prefix: "Monitor-Reloaded")
+                try await control.install(profile: data, table: table, prefix: "Monitor-Reloaded")
             }
         } else {
-            try applySafely(table, display: display)
+            try await applySafely(table, display: display)
         }
     }
 
-    static func loadCurves(from source: URL, display: CGDirectDisplayID) throws {
-        guard let table = try transferTable(in: Data(contentsOf: source)) else {
+    static func loadCurves(from source: URL, display: CGDirectDisplayID) async throws {
+        let data = try Data(contentsOf: source)
+        guard let table = try transferTable(in: data) else {
             throw ArgumentError.invalid("This profile does not contain calibration curves.")
         }
-        try applySafely(table, display: display)
+        if usesColorSyncGamma(display), activeProfile(display) == data {
+            try await restoreInstalledCurves(display: display)
+        } else {
+            try await applySafely(table, display: display)
+        }
     }
 
-    static func applySafely(_ table: MonitorGammaTable, display: CGDirectDisplayID, receipt: URL? = nil) throws {
+    static func applySafely(_ table: MonitorGammaTable, display: CGDirectDisplayID, receipt: URL? = nil) async throws {
         try NativeDisplayGamma.validateForWriting(table)
         let previous = try NativeDisplayGamma.read(display)
         if usesColorSyncGamma(display) {
@@ -199,7 +210,7 @@ enum NativeProfileAssignment {
                 hashes.insert(fingerprint(data))
                 try Data(hashes.sorted().joined(separator: "\n").utf8).write(to: receipt, options: .atomic)
             }
-            try control.install(profile: data, table: table, prefix: "Monitor-Curves")
+            try await control.install(profile: data, table: table, prefix: "Monitor-Curves")
             return
         }
         try NativeDisplayGamma.validateForWriting(previous)
@@ -246,8 +257,25 @@ enum NativeProfileAssignment {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func verifyDisplayPreset(_ report: NativeMonitorReport, display: CGDirectDisplayID) throws {
-        if let original = report.startingProfileHash, fingerprint(display: display) != original {
+    static func verifyDisplayPreset(_ report: NativeMonitorReport, display: CGDirectDisplayID,
+                                   allowedProfileHash: String? = nil) throws {
+        guard identifier(display: display) == report.displayUUID else {
+            throw ArgumentError.invalid("The selected display differs from the measured display.")
+        }
+        let preset = try NativeColorSyncCalibration.presetIdentifier(display: display)
+        try validatePreset(report, currentPreset: preset, activeHash: fingerprint(display: display),
+                           allowedProfileHash: allowedProfileHash)
+    }
+
+    static func validatePreset(_ report: NativeMonitorReport, currentPreset: String, activeHash: String?,
+                               allowedProfileHash: String? = nil) throws {
+        guard let original = report.startingProfileHash, let activeHash else {
+            throw ArgumentError.invalid("The starting or active display profile could not be verified. Remeasure the display before applying calibration.")
+        }
+        if let preset = report.startingPresetID, !preset.hasPrefix("active-profile:"), preset != currentPreset {
+            throw ArgumentError.invalid("The selected display preset differs from the measured preset.")
+        }
+        guard activeHash == original || activeHash == allowedProfileHash else {
             throw ArgumentError.invalid("The active display preset or profile has changed since this chart was measured.")
         }
     }

@@ -6,6 +6,7 @@ struct NativeInstalledProfileReport: Codable {
     let displayName: String
     let trial: MonitorShadowCalibration.Report
     let verification: MonitorShadowCalibration.InstalledCheck?
+    var measuredSession: NativeMonitorReport? = nil
     var passed: Bool { verification?.passed == true }
     var keptCorrection: Bool { passed && trial.outcome == .applied }
 }
@@ -21,9 +22,8 @@ enum NativeInstalledProfileVerification {
         }
         let (baseProfile, embedded) = try NativeProfileAssignment.validatedProfile(at: source, calibrated: true)
         guard let base = embedded else { throw ArgumentError.invalid("The calibrated ICC has no gamma table.") }
-        if NativeProfileAssignment.activeProfile(display) != baseProfile {
-            try NativeProfileAssignment.verifyDisplayPreset(session, display: display)
-        }
+        try NativeProfileAssignment.verifyDisplayPreset(session, display: display,
+                                                      allowedProfileHash: NativeProfileAssignment.fingerprint(baseProfile))
         let control = try NativeColorSyncCalibration(display: display, original: NativeDisplayGamma.read(display), directory: directory)
         let minimumY = 0.2
         let black = session.black.y >= minimumY ? session.black.y : 0
@@ -36,8 +36,11 @@ enum NativeInstalledProfileVerification {
             guard (try? NativeProfileAssignment.display(for: session.displayUUID)) == display else {
                 throw ArgumentError.invalid("The selected display disconnected during verification.")
             }
+            try control.verifyCurrentAssignment()
             try await patch.settleForReading(rgb: rgb, delay: .milliseconds(400))
+            try control.verifyCurrentAssignment()
             let sample = try await meter.measure()
+            try control.verifyCurrentAssignment()
             return SIMD3(sample.x, sample.y, sample.z)
         }
 
@@ -46,7 +49,7 @@ enum NativeInstalledProfileVerification {
         do {
             try Task.checkCancellation()
             progress("Temporarily assign the ICC for optical verification")
-            try control.applyBase(profile: baseProfile, table: base)
+            try await control.applyBase(profile: baseProfile, table: base)
             patch.close()
             guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else {
                 throw ArgumentError.invalid("The display disconnected during verification.")
@@ -56,7 +59,7 @@ enum NativeInstalledProfileVerification {
                                                                  phase: .installedD65, read: read, apply: control.apply,
                                                                  progress: progress)
             guard trial.table != nil || trial.report.outcome == .alreadyNeutral else {
-                try control.restore()
+                try await control.restore()
                 let report = NativeInstalledProfileReport(displayName: session.displayName, trial: trial.report, verification: nil)
                 try JSONEncoder().encode(report).write(to: reportURL, options: .atomic)
                 return report
@@ -65,7 +68,7 @@ enum NativeInstalledProfileVerification {
             try Task.checkCancellation()
             let table = trial.table ?? base
             let libraryURL = try NativeProfileAssignment.libraryProfileURL(prefix: trial.table == nil ? "Monitor" : "Monitor-Shadow")
-            let data = try control.activatePermanent(libraryURL, table: table)
+            let data = try await control.activatePermanent(libraryURL, table: table)
             guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else {
                 throw ArgumentError.invalid("The display disconnected after the shadow profile was assigned.")
             }
@@ -75,19 +78,19 @@ enum NativeInstalledProfileVerification {
             let verification = try await MonitorShadowCalibration.verifyInstalledD65(trial.report, targetY: targetY,
                                                                                        minimumY: minimumY, expectedWhiteY: session.white.y,
                                                                                        read: read)
-            let report = NativeInstalledProfileReport(displayName: session.displayName, trial: trial.report, verification: verification)
+            let report = NativeInstalledProfileReport(displayName: session.displayName, trial: trial.report, verification: verification, measuredSession: session)
             try Task.checkCancellation()
             if report.passed {
                 if report.keptCorrection { try data.write(to: refinedURL, options: .atomic) }
                 try JSONEncoder().encode(report).write(to: reportURL, options: .atomic)
-                try control.finishPermanent(libraryURL, profile: data, table: table)
+                try await control.finishPermanent(libraryURL, profile: data, table: table)
             } else {
-                try control.restore()
+                try await control.restore()
                 try JSONEncoder().encode(report).write(to: reportURL, options: .atomic)
             }
             return report
         } catch let failure {
-            try control.restore()
+            try await control.restore()
             try? FileManager.default.removeItem(at: refinedURL)
             try? FileManager.default.removeItem(at: reportURL)
             throw failure

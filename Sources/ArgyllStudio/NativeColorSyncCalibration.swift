@@ -66,55 +66,56 @@ final class NativeColorSyncCalibration {
                             temporaryFolder: folder)
     }
 
-    func applyBase(profile: Data, table: MonitorGammaTable) throws {
-        try applyTemporary(profile, table: table)
+    func applyBase(profile: Data, table: MonitorGammaTable) async throws {
+        try await applyTemporary(profile, table: table)
         baseProfile = profile
     }
 
-    func apply(_ table: MonitorGammaTable) throws {
+    func apply(_ table: MonitorGammaTable) async throws {
         if try NativeProfileAssignment.transferTable(in: baseProfile)?.channels == table.channels {
-            try applyTemporary(baseProfile, table: table)
+            try await applyTemporary(baseProfile, table: table)
         } else {
-            try applyTemporary(NativeMonitorProfile.replacingCalibration(in: baseProfile, with: table), table: table)
+            try await applyTemporary(NativeMonitorProfile.replacingCalibration(in: baseProfile, with: table), table: table)
         }
     }
 
-    private func applyTemporary(_ profile: Data, table: MonitorGammaTable) throws {
+    private func applyTemporary(_ profile: Data, table: MonitorGammaTable) async throws {
         try FileManager.default.createDirectory(at: recovery.temporaryFolder, withIntermediateDirectories: true)
-        try assign(profile, table: table, to: recovery.temporaryFolder.appendingPathComponent("\(UUID().uuidString).icc"))
+        try await assign(profile, table: table, to: recovery.temporaryFolder.appendingPathComponent("\(UUID().uuidString).icc"))
     }
 
-    func activatePermanent(_ url: URL, table: MonitorGammaTable) throws -> Data {
+    func activatePermanent(_ url: URL, table: MonitorGammaTable) async throws -> Data {
         guard let data = NativeProfileAssignment.activeProfile(display),
               let active = try NativeProfileAssignment.transferTable(in: data),
               active.matches(table, tolerance: 0.0001) else {
             throw ArgumentError.invalid("The final calibration does not match an active ColorSync trial.")
         }
-        try assign(data, table: table, to: url)
+        try await assign(data, table: table, to: url)
         return data
     }
 
-    func finishPermanent(_ url: URL, profile: Data, table: MonitorGammaTable) throws {
+    func finishPermanent(_ url: URL, profile: Data, table: MonitorGammaTable) async throws {
         try confirmDisplay()
-        try Self.confirmProfile(NativeProfileAssignment.fingerprint(profile), table: table, display: display)
+        try await Self.confirmProfile(NativeProfileAssignment.fingerprint(profile), table: table, display: display)
         guard try Self.assignment(for: uuid).url?.standardizedFileURL == url.standardizedFileURL else {
             throw ArgumentError.invalid("ColorSync did not keep the final library profile assigned.")
         }
+        try Task.checkCancellation()
         try clearJournal(keeping: url)
     }
 
-    func install(profile: Data, table: MonitorGammaTable, prefix: String) throws {
+    func install(profile: Data, table: MonitorGammaTable, prefix: String) async throws {
         do {
             let url = try NativeProfileAssignment.libraryProfileURL(prefix: prefix)
-            try assign(profile, table: table, to: url)
-            try finishPermanent(url, profile: profile, table: table)
+            try await assign(profile, table: table, to: url)
+            try await finishPermanent(url, profile: profile, table: table)
         } catch let failure {
-            try restore()
+            try await restore()
             throw failure
         }
     }
 
-    func restore() throws {
+    func restore() async throws {
         guard !recovery.assignedTrials.isEmpty else { return }
         do {
             try confirmDisplay()
@@ -123,10 +124,10 @@ final class NativeColorSyncCalibration {
                 throw ArgumentError.invalid("Select the display preset used for the interrupted session.")
             }
             if recovery.owns(current.url) {
-                try Self.restore(recovery, uuid: uuid, display: display)
+                try await Self.restore(recovery, uuid: uuid, display: display)
             } else if current.url == recovery.originalURL,
                       NativeProfileAssignment.activeProfile(display) == originalProfile {
-                try Self.confirmProfile(recovery.originalHash, table: recovery.originalTable, display: display)
+                try await Self.confirmProfile(recovery.originalHash, table: recovery.originalTable, display: display)
             } else {
                 throw ArgumentError.invalid("The display profile was changed outside this session.")
             }
@@ -136,20 +137,23 @@ final class NativeColorSyncCalibration {
         }
     }
 
-    static func recoverInterruptedSessions() throws {
+    static func pendingJournals() throws -> [URL] {
         let root = try recoveryRoot()
-        guard FileManager.default.fileExists(atPath: root.path) else { return }
-        let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).filter { $0.pathExtension == "json" }
+    }
+
+    static func recoverInterruptedSessions(_ files: [URL]) async throws {
         var failures: [String] = []
-        for file in files where file.pathExtension == "json" {
+        for file in files {
             do {
                 let record = try JSONDecoder().decode(Recovery.self, from: Data(contentsOf: file))
                 guard let display = try? NativeProfileAssignment.display(for: record.displayUUID),
                       let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else { continue }
                 let current = try assignment(for: uuid)
                 switch record.action(slot: current.slot, url: current.url, activeHash: NativeProfileAssignment.fingerprint(display: display)) {
-                case .restore: try restore(record, uuid: uuid, display: display)
-                case .confirmRestored: try confirmProfile(record.originalHash, table: record.originalTable, display: display)
+                case .restore: try await restore(record, uuid: uuid, display: display)
+                case .confirmRestored: try await confirmProfile(record.originalHash, table: record.originalTable, display: display)
                 case .waitForPreset: continue
                 case .discard: break
                 }
@@ -161,14 +165,20 @@ final class NativeColorSyncCalibration {
         }
     }
 
-    private func assign(_ profile: Data, table: MonitorGammaTable, to url: URL) throws {
-        try NativeDisplayGamma.validateForWriting(table)
+    func verifyCurrentAssignment() throws {
         try confirmDisplay()
         let current = try Self.assignment(for: uuid)
-        guard current.slot == recovery.slot,
-              recovery.owns(current.url) || (current.url == recovery.originalURL && NativeProfileAssignment.activeProfile(display) == originalProfile) else {
+        let expected = recovery.assignedTrials.last ?? recovery.originalURL
+        let matchesURL = current.url?.standardizedFileURL == expected?.standardizedFileURL
+        guard current.slot == recovery.slot, matchesURL,
+              !recovery.assignedTrials.isEmpty || NativeProfileAssignment.activeProfile(display) == originalProfile else {
             throw ArgumentError.invalid("The display preset or profile changed during calibration.")
         }
+    }
+
+    private func assign(_ profile: Data, table: MonitorGammaTable, to url: URL) async throws {
+        try NativeDisplayGamma.validateForWriting(table)
+        try verifyCurrentAssignment()
         let pending = recovery.assignedTrials + [url]
         let encoded = try JSONEncoder().encode(Recovery(displayUUID: recovery.displayUUID, slot: recovery.slot,
             originalURL: recovery.originalURL, originalHash: recovery.originalHash, originalTable: recovery.originalTable,
@@ -178,7 +188,7 @@ final class NativeColorSyncCalibration {
         recovery.assignedTrials = pending
         try profile.write(to: url, options: .atomic)
         try Self.setProfile(url, slot: recovery.slot, uuid: uuid)
-        try Self.confirmProfile(NativeProfileAssignment.fingerprint(profile), table: table, display: display)
+        try await Self.confirmProfile(NativeProfileAssignment.fingerprint(profile), table: table, display: display)
     }
 
     private func clearJournal(keeping: URL?) throws {
@@ -245,9 +255,9 @@ final class NativeColorSyncCalibration {
         return (slot, url, factoryURL)
     }
 
-    private static func restore(_ record: Recovery, uuid: CFUUID, display: CGDirectDisplayID) throws {
+    private static func restore(_ record: Recovery, uuid: CFUUID, display: CGDirectDisplayID) async throws {
         try setProfile(record.originalURL, slot: record.slot, uuid: uuid)
-        try confirmProfile(record.originalHash, table: record.originalTable, display: display)
+        try await confirmProfile(record.originalHash, table: record.originalTable, display: display)
     }
 
     private static func setProfile(_ url: URL?, slot: String, uuid: CFUUID) throws {
@@ -256,13 +266,23 @@ final class NativeColorSyncCalibration {
         }
     }
 
-    private static func confirmProfile(_ hash: String, table: MonitorGammaTable, display: CGDirectDisplayID) throws {
+    // Rollback also polls after the measurement task has been cancelled.
+    static func waitForColorSync() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { continuation.resume() }
+        }
+    }
+
+    private static func confirmProfile(_ hash: String, table: MonitorGammaTable, display: CGDirectDisplayID) async throws {
         for _ in 0..<12 {
             if NativeProfileAssignment.fingerprint(display: display) == hash {
-                try NativeProfileAssignment.confirmColorSyncGamma(table, display: display)
+                try await NativeProfileAssignment.confirmColorSyncGamma(table, display: display)
+                guard NativeProfileAssignment.fingerprint(display: display) == hash else {
+                    throw ArgumentError.invalid("The display profile changed while confirming its gamma table.")
+                }
                 return
             }
-            Thread.sleep(forTimeInterval: 0.1)
+            await NativeColorSyncCalibration.waitForColorSync()
         }
         throw ArgumentError.invalid("ColorSync did not confirm the XDR profile assignment.")
     }

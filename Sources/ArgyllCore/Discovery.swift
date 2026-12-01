@@ -131,22 +131,31 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         instrumentName = instrument
         correctionPath = ""
     }
+    public static func temperature(in output: String) -> Double? {
+        let pattern = #"(?:\bCCT|Correlated\s+color\s+temperature)\s*[:=]\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
+        guard let value = TextMatch.first(pattern, in: output).flatMap(Double.init), value.isFinite else { return nil }
+        return value
+    }
+
     public init?(output: String) {
         let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
         // spotread -e -x prints absolute Y followed by chromaticity x and y.
         guard let values = TextMatch.groups("Yxy\\s*[:=]?\\s*" + number + "\\s+" + number + "\\s+" + number, in: output),
-              let luminance = Double(values[0]), let x = Double(values[1]), let y = Double(values[2]) else { return nil }
+              let luminance = Double(values[0]), let x = Double(values[1]), let y = Double(values[2]),
+              luminance.isFinite, x.isFinite, y.isFinite else { return nil }
         self.luminance = luminance; self.x = x; self.y = y
-        self.cct = TextMatch.first(#"(?:CCT\s*=|Correlated\s+color\s+temperature\s*=|CCT\s*:)\s*([\d.]+)"#, in: output).flatMap(Double.init)
+        self.cct = Self.temperature(in: output)
         self.source = output
     }
     public init?(reportOutput: String, method: String) {
         let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
         guard let white = TextMatch.first(#"White\s+level\s*=\s*"# + number, in: reportOutput).flatMap(Double.init),
               let xy = TextMatch.groups(#"White\s+chromaticity\s+coordinates\s+"# + number + #"\s*,\s*"# + number, in: reportOutput),
-              let x = Double(xy[0]), let y = Double(xy[1]) else { return nil }
+              let x = Double(xy[0]), let y = Double(xy[1]),
+              white.isFinite, x.isFinite, y.isFinite else { return nil }
         self.luminance = white; self.x = x; self.y = y
-        self.cct = TextMatch.first(#"White\s+Correlated\s+Color\s+Temperature\s*=\s*"# + number, in: reportOutput).flatMap(Double.init)
+        self.cct = TextMatch.first(#"White\s+Correlated\s+Color\s+Temperature\s*=\s*"# + number, in: reportOutput)
+            .flatMap(Double.init).flatMap { $0.isFinite ? $0 : nil }
         self.source = reportOutput; self.method = method
     }
 }

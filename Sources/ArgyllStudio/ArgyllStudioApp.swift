@@ -28,10 +28,9 @@ struct ArgyllStudioApp: App {
                 .frame(minWidth: 1120, minHeight: 780)
                 .onAppear {
                     delegate.model = model
-                    delegate.recoverDisplay()
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
-                    model.refresh(discoverLegacy: false)
+                    delegate.recoverDisplay { model.refresh(discoverLegacy: false) }
                 }
                 .onChange(of: model.useNativeCalibration) { _, native in
                     if !native, model.discovery.displays.isEmpty { model.refresh() }
@@ -49,7 +48,7 @@ struct ArgyllStudioApp: App {
                 }
             }
             CommandGroup(after: .newItem) {
-                Button("Refresh devices") { delegate.recoverDisplay(); model.refresh() }.keyboardShortcut("r").disabled(model.running)
+                Button("Refresh devices") { delegate.recoverDisplay { model.refresh() } }.keyboardShortcut("r").disabled(model.running)
                 Button("Measure white point") { model.page = .measure }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Show session console") { model.showConsole.toggle() }.keyboardShortcut("j")
             }
@@ -60,10 +59,18 @@ struct ArgyllStudioApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: StudioModel?
-    func recoverDisplay() {
-        guard let model, !model.running else { return }
-        do { try NativeColorSyncCalibration.recoverInterruptedSessions() }
-        catch { model.error = error.localizedDescription }
+    func recoverDisplay(completion: @escaping () -> Void = {}) {
+        guard let model, !model.running, !model.detecting else { return }
+        do {
+            let journals = try NativeColorSyncCalibration.pendingJournals()
+            guard !journals.isEmpty else { completion(); return }
+            model.performDisplayOperation("Recover display calibration", completion: completion) {
+                try await NativeColorSyncCalibration.recoverInterruptedSessions(journals)
+            }
+        } catch {
+            model.error = error.localizedDescription
+            completion()
+        }
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) { recoverDisplay() }

@@ -167,12 +167,35 @@ final class StudioModelTests: XCTestCase {
         try fixture.executable("dispwin", "print('Legacy assignment', flush=True)")
         fixture.model.useNativeCalibration = false
         fixture.model.settings.display = 2
-        fixture.model.showProfileInLibrary(profile)
-        XCTAssertEqual(fixture.model.selectedProfileMeasuredDisplay, "Offline review display")
-        fixture.model.runProfile(profile, action: "install")
-        try await waitUntil { !fixture.model.running }
-        XCTAssertEqual(fixture.model.error, "The profiled display is disconnected.")
-        XCTAssertFalse(fixture.model.log.contains("Legacy assignment"))
+        let trial = try JSONDecoder().decode(MonitorShadowCalibration.Report.self,
+            from: Data(#"{"outcome":"applied","baseline":[],"candidate":[]}"#.utf8))
+        let check = try JSONDecoder().decode(MonitorShadowCalibration.InstalledCheck.self,
+            from: Data(#"{"readings":[],"white":[1,1,1],"passed":true}"#.utf8))
+        let verification = NativeInstalledProfileReport(displayName: report.displayName, trial: trial,
+                                                        verification: check, measuredSession: report)
+        let refined = fixture.root.appendingPathComponent("monitor-shadow-refined.icc")
+        try Data().write(to: refined)
+        try JSONEncoder().encode(verification).write(to: fixture.root.appendingPathComponent("post-activation-shadow.json"))
+        for file in [profile, refined] {
+            fixture.model.showProfileInLibrary(file)
+            XCTAssertEqual(fixture.model.selectedProfileMeasuredDisplay, "Offline review display")
+            fixture.model.runProfile(file, action: "install")
+            try await waitUntil { !fixture.model.running }
+            XCTAssertEqual(fixture.model.error, "The profiled display is disconnected.")
+            XCTAssertFalse(fixture.model.log.contains("Legacy assignment"))
+        }
+    }
+
+    @MainActor
+    func testRefinedProfileCannotUseGenericTargetWithoutMeasurementMetadata() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let profile = fixture.root.appendingPathComponent("monitor-shadow-refined.icc")
+        for native in [true, false] {
+            fixture.model.useNativeCalibration = native
+            fixture.model.runProfile(profile, action: "install")
+            XCTAssertFalse(fixture.model.running)
+            XCTAssertTrue(fixture.model.error?.contains("verified display identity") == true)
+        }
     }
 
     func testSavedCCMXSetupRequiresTheSamePhysicalDisplayAndPreset() throws {
@@ -863,6 +886,52 @@ final class StudioModelTests: XCTestCase {
             XCTAssertNotNil(fixture.model.whiteReadoutNotice)
             XCTAssertTrue(fixture.model.log.contains("Yxy: 100"))
         }
+    }
+
+    @MainActor
+    func testSpotStreamKeepsBatchedReadingsAndCompletesSplitFieldsAtEOF() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        try fixture.executable("spotread", """
+        import os,time
+        os.write(1, b'Instrument Type: Fixture meter\\nResult is Yxy: 10 .3 .3\\nCCT = 5000\\nResult is Yxy: 20 .3 .')
+        time.sleep(0.05)
+        os.write(1, b'32\\nCCT = 65')
+        time.sleep(0.05)
+        os.write(1, b'04')
+        """)
+        fixture.model.showWhitePatch = false
+        fixture.model.startWhiteMeasurement()
+        try await waitUntil { !fixture.model.running }
+        let readings = fixture.model.readings
+        XCTAssertEqual(readings.map(\.luminance), [10, 20])
+        XCTAssertEqual(readings.map(\.cct), [5000, 6504])
+        XCTAssertEqual(readings.last?.y, 0.32)
+        XCTAssertTrue(readings.allSatisfy { $0.instrumentName == "Fixture meter" })
+        let directory = try XCTUnwrap(fixture.model.currentDirectory)
+        let data = try Data(contentsOf: directory.appendingPathComponent("readings.json"))
+        XCTAssertEqual(try JSONDecoder().decode([WhiteReading].self, from: data), readings)
+    }
+
+    @MainActor
+    func testNonfiniteOutputPreservesValidHistoryAndSessionArchive() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        try fixture.executable("spotread", """
+        for i in range(1, 103):
+            print(f'Result is Yxy: {i} .31 .33')
+        print('Result is Yxy: 1e309 .31 .33')
+        print('CCT = 6500')
+        """)
+        fixture.model.showWhitePatch = false
+        fixture.model.startWhiteMeasurement()
+        try await waitUntil { !fixture.model.running }
+        let recent = StudioModel(defaults: fixture.defaults).readings
+        XCTAssertEqual(recent.map(\.luminance), (3...102).map(Double.init))
+        XCTAssertNil(recent.last?.cct)
+        let directory = try XCTUnwrap(fixture.model.currentDirectory)
+        let data = try Data(contentsOf: directory.appendingPathComponent("readings.json"))
+        let archive = try JSONDecoder().decode([WhiteReading].self, from: data)
+        XCTAssertEqual(archive.map(\.luminance), (1...102).map(Double.init))
+        XCTAssertEqual(archive.last?.id, recent.last?.id)
     }
 
     @MainActor

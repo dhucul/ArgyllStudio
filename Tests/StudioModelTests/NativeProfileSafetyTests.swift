@@ -5,6 +5,27 @@ import XCTest
 
 final class NativeProfileSafetyTests: XCTestCase {
     @MainActor
+    func testCurveWritesRequireAKnownProfileAndTheMeasuredPreset() throws {
+        func report(startingHash: String?) -> NativeMonitorReport {
+            NativeMonitorReport(displayName: "Fixture", displayUUID: "uuid", startingProfileHash: startingHash,
+                                meter: "meter", correction: nil, requested: nil, calibrationUnavailable: nil,
+                                calibrated: true, targetsMet: nil, targetY: nil, white: .zero, black: .zero,
+                                whiteError: nil, maximumToneError: nil, maximumProfileYError: 0,
+                                meanProfileChromaticityError: nil, calibrationChart: [], profileChart: [],
+                                holdout: [], shadow: nil, startingPresetID: "factory-slot:A")
+        }
+        let measured = report(startingHash: "before")
+        XCTAssertNoThrow(try NativeProfileAssignment.validatePreset(measured, currentPreset: "factory-slot:A",
+                                                                    activeHash: "installed", allowedProfileHash: "installed"))
+        XCTAssertThrowsError(try NativeProfileAssignment.validatePreset(measured, currentPreset: "factory-slot:B",
+                                                                        activeHash: "installed", allowedProfileHash: "installed"))
+        XCTAssertThrowsError(try NativeProfileAssignment.validatePreset(measured, currentPreset: "factory-slot:A",
+                                                                        activeHash: "elsewhere"))
+        XCTAssertThrowsError(try NativeProfileAssignment.validatePreset(report(startingHash: nil), currentPreset: "factory-slot:A",
+                                                                        activeHash: "before"))
+    }
+
+    @MainActor
     func testICCPreflightRejectsAColorSyncValidProfileWithZeroWhite() throws {
         let readings = MonitorCharacterization.chart.map { rgb in
             MonitorPatchReading(rgb: rgb, xyz: SIMD3(40, 20, 1) * rgb.x + SIMD3(35, 70, 12) * rgb.y + SIMD3(18, 7, 95) * rgb.z)

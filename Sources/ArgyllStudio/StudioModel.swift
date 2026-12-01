@@ -211,7 +211,9 @@ final class StudioModel: ObservableObject {
     private var queue: [Command] = []
     private var cancelled = false
     private var commandOutput = ""
-    private var whiteResultCount = 0
+    private var spotLine = ""
+    private var skippingSpotLine = false
+    private var spotInstrument: String?
     private var whiteRecordID: UUID?
     private var activeMeasurementMode: DisplayMeasurementMode = .native
     private var activeObserver = "1931_2"
@@ -221,7 +223,7 @@ final class StudioModel: ObservableObject {
     private var awakeToken: NSObjectProtocol?
     private var logHandle: FileHandle?
     private var probeID = UUID()
-    private var sessionStarted = Date()
+    private var sessionArchive = SessionReadingArchive()
     private var sessionFailure: String?
     private var importedProfileURLs: [URL] = []
     private var pendingCorrectionURL: URL?
@@ -596,7 +598,11 @@ final class StudioModel: ObservableObject {
                 guard let self else { return }
                 defer { self.correlationTask = nil }
                 do {
-                    let (result, matrix) = try await work.value
+                    let (result, matrix) = try await withTaskCancellationHandler {
+                        try await work.value
+                    } onCancel: {
+                        work.cancel()
+                    }
                     try Task.checkCancellation()
                     try result.validationCSV.write(to: report, atomically: true, encoding: .utf8)
                     try matrix.write(to: destination, atomically: true, encoding: .utf8)
@@ -852,7 +858,7 @@ final class StudioModel: ObservableObject {
             do {
                 let command = try buildMeasurementCommand()
                 let directory = try newSession(kind: "Display report")
-                latestReading = nil; whiteResultCount = 0; whiteRecordID = nil; whiteReadoutNotice = nil
+                latestReading = nil; whiteReadoutNotice = nil
                 activeMeasurementMode = measurementMode
                 run([command], directory: directory, white: true)
             } catch { self.error = error.localizedDescription }
@@ -861,7 +867,11 @@ final class StudioModel: ObservableObject {
         do {
             let command = try buildMeasurementCommand()
             let directory = try newSession(kind: "White point")
-            latestReading = nil; whiteResultCount = 0; whiteRecordID = nil
+            latestReading = nil
+            spotLine = ""
+            skippingSpotLine = false
+            spotInstrument = nil
+            whiteRecordID = nil
             whiteReadoutNotice = SpotreadReadoutPolicy(arguments: command.arguments).notice
             activeMeasurementMode = .spot
             run([command], directory: directory, white: true)
@@ -909,7 +919,7 @@ final class StudioModel: ObservableObject {
             running = true; cancelled = false; sessionFailure = nil
             currentDirectory = directory; currentTitle = "Connect the \(directInstrument.rawValue)"
             status = "Running"; error = nil; notice = nil
-            latestReading = nil; whiteReadoutNotice = nil; sessionStarted = Date()
+            latestReading = nil; whiteReadoutNotice = nil; sessionArchive = SessionReadingArchive()
             stageIndex = 0; stageCount = 0; directReadings = []; log = ""; patchProgress = nil
             let logURL = directory.appendingPathComponent("native-meter.log")
             sessionLogURL = logURL
@@ -1250,23 +1260,50 @@ final class StudioModel: ObservableObject {
                                                            reason: "Verify installed display calibration")
     }
 
-    func applyNativeGamma(report: NativeMonitorReport, directory: URL, restore: Bool) {
+    func performDisplayOperation(_ title: String, completion: @escaping () -> Void = {},
+                                 operation: @escaping @MainActor () async throws -> Void) {
         guard !running, !detecting else { return }
-        do {
+        running = true
+        cancelled = false
+        error = nil
+        notice = nil
+        status = "Running"
+        currentTitle = title
+        nativeAssignment = Task {
+            do {
+                try Task.checkCancellation()
+                try await operation()
+                status = cancelled ? "Stopped" : "Complete"
+            } catch {
+                if cancelled && !(error is NativeDisplayRestoreError) {
+                    status = "Stopped"
+                } else {
+                    self.error = error.localizedDescription
+                    status = "Failed"
+                }
+            }
+            nativeAssignment = nil
+            running = false
+            currentTitle = status
+            completion()
+        }
+    }
+
+    func applyNativeGamma(report: NativeMonitorReport, directory: URL, restore: Bool) {
+        performDisplayOperation(restore ? "Restore original curves" : "Apply saved curves") { [self] in
             let display = try NativeProfileAssignment.display(for: report.displayUUID)
             let xdr = NativeProfileAssignment.usesColorSyncGamma(display)
             let receipt = directory.appendingPathComponent("applied-curves-profile.sha256")
             let receipts = xdr ? (try? String(contentsOf: receipt, encoding: .utf8)) : nil
             let activeHash = NativeProfileAssignment.fingerprint(display: display)
             let hasReceipt = activeHash.map { receipts?.split(whereSeparator: \.isNewline).contains(Substring($0)) == true } ?? false
-            if !hasReceipt {
-                try NativeProfileAssignment.verifyDisplayPreset(report, display: display)
-            }
+            try NativeProfileAssignment.verifyDisplayPreset(report, display: display,
+                                                          allowedProfileHash: hasReceipt ? activeHash : nil)
             let path = directory.appendingPathComponent(restore ? "original-gamma.json" : "calibrated-gamma.json")
             let table = try JSONDecoder().decode(MonitorGammaTable.self, from: Data(contentsOf: path))
-            try NativeProfileAssignment.applySafely(table, display: display, receipt: xdr ? receipt : nil)
+            try await NativeProfileAssignment.applySafely(table, display: display, receipt: xdr ? receipt : nil)
             notice = restore ? "Original gamma curves restored" : "Saved calibration curves applied"
-        } catch { self.error = error.localizedDescription }
+        }
     }
 
     func finishDirectMeasurement() {
@@ -1325,9 +1362,14 @@ final class StudioModel: ObservableObject {
                     try NativeProfileAssignment.verifyInstalled(url, display: display)
                     notice = "The ICC profile and any embedded gamma curves match the active display."
                 } else {
-                    if let report { try NativeProfileAssignment.verifyDisplayPreset(report, display: display) }
-                    try NativeProfileAssignment.loadCurves(from: url, display: display)
-                    notice = "ICC calibration curves loaded"
+                    performDisplayOperation("Load ICC calibration curves") { [self] in
+                        if let report {
+                            let hash = NativeProfileAssignment.fingerprint(try Data(contentsOf: url))
+                            try NativeProfileAssignment.verifyDisplayPreset(report, display: display, allowedProfileHash: hash)
+                        }
+                        try await NativeProfileAssignment.loadCurves(from: url, display: display)
+                        notice = "ICC calibration curves loaded"
+                    }
                 }
                 return
             }
@@ -1352,6 +1394,14 @@ final class StudioModel: ObservableObject {
     }
 
     private func nativeProfileReport(for url: URL) throws -> NativeMonitorReport? {
+        if url.lastPathComponent == "monitor-shadow-refined.icc" {
+            let metadata = url.deletingLastPathComponent().appendingPathComponent("post-activation-shadow.json")
+            guard let verification = try? JSONDecoder().decode(NativeInstalledProfileReport.self, from: Data(contentsOf: metadata)),
+                  verification.keptCorrection, let measured = verification.measuredSession else {
+                throw ArgumentError.invalid("This refined ICC has no verified display identity. Repeat verification with the original monitor.icc.")
+            }
+            return measured
+        }
         guard url.lastPathComponent == "monitor.icc" else { return nil }
         let reportURL = url.deletingLastPathComponent().appendingPathComponent("monitor-report.json")
         do {
@@ -1366,10 +1416,10 @@ final class StudioModel: ObservableObject {
     func restoreInstalled() {
         if useNativeCalibration {
             guard !running, !detecting else { return }
-            do {
-                try NativeProfileAssignment.restoreInstalledCurves(display: NativeDisplayPatch.id(of: selectedNativeDisplay()))
+            performDisplayOperation("Reload installed calibration") { [self] in
+                try await NativeProfileAssignment.restoreInstalledCurves(display: NativeDisplayPatch.id(of: selectedNativeDisplay()))
                 notice = "Active ICC calibration curves reloaded"
-            } catch { self.error = error.localizedDescription }
+            }
             return
         }
         run([Command(.dispwin, ["-v", "-d\(settings.display)", "-L"], title: "Reload installed profile calibration")], directory: FileManager.default.homeDirectoryForCurrentUser)
@@ -1390,7 +1440,7 @@ final class StudioModel: ObservableObject {
             activeCorrectionPath = settings.correction
         }
         currentDirectory = directory; log = ""; patchProgress = nil; showConsole = true
-        sessionStarted = Date()
+        sessionArchive = SessionReadingArchive()
         // Unique log filenames also protect existing files in expert working folders.
         let logURL = directory.appendingPathComponent("ArgyllStudio-\(UUID().uuidString.prefix(8)).log")
         sessionLogURL = logURL
@@ -1421,6 +1471,10 @@ final class StudioModel: ObservableObject {
                     self.instrumentWatch = nil
                     self.waitingForInput = false
                     self.appendLog("\n[\(command.tool.rawValue) exited with status \(code)]\n")
+                    if self.whiteSession, self.activeMeasurementMode == .spot, self.whiteReadoutNotice == nil,
+                       self.sessionFailure == nil, !self.cancelled {
+                        self.receiveSpotLines("", atEOF: true)
+                    }
                     if self.sessionFailure != nil { self.finish(success: false); return }
                     if self.cancelled { self.finish(success: false); return }
                     let usageRequested = command.isHelpRequest && (command.arguments.count == 1 || self.commandOutput.localizedCaseInsensitiveContains("usage requested"))
@@ -1482,7 +1536,12 @@ final class StudioModel: ObservableObject {
             }
             instrumentOutputTail = String(recent.suffix(160))
         }
-        commandOutput += text
+        let spot = whiteSession && activeMeasurementMode == .spot
+        if spot {
+            commandOutput = String((commandOutput + text).suffix(4000))
+        } else {
+            commandOutput += text
+        }
         let wasWaiting = waitingForInput
         if correctionSession {
             correctionOutputSinceInput = String((correctionOutputSinceInput + text).suffix(4000))
@@ -1508,19 +1567,54 @@ final class StudioModel: ObservableObject {
         waitingForInput = OutputParser.awaitingInput(in: String(promptOutput.suffix(2000)))
         if waitingForInput && !wasWaiting { inputFocusRequest += 1 }
         patchProgress = correctionMenuReady ? nil : OutputParser.progress(in: String(promptOutput.suffix(4000)))
-        guard whiteSession, activeMeasurementMode == .spot, !cancelled, sessionFailure == nil, whiteReadoutNotice == nil,
-              var reading = OutputParser.latestWhite(in: commandOutput) else { return }
-        reading.method = DisplayMeasurementMode.spot.rawValue
-        recordMeasurementSettings(on: &reading)
-        let count = commandOutput.components(separatedBy: "Result is").count - 1
-        if count != whiteResultCount || whiteRecordID == nil {
-            whiteResultCount = count; whiteRecordID = reading.id; readings.append(reading)
-            if readings.count > 100 { readings.removeFirst(readings.count - 100) }
-        } else if let index = readings.firstIndex(where: { $0.id == whiteRecordID }) {
-            reading.id = readings[index].id; reading.date = readings[index].date; readings[index] = reading
+        if spot, !cancelled, whiteReadoutNotice == nil { receiveSpotLines(text) }
+    }
+
+    private func receiveSpotLines(_ text: String, atEOF: Bool = false) {
+        // PTY reads can split a number or deliver many records together.
+        let pieces = text.components(separatedBy: .newlines)
+        var changed = false
+        for (index, piece) in pieces.enumerated() {
+            if !skippingSpotLine {
+                spotLine += piece
+                // A spotread record is a short text line. Retain the full raw output in the session log.
+                if spotLine.utf8.count > 65_536 {
+                    spotLine = ""
+                    skippingSpotLine = true
+                    whiteRecordID = nil
+                }
+            }
+            guard atEOF || index < pieces.count - 1 else { break }
+            if !skippingSpotLine {
+                changed = processSpotLine(spotLine) || changed
+            }
+            spotLine = ""
+            skippingSpotLine = false
         }
-        latestReading = reading
-        persistReadings()
+        if changed { persistReadings() }
+    }
+
+    private func processSpotLine(_ line: String) -> Bool {
+        if let instrument = TextMatch.first(#"(?:Instrument Type|Product Name):[ \t]*([^\r\n]+)"#, in: line) {
+            spotInstrument = instrument.trimmingCharacters(in: .whitespaces)
+        }
+        if line.localizedCaseInsensitiveContains("Result is") { whiteRecordID = nil }
+        if var reading = WhiteReading(output: line) {
+            reading.method = DisplayMeasurementMode.spot.rawValue
+            recordMeasurementSettings(on: &reading)
+            appendReading(reading)
+            whiteRecordID = reading.id
+            return true
+        } else if let id = whiteRecordID, var last = readings.last, last.id == id,
+                  let temperature = WhiteReading.temperature(in: line), last.cct != temperature {
+            last.cct = temperature
+            last.source += "\n" + line
+            readings[readings.count - 1] = last
+            sessionArchive.record(last)
+            latestReading = last
+            return true
+        }
+        return false
     }
 
     private func watchInstrument(_ id: UInt64) {
@@ -1545,20 +1639,36 @@ final class StudioModel: ObservableObject {
         reading.observerName = activeObserverName
         reading.observerSHA256 = activeObserverSHA256
         reading.correctionPath = activeCorrectionPath
+        if activeMeasurementMode == .spot {
+            reading.instrumentName = spotInstrument
+            return
+        }
         reading.instrumentName = TextMatch.first(#"(?:Instrument Type|Product Name):[ \t]*([^\r\n]+)"#, in: commandOutput)?
             .trimmingCharacters(in: .whitespaces)
     }
 
     private func saveReading(_ reading: WhiteReading) {
-        readings.append(reading)
-        if readings.count > 100 { readings.removeFirst(readings.count - 100) }
-        latestReading = reading
+        appendReading(reading)
         persistReadings()
     }
 
+    private func appendReading(_ reading: WhiteReading) {
+        sessionArchive.record(reading)
+        readings.append(reading)
+        if readings.count > 100 { readings.removeFirst(readings.count - 100) }
+        latestReading = reading
+    }
+
     private func persistReadings() {
-        defaults.set(try? JSONEncoder().encode(readings), forKey: "whiteReadings")
-        if let directory = currentDirectory { try? JSONEncoder().encode(readings.filter { $0.date >= sessionStarted }).write(to: directory.appendingPathComponent("readings.json")) }
+        do {
+            let recent = try JSONEncoder().encode(readings)
+            defaults.set(recent, forKey: "whiteReadings")
+            if let directory = currentDirectory {
+                try sessionArchive.save(to: directory.appendingPathComponent("readings.json"))
+            }
+        } catch {
+            self.error = "Could not save the readings. " + error.localizedDescription
+        }
     }
 
     private func finish(success: Bool) {

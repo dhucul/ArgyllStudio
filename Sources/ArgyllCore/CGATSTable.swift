@@ -11,12 +11,15 @@ struct CGATSTable {
         func invalid(_ message: String) -> ArgumentError { .invalid(context + ": " + message) }
         let clean = text.replacingOccurrences(of: "\u{feff}", with: "")
         let regex = try NSRegularExpression(pattern: #""[^"\r\n]*"|#[^\r\n]*|[^\s#]+"#)
-        let tokens = regex.matches(in: clean, range: NSRange(clean.startIndex..., in: clean)).compactMap { match -> (value: String, quoted: Bool)? in
-            guard let range = Range(match.range, in: clean) else { return nil }
+        var tokens: [(value: String, quoted: Bool)] = []
+        regex.enumerateMatches(in: clean, range: NSRange(clean.startIndex..., in: clean)) { match, _, stop in
+            if Task.isCancelled { stop.pointee = true; return }
+            guard let match, let range = Range(match.range, in: clean) else { return }
             let value = String(clean[range])
-            guard !value.hasPrefix("#") else { return nil }
-            return (value.trimmingCharacters(in: CharacterSet(charactersIn: "\"")), value.hasPrefix("\""))
+            guard !value.hasPrefix("#") else { return }
+            tokens.append((value.trimmingCharacters(in: CharacterSet(charactersIn: "\"")), value.hasPrefix("\"")))
         }
+        try Task.checkCancellation()
         guard let first = tokens.first, signatures.contains(first.value), !first.quoted else {
             throw invalid("expected a \(signatures.sorted().joined(separator: " or ")) file.")
         }
@@ -25,6 +28,7 @@ struct CGATSTable {
         var metadata: [String: String] = [:], fields: [String] = [], samples: [String] = []
         var index = 1
         while index < tokens.count {
+            try Task.checkCancellation()
             let token = tokens[index]
             switch section {
             case .metadata:

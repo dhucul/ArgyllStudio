@@ -47,6 +47,7 @@ public struct MonitorMeasurements {
         var patches: [SIMD3<Double>: [SIMD3<Double>]] = [:]
         var roles: [SIMD3<Double>: PatchRole] = [:]
         for row in 0..<rows {
+            try Task.checkCancellation()
             let values = columns.compactMap { Double(table.samples[row * fields + $0]) }
             guard values.count == 6, values[0..<3].allSatisfy({ (0...100).contains($0) }) else {
                 throw ArgumentError.invalid("Invalid RGB or XYZ at .ti3 row \(row + 1).")
@@ -136,11 +137,12 @@ public struct MonitorCorrelation {
 
         // X-Rite specifies 0.2 cd/m² on a typical LCD for i1Pro 3/3 Plus emissive measurements.
         let minimumY = TextMatch.groups(#"i1\s*pro\s*3\b"#, in: reference.instrument) == nil ? nil : 0.2
-        let pairs = reference.readings.keys.sorted { lhs, rhs in
+        let pairs = try reference.readings.keys.sorted { lhs, rhs in
             if lhs.x != rhs.x { return lhs.x < rhs.x }
             if lhs.y != rhs.y { return lhs.y < rhs.y }
             return lhs.z < rhs.z
         }.map { rgb in
+            try Task.checkCancellation()
             let referenceValues = reference.readings[rgb]!
             let rawValues = colorimeter.readings[rgb]!
             return (rgb: rgb, reference: Self.average(referenceValues), raw: Self.average(rawValues),
@@ -254,6 +256,7 @@ public struct MonitorCorrelation {
         var b = reference
         let scale = a.map { length($0) }.max() ?? 0
         for column in 0..<3 {
+            try Task.checkCancellation()
             let rows = column..<a.count
             var v = rows.map { a[$0][column] }
             let norm = sqrt(v.reduce(0) { $0 + $1 * $1 })

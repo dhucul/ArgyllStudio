@@ -54,7 +54,7 @@ public enum MonitorShadowCalibration {
     public static func refine(
         base: MonitorGammaTable, targetY: Double, minimumY: Double, phase: Phase = .calibration,
         read: (SIMD3<Double>) async throws -> SIMD3<Double>,
-        apply: (MonitorGammaTable) throws -> Void,
+        apply: (MonitorGammaTable) async throws -> Void,
         progress: (String) -> Void
     ) async throws -> Result {
         let gray: (Double) -> SIMD3<Double> = { SIMD3(repeating: $0) }
@@ -128,7 +128,7 @@ public enum MonitorShadowCalibration {
                 guard let trial = try correctedTable(base, shift: shift) else { break }
                 try Task.checkCancellation()
                 tableTouched = true
-                try apply(trial)
+                try await apply(trial)
                 lastTrial = trial
                 progress("Verify 6% gray correction · attempt \(attempt) of \(attempts)")
                 let after = try await capture(shadow, count: phase == .installedD65 ? 5 : 4)
@@ -150,7 +150,7 @@ public enum MonitorShadowCalibration {
             }
 
             if let best {
-                if lastTrial?.channels != best.table.channels { try apply(best.table) }
+                if lastTrial?.channels != best.table.channels { try await apply(best.table) }
                 candidate = best.readings
                 candidateError = best.error
                 progress("Check nearby grays and confirm the white point")
@@ -181,10 +181,10 @@ public enum MonitorShadowCalibration {
                 }
             }
         } catch {
-            if tableTouched { try apply(base) }
+            if tableTouched { try await apply(base) }
             throw error
         }
-        if tableTouched { try apply(base) }
+        if tableTouched { try await apply(base) }
         return result(outcome)
     }
 
