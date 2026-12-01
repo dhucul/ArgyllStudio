@@ -2,11 +2,22 @@ import XCTest
 @testable import ArgyllCore
 
 final class NativeMeterTests: XCTestCase {
+    func testWavelengthCalibrationRequiresThreeConsistentReferences() throws {
+        XCTAssertEqual(try NativeI1Pro3Plus.stableWavelengthShift([-0.02, -0.06, -0.04]), -0.04, accuracy: 1e-12)
+        XCTAssertThrowsError(try NativeI1Pro3Plus.stableWavelengthShift([-0.04, -0.04, 0.46]))
+        XCTAssertThrowsError(try NativeI1Pro3Plus.stableWavelengthShift([-0.04, -0.04, .nan]))
+        XCTAssertThrowsError(try NativeI1Pro3Plus.stableWavelengthShift([-0.04, -0.04]))
+    }
+
     func testUSBColorimeterSerialComesFromTheConnectedUnit() {
         var reply = [UInt8](repeating: 0, count: 64)
         let serial = Array("CB123456".utf8)
         reply.replaceSubrange(16..<(16 + serial.count), with: serial)
         XCTAssertEqual(NativeI1DisplayPro.serialNumber(in: reply), "CB123456")
+        let dotted = Array("MODEL.1234.AB.005678".utf8)
+        reply.replaceSubrange(16..<(16 + dotted.count), with: dotted)
+        XCTAssertEqual(NativeI1DisplayPro.serialNumber(in: reply), "MODEL.1234.AB.005678")
+        XCTAssertNil(NativeI1DisplayPro.serialNumber(in: Array(repeating: 0x2e, count: 64)))
         XCTAssertNil(NativeI1DisplayPro.serialNumber(in: Array(repeating: 0x30, count: 64)))
         XCTAssertNil(NativeI1DisplayPro.serialNumber(in: [0, 8]))
     }

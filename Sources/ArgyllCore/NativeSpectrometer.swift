@@ -45,6 +45,16 @@ public actor NativeI1Pro3Plus {
         public let firmware: String
     }
 
+    public struct CalibrationReport: Sendable {
+        public let wavelengthShifts: [Double]
+        public let temperature: Double
+
+        public var summary: String {
+            let shifts = wavelengthShifts.map { String(format: "%.2f", $0) }.joined(separator: ", ")
+            return "Tile wavelength offsets (detector samples): \(shifts). Board temperature: \(String(format: "%.2f", temperature)) °C."
+        }
+    }
+
     private var usb: MonitorUSB?
     private var factory: I1Pro3Factory?
     private var clock: Double = 0
@@ -79,7 +89,8 @@ public actor NativeI1Pro3Plus {
         return Identity(serial: factory.serial, firmware: "\(firmware[0]).\(firmware[1])")
     }
 
-    public func calibrate() throws {
+    @discardableResult
+    public func calibrate() throws -> CalibrationReport {
         calibration = nil
         guard let usb, let factory else { throw invalid("Connect the i1Pro3 Plus first.") }
         guard try adapter(usb) == 5 else { throw invalid("Place the meter on its matching white calibration tile.") }
@@ -90,9 +101,14 @@ public actor NativeI1Pro3Plus {
         let shortCount = min(180, max(16, Int(0.35 / seconds(shortTicks))))
         let short = try average(capture(usb, ticks: shortTicks, count: shortCount))
         let long = try average(capture(usb, ticks: longTicks, count: 2))
-        let referenceDark = try average(capture(usb, ticks: referenceTicks, count: 4))
-        // One exposure is sufficient to match the wavelength reference. The meter can cut longer illuminated bursts short.
-        let reference = try capture(usb, ticks: referenceTicks, count: 1, flags: 0x40)[0]
+        // Request separate single-frame LED exposures. The meter can truncate longer illuminated bursts.
+        let shifts = try (0..<3).map { _ in
+            let dark = try average(capture(usb, ticks: referenceTicks, count: 4))
+            let illuminated = try capture(usb, ticks: referenceTicks, count: 1, flags: 0x40)[0]
+            let peak = zip(illuminated.dropFirst(), dark.dropFirst()).map(-)
+            return try factory.wavelengthShift(measured: peak)
+        }
+        let shift = try Self.stableWavelengthShift(shifts)
         let shortAfter = try average(capture(usb, ticks: shortTicks, count: shortCount))
         guard try adapter(usb) == 5 else { throw invalid("Keep the spectrometer on the calibration tile until calibration completes.") }
         let shortAverage = zip(short, shortAfter).map { ($0 + $1) / 2 }
@@ -107,11 +123,19 @@ public actor NativeI1Pro3Plus {
         let slopes = zip(long, shortAverage).map { ($0 - $1) / elapsed }
         let offsets = zip(shortAverage, slopes).map { $0 - $1 * seconds(shortTicks) }
         guard offsets[0] > 0 else { throw invalid("The dark reference has an invalid shield level.") }
-        let peak = zip(reference.dropFirst(), referenceDark.dropFirst()).map(-)
-        let shift = try factory.wavelengthShift(measured: peak)
         let temperature = try temperature(usb)
         calibration = DarkCalibration(offsets: offsets, slopes: slopes, shift: shift, temperature: temperature,
                                       created: ContinuousClock.now)
+        return CalibrationReport(wavelengthShifts: shifts, temperature: temperature)
+    }
+
+    static func stableWavelengthShift(_ shifts: [Double]) throws -> Double {
+        let sorted = shifts.sorted()
+        // This permits several search steps of repeat variation while rejecting a subpixel jump.
+        guard sorted.count == 3, sorted.allSatisfy(\.isFinite), sorted[2] - sorted[0] <= 0.12 else {
+            throw invalid("The tile’s wavelength readings disagree. Reseat the spectrometer on its matching tile and calibrate again.")
+        }
+        return sorted[1]
     }
 
     public func measure(grid: NativeSpectralGrid = .standard) throws -> NativeMeterReading {

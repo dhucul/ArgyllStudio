@@ -1,6 +1,17 @@
 import SwiftUI
 import ArgyllCore
 
+struct MeasurementCorrectionStatus: View {
+    @ObservedObject var model: StudioModel
+
+    var body: some View {
+        Text(model.settings.correction.isEmpty ? "Measurement correction: none"
+             : "Measurement correction: " + URL(fileURLWithPath: model.settings.correction).lastPathComponent)
+            .font(.system(size: 12)).foregroundStyle(Palette.secondary).lineLimit(1)
+            .help("Change the selection in Corrections → Measurement correction.")
+    }
+}
+
 struct CommandPreviewView: View {
     var commands: [Command]
     var error: String?
@@ -56,13 +67,7 @@ struct MeasurementControls: View {
                         .help("Fill the area around Argyll's measurement patch with black.")
                     Toggle("Video signal range 16–235 (-E)", isOn: $model.settings.videoRange)
                         .help("Encode patch values for a limited-range video signal. Leave off for normal full-range RGB desktop output.")
-                    HStack {
-                        Text(model.settings.correction.isEmpty ? "Correction (-X): none" : URL(fileURLWithPath: model.settings.correction).lastPathComponent)
-                            .font(.system(size: 11)).lineLimit(1).help(model.settings.correction)
-                        Spacer()
-                        Button("Choose…") { model.chooseCorrection() }.buttonStyle(SmallButton())
-                        if !model.settings.correction.isEmpty { Button("Clear") { model.settings.correction = "" }.buttonStyle(SmallButton()) }
-                    }
+                    MeasurementCorrectionStatus(model: model)
                     Text("A colorimeter correction is normally unnecessary for the i1Pro3 Plus spectrometer.")
                         .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 }.padding(.top, 12)

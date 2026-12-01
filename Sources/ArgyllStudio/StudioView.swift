@@ -112,6 +112,8 @@ struct StudioView: View {
                     .keyboardShortcut(.escape, modifiers: [])
             } else if model.directStage == .reviewing {
                 Button("Finish session") { model.finishDirectMeasurement() }.buttonStyle(SmallButton())
+            } else if let stage = model.nativeCorrelationStage {
+                Button("Stop capture") { model.stop() }.buttonStyle(SmallButton()).disabled(stage == .stopping)
             } else if model.whiteSession {
                 Button("Stop measurement") { model.stop() }.buttonStyle(SmallButton())
             }
@@ -153,7 +155,9 @@ struct DeviceSelectors: View {
                     if !model.discovery.instruments.contains(where: { $0.id == model.settings.instrument }) {
                         Text("Port \(model.settings.instrument) · manual").tag(model.settings.instrument)
                     }
-                    ForEach(model.discovery.instruments) { instrument in Text("\(instrument.id). \(instrument.name)").tag(instrument.id) }
+                    ForEach(model.discovery.instruments) { instrument in
+                        Text("\(instrument.id). \(DirectInstrument.correctionMeterLabel(instrument.name))").tag(instrument.id)
+                    }
                 }
             }
             HStack(spacing: 7) {
@@ -169,11 +173,13 @@ struct CalibrationView: View {
     @State private var advanced = false
 
     var body: some View {
-        Picker("Measurement engine", selection: $model.useNativeCalibration) {
-            Text("Direct USB").tag(true)
-            Text("ArgyllCMS").tag(false)
-        }.pickerStyle(.segmented).disabled(model.running)
-        if model.useNativeCalibration { NativeCalibrationView(model: model) }
+        if !model.checkingInstalledProfile {
+            Picker("Measurement engine", selection: $model.useNativeCalibration) {
+                Text("Direct USB").tag(true)
+                Text("ArgyllCMS").tag(false)
+            }.pickerStyle(.segmented).disabled(model.running)
+        }
+        if model.useNativeCalibration || model.checkingInstalledProfile { NativeCalibrationView(model: model) }
         else { legacyCalibration }
     }
 
@@ -272,7 +278,7 @@ struct CalibrationView: View {
                     Text(profile.lastPathComponent).font(.system(size: 12))
                     Spacer()
                     Button("Reveal") { model.reveal(profile) }.buttonStyle(SmallButton())
-                    Button("Install for display \(model.settings.display)") { model.runProfile(profile, action: "install") }.buttonStyle(PrimaryButton()).disabled(model.running)
+                    Button("Open in Profiles") { model.showProfileInLibrary(profile) }.buttonStyle(PrimaryButton()).disabled(model.running)
                 }
             }
         }
@@ -320,12 +326,7 @@ struct AdvancedCalibrationView: View {
                 Text("Patch scale (-P)").font(.system(size: 12)); Slider(value: $model.settings.patchScale, in: 0.5...3, step: 0.1)
                 Text("\(model.settings.patchScale, specifier: "%.1f")×").font(.system(size: 11, design: .monospaced)).frame(width: 40)
             }
-            HStack {
-                Text(model.settings.correction.isEmpty ? "Colorimeter correction: none (usual for i1Pro3 Plus)" : model.settings.correction).font(.system(size: 11)).foregroundStyle(Palette.secondary).lineLimit(1)
-                Spacer()
-                Button("Choose correction…") { model.chooseCorrection() }.buttonStyle(SmallButton())
-                if !model.settings.correction.isEmpty { Button("Clear") { model.settings.correction = "" }.buttonStyle(SmallButton()) }
-            }
+            MeasurementCorrectionStatus(model: model)
             Divider()
             extra("Additional dispcal arguments", text: $model.settings.calibrationExtra)
             if model.settings.workflow == .detailed {

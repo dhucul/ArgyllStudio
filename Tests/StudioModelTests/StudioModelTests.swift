@@ -14,6 +14,71 @@ final class StudioModelTests: XCTestCase {
         XCTAssertFalse(DirectInstrument.displayPlusHL.matchesCorrectionInstrument("Calibrite Display Pro HL"))
         XCTAssertFalse(DirectInstrument.colorimeter.matchesCorrectionInstrument(hl))
         XCTAssertFalse(DirectInstrument.spectrometer.matchesCorrectionInstrument(hl))
+        XCTAssertEqual(DirectInstrument.correctionMeterLabel("hid33: (\(legacy))"), "i1Display Pro / Display Plus HL / ColorMunki Display")
+        XCTAssertEqual(DirectInstrument.correctionMeterLabel("i1Display3"), "i1Display Pro / Display Plus HL / ColorMunki Display")
+        XCTAssertEqual(DirectInstrument.correctionMeterLabel("X-Rite i1 Pro 3 Plus"), DirectInstrument.spectrometer.rawValue)
+        XCTAssertEqual(DirectInstrument.correctionMeterLabel("X-Rite i1 Pro 2"), "X-Rite i1 Pro 2")
+    }
+
+    @MainActor
+    func testGuidedArgyllMeasurementBlocksNativeCorrectionsAndKeepsArgyllCorrectionsAvailable() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        model.available = [.spotread, .dispcal]
+        model.showWhitePatch = false
+        let matrix = fixture.root.appendingPathComponent("engine-check.ccmx")
+        for engine in ["", "COLORIMETER_MEASUREMENT_ENGINE \"Direct USB\""] {
+            try reviewFixtureCorrection(engine: engine).write(to: matrix, atomically: true, encoding: .utf8)
+            try model.loadCorrection(matrix, apply: true)
+            XCTAssertTrue(model.calibrationPreviewError?.contains("requires Direct USB") == true)
+            XCTAssertFalse(model.canStart)
+            for measurement in [DisplayMeasurementMode.spot, .native, .calibrated] {
+                model.measurementMode = measurement
+                XCTAssertTrue(model.measurementPreviewError?.contains("requires Direct USB") == true)
+                model.startWhiteMeasurement()
+                XCTAssertFalse(model.running)
+                XCTAssertTrue(model.error?.contains("requires Direct USB") == true)
+            }
+        }
+        try reviewFixtureCorrection(engine: "COLORIMETER_MEASUREMENT_ENGINE \"ArgyllCMS\"").write(to: matrix, atomically: true, encoding: .utf8)
+        try model.loadCorrection(matrix, apply: true)
+        model.measurementMode = .spot
+        XCTAssertNil(model.calibrationPreviewError)
+        XCTAssertTrue(model.measurementCommand?.arguments.contains(matrix.path) == true)
+    }
+
+    func testNativeSerialAllowsAnAlternateLabelOnlyForSupportedFamilyCorrections() throws {
+        let native = try CorrectionDocument(text: reviewFixtureCorrection(engine: "COLORIMETER_MEASUREMENT_ENGINE \"Direct USB\""))
+        XCTAssertEqual(native.declaredInstrumentSerial, "Fixture.42")
+        XCTAssertTrue(DirectInstrument.displayPlusHL.acceptsNativeCorrectionInstrument(native))
+        XCTAssertFalse(DirectInstrument.spectrometer.acceptsNativeCorrectionInstrument(native))
+        let unidentified = try CorrectionDocument(text: reviewFixtureCorrection(engine: "COLORIMETER_MEASUREMENT_ENGINE \"Direct USB\"", serial: " "))
+        XCTAssertFalse(DirectInstrument.displayPlusHL.acceptsNativeCorrectionInstrument(unidentified))
+        let legacy = try CorrectionDocument(text: reviewFixtureCorrection(engine: "COLORIMETER_MEASUREMENT_ENGINE \"ArgyllCMS\""))
+        XCTAssertFalse(DirectInstrument.displayPlusHL.acceptsNativeCorrectionInstrument(legacy))
+    }
+
+    private func reviewFixtureCorrection(engine: String, serial: String = "Fixture.42") -> String {
+        """
+        CCMX
+        ORIGINATOR "ArgyllStudio native correlation"
+        INSTRUMENT "X-Rite i1Display Pro"
+        INSTRUMENT_SERIAL "\(serial)"
+        DISPLAY "Studio Display XDR"
+        DISPLAY_TYPE_BASE_ID "1"
+        DISPLAY_TYPE_REFRESH "NO"
+        \(engine)
+        NUMBER_OF_FIELDS 3
+        BEGIN_DATA_FORMAT
+        XYZ_X XYZ_Y XYZ_Z
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 3
+        BEGIN_DATA
+        1 0 0
+        0 1 0
+        0 0 1
+        END_DATA
+        """
     }
 
     @MainActor
@@ -23,6 +88,99 @@ final class StudioModelTests: XCTestCase {
         XCTAssertTrue(fixture.model.available.isEmpty)
         XCTAssertTrue(fixture.model.canStartNativeCalibration)
         XCTAssertFalse(fixture.model.canStart)
+    }
+
+    @MainActor
+    func testDirectUSBCorrectionCanStartWithoutArgyllOrImportedCharts() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        model.page = .corrections
+        model.correctionSettings.kind = .ccmx
+        model.correctionSettings.source = .direct
+        model.settings.observer = "1964_10"
+        model.correlationColorimeter = .displayPlusHL
+        XCTAssertTrue(model.available.isEmpty)
+        XCTAssertTrue(model.usesNativeToolsOnCurrentPage)
+        XCTAssertTrue(model.canStartCorrection)
+        XCTAssertNil(model.correctionCommand)
+        XCTAssertEqual(model.measurementChartsDirectory.path, model.outputURL.appendingPathComponent("Corrections/Measurement Charts").path)
+        XCTAssertEqual(StudioModel(defaults: fixture.defaults).correlationColorimeter, .displayPlusHL)
+        model.correctionSettings.kind = .ccss
+        XCTAssertFalse(model.canStartCorrection)
+    }
+
+    @MainActor
+    func testAllNativeColorimeterWorkflowsHonorThePersistedCorrection() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let missing = fixture.root.appendingPathComponent("selected.ccmx")
+        fixture.model.settings.correction = missing.path
+        let model = StudioModel(defaults: fixture.defaults)
+        XCTAssertNil(model.nativeCorrectionURL, "The spectrometer uses its own calibration")
+        model.directInstrument = .colorimeter
+        XCTAssertEqual(model.nativeCorrectionURL, missing)
+
+        for workflow in NativeMonitorWorkflowKind.allCases {
+            model.error = nil
+            model.nativeWorkflowKind = workflow
+            model.startNativeCalibration()
+            XCTAssertTrue(model.error?.contains("selected.ccmx") == true, workflow.rawValue)
+            XCTAssertFalse(model.running, workflow.rawValue)
+        }
+        model.error = nil
+        model.measurementMode = .direct
+        model.startWhiteMeasurement()
+        XCTAssertTrue(model.error?.contains("selected.ccmx") == true)
+        XCTAssertFalse(model.running)
+        model.settings.correction = ""
+        XCTAssertNil(model.nativeCorrectionURL)
+    }
+
+    @MainActor
+    func testUnreadableNativeProfileReportPreventsGenericInstallation() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let profile = fixture.root.appendingPathComponent("monitor.icc")
+        let report = fixture.root.appendingPathComponent("monitor-report.json")
+        try Data("{".utf8).write(to: report)
+        for native in [true, false] {
+            fixture.model.useNativeCalibration = native
+            fixture.model.runProfile(profile, action: "install")
+            XCTAssertFalse(fixture.model.running)
+            XCTAssertTrue(fixture.model.error?.contains("session report") == true)
+        }
+    }
+
+    @MainActor
+    func testNativeICCUsesItsMeasuredDisplayWithLegacyCalibrationSelected() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let profile = fixture.root.appendingPathComponent("monitor.icc")
+        try Data().write(to: profile)
+        let report = NativeMonitorReport(
+            displayName: "Offline review display", displayUUID: "fixture-offline-display",
+            startingProfileHash: nil, meter: "i1Pro3 Plus", correction: nil,
+            requested: MonitorCalibrationTarget(luminance: 120, whitePoint: .d65, tone: .gamma22),
+            calibrationUnavailable: nil, calibrated: true, targetsMet: true, targetY: 120,
+            white: SIMD3(114, 120, 131), black: .zero, whiteError: nil, maximumToneError: nil,
+            maximumProfileYError: 0, meanProfileChromaticityError: nil,
+            calibrationChart: [], profileChart: [], holdout: [], shadow: nil
+        )
+        try JSONEncoder().encode(report).write(to: fixture.root.appendingPathComponent("monitor-report.json"))
+        try fixture.executable("dispwin", "print('Legacy assignment', flush=True)")
+        fixture.model.useNativeCalibration = false
+        fixture.model.settings.display = 2
+        fixture.model.showProfileInLibrary(profile)
+        XCTAssertEqual(fixture.model.selectedProfileMeasuredDisplay, "Offline review display")
+        fixture.model.runProfile(profile, action: "install")
+        try await waitUntil { !fixture.model.running }
+        XCTAssertEqual(fixture.model.error, "The profiled display is disconnected.")
+        XCTAssertFalse(fixture.model.log.contains("Legacy assignment"))
+    }
+
+    func testSavedCCMXSetupRequiresTheSamePhysicalDisplayAndPreset() throws {
+        let setup = NativeCorrectionSetup(display: "display-a", preset: "factory-slot:1")
+        let saved = try JSONDecoder().decode(NativeCorrectionSetup.self, from: JSONEncoder().encode(setup))
+        XCTAssertNoThrow(try saved.validate(current: setup))
+        XCTAssertThrowsError(try saved.validate(current: .init(display: "display-b", preset: setup.preset)))
+        XCTAssertThrowsError(try saved.validate(current: .init(display: setup.display, preset: "factory-slot:2")))
     }
 
     @MainActor
@@ -106,7 +264,7 @@ final class StudioModelTests: XCTestCase {
         XCTAssertTrue(fixture.model.log.contains("-f|reference.ti3"))
         XCTAssertTrue(fixture.model.settings.correction.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.model.currentDirectory!.appendingPathComponent("commands.txt").path))
-        fixture.model.useInspectedCorrection()
+        try fixture.model.loadCorrection(try XCTUnwrap(fixture.model.inspectedCorrectionURL), apply: true)
         XCTAssertEqual(fixture.model.settings.correction, fixture.model.inspectedCorrectionURL?.path)
         let restored = StudioModel(defaults: fixture.defaults)
         XCTAssertEqual(restored.correctionDocument?.kind, .ccss)
@@ -158,7 +316,15 @@ final class StudioModelTests: XCTestCase {
         let csv = try String(contentsOf: XCTUnwrap(fixture.model.correlationReportURL), encoding: .utf8)
         XCTAssertTrue(csv.contains("Within reference range"))
         XCTAssertEqual(fixture.model.correctionDocument?.metadata["ORIGINATOR"], "ArgyllStudio native correlation")
+        XCTAssertEqual(fixture.model.correctionDocument?.metadata["OBSERVER"], "1931_2")
         XCTAssertTrue(fixture.model.settings.correction.isEmpty)
+        let target = fixture.root.appendingPathComponent("target.ti3")
+        let wrongObserver = try String(contentsOf: target, encoding: .utf8)
+            .replacingOccurrences(of: "CTI3\n", with: "CTI3\nOBSERVER \"1964_10\"\n")
+        try wrongObserver.write(to: target, atomically: true, encoding: .utf8)
+        fixture.model.startCorrection()
+        try await waitUntil { !fixture.model.running }
+        XCTAssertTrue(fixture.model.error?.contains("CIE 1931") == true)
     }
 
     @MainActor
@@ -277,9 +443,13 @@ final class StudioModelTests: XCTestCase {
         try await waitUntil { fixture.model.correctionMenuReady }
         XCTAssertTrue(fixture.model.correctionNextInstruction.contains("First use the i1Pro3 Plus"))
         fixture.model.sendCorrectionChoice(2)
+        fixture.model.showConsole = false
         try await waitUntil { fixture.model.waitingForInput }
+        XCTAssertFalse(fixture.model.showConsole, "Keep the console closed while the meter is still in use")
         fixture.model.send(" ")
         try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionProgress.referenceMeasured }
+        XCTAssertTrue(fixture.model.showConsole, "Bring back Select meter after the reference pass")
+        XCTAssertNil(fixture.model.patchProgress)
         XCTAssertFalse(fixture.model.correctionCanSave)
         XCTAssertFalse(fixture.model.correctionProgress.colorimeterMeasured)
         XCTAssertTrue(fixture.model.correctionNextInstruction.contains("select the i1Display Pro"))
@@ -292,22 +462,25 @@ final class StudioModelTests: XCTestCase {
         fixture.model.selectCorrectionInstrument(colorimeter)
         try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionProgress.selectedInstrument?.id == 1 }
         fixture.model.sendCorrectionChoice(2)
+        fixture.model.showConsole = false
         try await waitUntil { fixture.model.waitingForInput }
         fixture.model.selectCorrectionInstrument(colorimeter) // A stale device button must not answer the placement prompt.
         fixture.model.send(" ")
         try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionCanSave }
+        XCTAssertTrue(fixture.model.showConsole, "Bring back Save correction after the colorimeter pass")
         XCTAssertTrue(fixture.model.correctionProgress.colorimeterMeasured)
         XCTAssertTrue(fixture.model.correctionNextInstruction.contains("Both meters have finished"))
         fixture.model.sendCorrectionChoice(3)
         try await waitUntil { fixture.model.correctionMenuReady && fixture.model.correctionSaved }
         XCTAssertTrue(fixture.model.correctionNextInstruction.contains("Choose Finish / Exit"))
         let savedURL = try XCTUnwrap(fixture.model.savedCorrectionURL)
-        XCTAssertEqual(savedURL, fixture.model.currentDirectory?.appendingPathComponent("display-correction.ccmx"))
+        XCTAssertEqual(savedURL, fixture.model.correctionsDirectory.appendingPathComponent("display-correction.ccmx"))
         XCTAssertEqual(fixture.model.visibleSavedCorrectionURL, savedURL, "Show the location immediately after Save, before Exit")
         fixture.model.sendCorrectionChoice(4)
         try await waitUntil { !fixture.model.running }
         XCTAssertEqual(fixture.model.status, "Complete")
         XCTAssertEqual(fixture.model.correctionDocument?.kind, .ccmx)
+        XCTAssertEqual(fixture.model.correctionDocument?.metadata["OBSERVER"], "1931_2")
         XCTAssertTrue(fixture.model.settings.correction.isEmpty)
         fixture.model.startCorrection()
         try await waitUntil { fixture.model.correctionMenuReady }
@@ -332,7 +505,7 @@ final class StudioModelTests: XCTestCase {
         try await waitUntil { !fixture.model.running }
         XCTAssertEqual(fixture.model.status, "Complete")
         XCTAssertEqual(fixture.model.page, .corrections)
-        fixture.model.useSavedCorrection()
+        try fixture.model.loadCorrection(original, apply: true)
         XCTAssertEqual(fixture.model.settings.correction, original.path)
 
         let copy = fixture.root.appendingPathComponent("My display correction.ccmx")
@@ -345,7 +518,7 @@ final class StudioModelTests: XCTestCase {
         XCTAssertEqual(restored.savedCorrectionURL, copy)
         XCTAssertEqual(restored.inspectedCorrectionURL, original)
         XCTAssertEqual(restored.settings.correction, original.path)
-        restored.useSavedCorrection()
+        try restored.loadCorrection(copy, apply: true)
         XCTAssertEqual(restored.settings.correction, copy.path)
         XCTAssertEqual(restored.inspectedCorrectionURL, copy)
     }
@@ -379,7 +552,7 @@ final class StudioModelTests: XCTestCase {
             try model.saveCorrectionCopy(to: copy)
             XCTAssertEqual(try Data(contentsOf: copy), try Data(contentsOf: recovered))
             XCTAssertEqual(model.savedCorrectionURL, copy)
-            model.useSavedCorrection()
+            try model.loadCorrection(copy, apply: true)
             XCTAssertEqual(model.settings.correction, copy.path)
             XCTAssertEqual(StudioModel(defaults: fixture.defaults).visibleSavedCorrectionURL, copy)
         }
@@ -457,8 +630,8 @@ final class StudioModelTests: XCTestCase {
             XCTAssertEqual(fixture.model.status, "Complete")
             XCTAssertTrue(fixture.model.correctionProgress.referenceMeasured)
             XCTAssertTrue(fixture.model.correctionProgress.colorimeterMeasured)
-            fixture.model.useInspectedCorrection()
             let correctionURL = try XCTUnwrap(fixture.model.inspectedCorrectionURL)
+            try fixture.model.loadCorrection(correctionURL, apply: true)
 
             fixture.model.correctionSettings.name = "Another description"
             XCTAssertTrue(fixture.model.correctionSaved, "Editing metadata alone must not reset the completed session")

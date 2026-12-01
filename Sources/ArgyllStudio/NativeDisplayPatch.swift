@@ -11,7 +11,16 @@ final class NativeDisplayPatch {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
     }
 
-    init(screen: NSScreen, level: Double, showsAlignmentTarget: Bool = false) {
+    // Argyll's -d numbering follows Core Graphics' active display order.
+    static func correctionDisplayID(number: Int) -> CGDirectDisplayID? {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, number > 0, number <= Int(count) else { return nil }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displays, &count) == .success, number <= Int(count) else { return nil }
+        return displays[number - 1]
+    }
+
+    init(screen: NSScreen, level: Double, showsAlignmentTarget: Bool = false, windowLevel: NSWindow.Level = .floating) {
         let display = screen.frame
         let physical = CGDisplayScreenSize(Self.id(of: screen))
         let width = physical.width > 0 ? min(display.width, display.width * 100 / physical.width) : 260
@@ -20,7 +29,7 @@ final class NativeDisplayPatch {
         let panel = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false, screen: screen)
         panel.setFrame(bounds, display: false)
-        panel.level = .floating
+        panel.level = windowLevel
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
         panel.isOpaque = true

@@ -96,7 +96,9 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public var observerDescription: String { observerName ?? observer ?? "Observer not recorded" }
     public var correctionDescription: String {
         guard let correctionPath else { return "Correction not recorded" }
-        return correctionPath.isEmpty ? "No correction selected" : "Correction selected · " + URL(fileURLWithPath: correctionPath).lastPathComponent
+        guard !correctionPath.isEmpty else { return "No correction selected" }
+        let status = method?.hasPrefix(DisplayMeasurementMode.direct.rawValue) == true ? "CCMX applied" : "Correction selected"
+        return status + " · " + URL(fileURLWithPath: correctionPath).lastPathComponent
     }
 
     public static func csv(_ readings: [WhiteReading]) -> String {

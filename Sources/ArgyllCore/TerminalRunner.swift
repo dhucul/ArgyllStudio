@@ -6,6 +6,7 @@ import CArgyllPTY
 @MainActor
 public final class TerminalRunner {
     public private(set) var isRunning = false
+    public var processIdentifier: pid_t? { isRunning ? pid : nil }
     private var pid: pid_t = 0
     private var master: Int32 = -1
     private var generation = UUID()

@@ -1,0 +1,186 @@
+import AppKit
+import ArgyllCore
+import CoreGraphics
+
+enum NativeCorrelationStage {
+    case opening, tile, calibrating, referenceReady, readingReference, verificationTile, verificationReady
+    case readingVerification, betweenMeters, colorimeterReady, readingColorimeter, fitting, stopping
+}
+
+@MainActor
+final class NativeCorrelationCapture {
+    let directory: URL
+    let colorimeterName: String
+    private let display: UInt32
+    private let displayName: String
+    private let setup: NativeCorrectionSetup
+    private let startingProfile: String
+    private let reference: NativeI1Pro3Plus
+    private let colorimeter: NativeI1DisplayPro
+    private let settings: CorrectionSettings
+    private let filename: String
+    private var patch: NativeDisplayPatch?
+    private var referenceReadings: [NativeMeterReading] = []
+    private var colorimeterReadings: [NativeMeterReading] = []
+    private var whiteVerification: [NativeMeterReading] = []
+
+    private struct WhiteReport: Encodable {
+        let readings: [NativeMeterReading]
+        let referenceCheck: NativeCorrelationChart.WhiteComparison
+        let correctedCheck: NativeCorrelationChart.WhiteComparison?
+    }
+
+    init(screen: NSScreen, directory: URL, colorimeterName: String, settings: CorrectionSettings,
+         reference: NativeI1Pro3Plus, colorimeter: NativeI1DisplayPro) throws {
+        let display = NativeDisplayPatch.id(of: screen)
+        guard let startingProfile = NativeProfileAssignment.fingerprint(display: display) else {
+            throw ArgumentError.invalid("ColorSync could not identify the display’s active profile.")
+        }
+        self.directory = directory
+        self.colorimeterName = colorimeterName
+        self.display = display
+        displayName = screen.localizedName
+        setup = try NativeCorrectionSetup.current(display: display)
+        self.startingProfile = startingProfile
+        self.reference = reference
+        self.colorimeter = colorimeter
+        self.settings = settings
+        filename = try settings.outputName()
+    }
+
+    func connectReference() async throws { _ = try await reference.connect() }
+
+    func calibrateReference() async throws -> NativeI1Pro3Plus.CalibrationReport {
+        let report = try await reference.calibrate()
+        try showAlignment()
+        return report
+    }
+
+    func showAlignment() throws {
+        try checkDisplay()
+        if let patch {
+            patch.update(level: 1)
+            patch.showForAlignment()
+        } else {
+            guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else {
+                throw ArgumentError.invalid("The selected display disconnected.")
+            }
+            patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true)
+        }
+    }
+
+    func measureReference(progress: (Int, Int) -> Void) async throws {
+        referenceReadings = try await measureChart(progress: progress) { try await self.reference.measure(grid: .standard) }
+        await reference.close()
+        try checkDisplay()
+        try writeChart(referenceReadings, meter: DirectInstrument.spectrometer.rawValue, serial: nil, spectral: true, name: "reference.ti3")
+        closePatch()
+    }
+
+    func verifyReferenceWhite() async throws -> NativeCorrelationChart.WhiteComparison {
+        guard let patch else { throw ArgumentError.invalid("The native test patch closed.") }
+        try checkDisplay()
+        try await patch.settleForReading(rgb: SIMD3(repeating: 1))
+        var readings: [NativeMeterReading] = []
+        for _ in 0..<3 {
+            try checkDisplay()
+            readings.append(try await reference.measure(grid: .standard))
+        }
+        closePatch()
+        await reference.close()
+        try checkDisplay()
+        whiteVerification = readings
+        let report = try writeWhiteReport()
+        guard report.referenceCheck.agrees else {
+            throw ArgumentError.invalid(String(format: "The spectrometer’s chart and independent white readings disagree (Δu′v′ %.5f). Leave the display settings as they are, reseat the meter and start a fresh capture.", report.referenceCheck.chromaticityDifference))
+        }
+        return report.referenceCheck
+    }
+
+    func measureColorimeter(progress: (Int, Int) -> Void) async throws {
+        _ = try await colorimeter.connect()
+        guard let serial = await colorimeter.serialNumber else {
+            throw ArgumentError.invalid("The connected colorimeter did not report a serial number.")
+        }
+        colorimeterReadings = try await measureChart(progress: progress) { try await self.colorimeter.measure() }
+        await colorimeter.close()
+        try checkDisplay()
+        try writeChart(colorimeterReadings, meter: colorimeterName, serial: serial, spectral: false, name: "colorimeter.ti3")
+        closePatch()
+    }
+
+    func fit() throws
+        -> (fit: MonitorCorrelation, white: NativeCorrelationChart.WhiteCheck?, spot: NativeCorrelationChart.WhiteComparison,
+            matrix: URL, validation: URL) {
+        try Task.checkCancellation()
+        let target = try MonitorMeasurements(url: directory.appendingPathComponent("colorimeter.ti3"))
+        let baseline = try MonitorMeasurements(url: directory.appendingPathComponent("reference.ti3"))
+        let fit = try MonitorCorrelation(reference: baseline, colorimeter: target)
+        let spot = try NativeCorrelationChart.compareWhite(chart: colorimeterReadings, spot: whiteVerification, using: fit)
+        _ = try writeWhiteReport(correctedCheck: spot)
+        guard spot.agrees else {
+            throw ArgumentError.invalid(String(format: "The fitted colorimeter white differs from the independent spectrometer reading (Δu′v′ %.5f). Check meter placement and repeat the capture.", spot.chromaticityDifference))
+        }
+        let validation = try NativeCorrelationChart.validate(reference: referenceReadings, colorimeter: colorimeterReadings, using: fit)
+        let technology = ["l": "LCD", "o": "OLED", "c": "CRT", "m": "Plasma"][settings.technology] ?? ""
+        let matrix = try fit.ccmx(name: settings.name, display: displayName, technology: technology, refresh: "n",
+                                  reference: baseline, colorimeter: target)
+        _ = try CorrectionDocument(text: matrix)
+        let matrixURL = directory.appendingPathComponent(filename)
+        let validationURL = directory.appendingPathComponent("holdout-validation.csv")
+        try validation.csv.write(to: validationURL, atomically: true, encoding: .utf8)
+        try matrix.write(to: matrixURL, atomically: true, encoding: .utf8)
+        return (fit, validation.white, spot, matrixURL, validationURL)
+    }
+
+    private func writeWhiteReport(correctedCheck: NativeCorrelationChart.WhiteComparison? = nil) throws -> WhiteReport {
+        let referenceCheck = try NativeCorrelationChart.compareWhite(chart: referenceReadings, spot: whiteVerification)
+        let report = WhiteReport(readings: whiteVerification, referenceCheck: referenceCheck, correctedCheck: correctedCheck)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(report).write(to: directory.appendingPathComponent("reference-white-check.json"), options: .atomic)
+        return report
+    }
+
+    func closeColorimeter() async { await colorimeter.close() }
+
+    func closePatch() { patch?.close(); patch = nil }
+
+    func close() async {
+        closePatch()
+        await reference.close()
+        await colorimeter.close()
+    }
+
+    private func checkDisplay() throws {
+        try Task.checkCancellation()
+        guard CGDisplayIsOnline(display) != 0 else {
+            throw ArgumentError.invalid("The selected display disconnected.")
+        }
+        try setup.validate(current: NativeCorrectionSetup.current(display: display))
+        guard NativeProfileAssignment.fingerprint(display: display) == startingProfile else {
+            throw ArgumentError.invalid("The active display profile changed. Start a fresh pair of charts in the same display setup.")
+        }
+    }
+
+    private func measureChart(progress: (Int, Int) -> Void, read: () async throws -> NativeMeterReading) async throws -> [NativeMeterReading] {
+        guard let patch else { throw ArgumentError.invalid("The native test patch closed.") }
+        let points = NativeCorrelationChart.patches
+        var readings: [NativeMeterReading] = []
+        for (index, point) in points.enumerated() {
+            try checkDisplay()
+            progress(index, points.count)
+            try await patch.settleForReading(rgb: point, delay: .milliseconds(550))
+            readings.append(try await read())
+        }
+        try checkDisplay()
+        progress(points.count, points.count)
+        return readings
+    }
+
+    private func writeChart(_ readings: [NativeMeterReading], meter: String, serial: String?, spectral: Bool, name: String) throws {
+        let text = try NativeCorrelationChart.ti3(readings: readings, meter: meter, serial: serial, display: displayName,
+                                                  displayUUID: setup.display, presetID: setup.preset, spectral: spectral)
+        try text.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
+    }
+}

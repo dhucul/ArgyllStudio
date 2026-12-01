@@ -13,20 +13,22 @@ struct NativeCalibrationView: View {
             action
         }
         Panel(title: "Display and meter", icon: "display") {
-            Picker("Display", selection: $model.directDisplayID) {
-                Text("Main display").tag(UInt32(0))
-                ForEach(NSScreen.screens, id: \.self) { screen in
-                    Text(screen.localizedName).tag(NativeDisplayPatch.id(of: screen))
+            if let display = model.installedProfileCheckDisplayName {
+                LabeledContent("Display", value: display)
+                LabeledContent("Reference meter", value: DirectInstrument.spectrometer.rawValue)
+            } else {
+                Picker("Display", selection: $model.directDisplayID) {
+                    Text("Main display").tag(UInt32(0))
+                    ForEach(NSScreen.screens, id: \.self) { screen in
+                        Text(screen.localizedName).tag(NativeDisplayPatch.id(of: screen))
+                    }
                 }
-            }
-            Picker("Meter", selection: $model.directInstrument) {
-                ForEach(DirectInstrument.allCases, id: \.self) { meter in
-                    Text(meter.rawValue).tag(meter)
+                Picker("Meter", selection: $model.directInstrument) {
+                    ForEach(DirectInstrument.allCases, id: \.self) { meter in
+                        Text(meter.rawValue).tag(meter)
+                    }
                 }
-            }
-            if model.directInstrument.isColorimeter, !model.settings.correction.isEmpty {
-                Toggle("Use \(URL(fileURLWithPath: model.settings.correction).lastPathComponent)", isOn: $model.nativeUsesColorimeterCorrection)
-                    .toggleStyle(.checkbox)
+                if model.directInstrument.isColorimeter { MeasurementCorrectionStatus(model: model) }
             }
             Text("Keep the display preset, brightness, and ambient-light settings fixed throughout the run.")
                 .font(.system(size: 12)).foregroundStyle(Palette.secondary)
@@ -157,6 +159,9 @@ struct NativeCalibrationView: View {
 
     private func results(_ report: NativeMonitorReport, folder: URL) -> some View {
         Panel(title: "Measured results", subtitle: report.displayName, icon: "checkmark.circle") {
+            if let correction = report.correction {
+                LabeledContent("CCMX applied", value: correction)
+            }
             if let unavailable = report.calibrationUnavailable {
                 Hint(text: unavailable)
             }
@@ -193,10 +198,7 @@ struct NativeCalibrationView: View {
             HStack {
                 Button("Reveal session") { model.reveal(folder) }.buttonStyle(SmallButton())
                 if let profile = model.lastProfile, profile.deletingLastPathComponent() == folder {
-                    Button(report.calibrated && report.requested?.whitePoint == .d65 && report.displayName == "Studio Display XDR"
-                           ? "Install and verify ICC" : "Install ICC for \(report.displayName)") {
-                        model.installNativeProfile(profile, report: report)
-                    }
+                    Button("Open in Profiles") { model.showProfileInLibrary(profile) }
                         .buttonStyle(PrimaryButton())
                 } else if report.calibrated {
                     Button("Apply saved curves") { model.applyNativeGamma(report: report, directory: folder, restore: false) }

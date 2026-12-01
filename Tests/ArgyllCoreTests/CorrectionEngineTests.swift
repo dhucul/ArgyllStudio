@@ -21,6 +21,7 @@ final class CorrectionEngineTests: XCTestCase {
         observer.customObserver = try ObserverFile.importFile(fixture.doubleXObserver, directory: fixture.root.appendingPathComponent("Imported observer"))
         let document = try fixture.create(fixture.settings, observer: observer)
         try assertDiagonal(document, [2, 1, 1])
+        XCTAssertEqual(document.nativeObserverCompatibility, .other)
     }
 
     func testFileModeCanSupplyMissingRefreshMetadata() throws {

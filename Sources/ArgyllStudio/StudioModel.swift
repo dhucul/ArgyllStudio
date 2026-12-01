@@ -26,6 +26,39 @@ struct ProfileFile: Identifiable {
     var size: Int
 }
 
+struct NativeCorrectionSetup: Codable {
+    let display: String
+    let preset: String
+
+    @MainActor static func current(display: UInt32) throws -> Self {
+        guard let identifier = NativeProfileAssignment.identifier(display: display) else {
+            throw ArgumentError.invalid("Could not identify the physical display for this CCMX.")
+        }
+        return Self(display: identifier, preset: try NativeColorSyncCalibration.presetIdentifier(display: display))
+    }
+
+    func validate(current: Self) throws {
+        guard display == current.display else {
+            throw ArgumentError.invalid("This CCMX is bound to a different physical display.")
+        }
+        guard preset == current.preset else {
+            throw ArgumentError.invalid("The display preset or profile changed. Restore the setup used for this CCMX or choose a correction for the current setup.")
+        }
+    }
+}
+
+@MainActor
+private final class ColorFilePickerFilter: NSObject, NSOpenSavePanelDelegate {
+    let extensions: Set<String>
+
+    init(extensions: Set<String>) { self.extensions = extensions }
+
+    func panel(_ sender: Any, shouldEnable url: URL) -> Bool {
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { return true }
+        return extensions.contains(url.pathExtension.lowercased())
+    }
+}
+
 enum DirectMeasurementStage {
     case opening, tile, calibrating, ready, reading, reviewing, stopping
 }
@@ -44,6 +77,34 @@ enum DirectInstrument: String, CaseIterable {
         case .colorimeter: return name.contains("idisplay") && !name.contains("displayplushl")
         case .displayPlusHL: return name.contains("displayplushl")
         }
+    }
+
+    func acceptsNativeCorrectionInstrument(_ correction: CorrectionDocument) -> Bool {
+        guard isColorimeter else { return false }
+        let instrument = correction.metadata["INSTRUMENT"]
+        if matchesCorrectionInstrument(instrument) || (self == .displayPlusHL && Self.isGenericArgyllColorimeter(instrument)) {
+            return true
+        }
+        guard correction.requiresDirectUSB, correction.declaredInstrumentSerial != nil,
+              let name = instrument?.lowercased().filter({ $0.isLetter || $0.isNumber }) else { return false }
+        // Both supported models share a USB identity. bindCorrection checks the exact serial before any read.
+        return ["i1displaypro", "xritei1displaypro", "displayplushl", "calibritedisplayplushl"].contains(name)
+    }
+
+    fileprivate static func isGenericArgyllColorimeter(_ description: String?) -> Bool {
+        guard let name = description?.lowercased().filter(\.isLetter) else { return false }
+        return name.contains("idisplaypro") && name.contains("colormunkidisplay")
+    }
+
+    static func correctionMeterLabel(_ description: String) -> String {
+        let name = description.lowercased().filter { $0.isLetter || $0.isNumber }
+        if name.contains("displayplushl") { return displayPlusHL.rawValue }
+        if name.contains("i1pro3plus") { return spectrometer.rawValue }
+        if name.contains("i1pro3") { return "X-Rite i1Pro 3 / i1Pro 3 Plus" }
+        if name.hasSuffix("i1display3") || isGenericArgyllColorimeter(description) {
+            return "i1Display Pro / Display Plus HL / ColorMunki Display"
+        }
+        return description
     }
 }
 
@@ -78,8 +139,15 @@ final class StudioModel: ObservableObject {
     @Published private(set) var correctionProgress = CorrectionProgress()
     @Published private(set) var correctionInstrumentChoices: [DeviceChoice] = []
     @Published private(set) var correctionSaved = false
+    @Published private var correctionAlignmentPatch: NativeDisplayPatch?
+    var correctionAlignmentVisible: Bool { correctionAlignmentPatch != nil }
     @Published private(set) var correlationResult: MonitorCorrelation?
     @Published private(set) var correlationReportURL: URL?
+    @Published private(set) var correlationChartsURL: URL?
+    @Published private(set) var correlationWhiteCheck: NativeCorrelationChart.WhiteCheck?
+    @Published private(set) var correlationSpotWhite: NativeCorrelationChart.WhiteComparison?
+    @Published private(set) var nativeCorrelationStage: NativeCorrelationStage?
+    @Published var correlationColorimeter: DirectInstrument = .colorimeter { didSet { persist() } }
     @Published var binaryPath = "/opt/homebrew/bin" { didSet { persist() } }
     @Published var outputPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/ArgyllStudio").path { didSet { persist() } }
     @Published var discovery = Discovery(help: "")
@@ -101,7 +169,6 @@ final class StudioModel: ObservableObject {
     @Published var nativeWorkflowKind: NativeMonitorWorkflowKind = .calibrateAndProfile
     @Published var nativeTone: MonitorToneCurve = .gamma22
     @Published var nativeWhitePoint: MonitorWhitePoint = .d65
-    @Published var nativeUsesColorimeterCorrection = false
     @Published private(set) var nativeMonitorReport: NativeMonitorReport?
     @Published private(set) var nativeMonitorFolder: URL?
     @Published private(set) var nativeWorkflowActive = false
@@ -109,6 +176,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var nativeInstalledProfileFolder: URL?
     @Published private var pendingNativeProfileCheck: InstalledProfileCheck?
     var checkingInstalledProfile: Bool { pendingNativeProfileCheck != nil }
+    var installedProfileCheckDisplayName: String? { pendingNativeProfileCheck?.session.displayName }
     @Published var directSpectralGrid: NativeSpectralGrid = .standard
     @Published var directPatchLevel = 100.0 {
         didSet { directPatch?.update(level: directPatchLevel / 100) }
@@ -117,6 +185,7 @@ final class StudioModel: ObservableObject {
     @Published var latestReading: WhiteReading?
     @Published var readings: [WhiteReading] = []
     @Published var profiles: [ProfileFile] = []
+    @Published var selectedProfileURL: URL?
     @Published var log = ""
     @Published var running = false
     @Published var whiteSession = false
@@ -156,11 +225,21 @@ final class StudioModel: ObservableObject {
     private var sessionFailure: String?
     private var importedProfileURLs: [URL] = []
     private var pendingCorrectionURL: URL?
+    private var pendingCorrectionObserver: String?
+    private var publishedCorrectionURL: URL?
     private var correctionSaveRequested = false
+    private var correctionMeasuring = false
+    private var correctionDisplayID: UInt32?
+    private var correctionOutputSinceInput = ""
+    private var correctionAlignmentRelease: Task<Void, Never>?
     private var correlationTask: Task<Void, Never>?
+    private var nativeCorrelationCapture: NativeCorrelationCapture?
+    private var nativeCorrelationTask: Task<Void, Never>?
     private let directMeter = NativeI1Pro3Plus()
     private let directColorimeter = NativeI1DisplayPro()
     private var directColorimeterSerial: String?
+    private var directCorrection: (url: URL, document: CorrectionDocument)?
+    private var directCorrectionSetup: NativeCorrectionSetup?
     private var directTask: Task<Void, Never>?
     private var directPatch: NativeDisplayPatch?
     private var directReadings: [DirectReading] = []
@@ -186,6 +265,8 @@ final class StudioModel: ObservableObject {
         let meter: String
         let meterSerial: String?
         let measurement: NativeMeterReading
+        let uncorrectedMeasurement: NativeMeterReading?
+        let correctionPath: String?
     }
 
     init(defaults: any StudioPreferences = UserDefaults.standard,
@@ -193,7 +274,13 @@ final class StudioModel: ObservableObject {
         self.defaults = defaults
         self.i1Pro3Connections = i1Pro3Connections
         if let data = defaults.data(forKey: "calibrationSettings"), let saved = try? JSONDecoder().decode(CalibrationSettings.self, from: data) { settings = saved }
-        if let data = defaults.data(forKey: "correctionSettings"), let saved = try? JSONDecoder().decode(CorrectionSettings.self, from: data) { correctionSettings = saved }
+        if let data = defaults.data(forKey: "correctionSettings"), var saved = try? JSONDecoder().decode(CorrectionSettings.self, from: data) {
+            if saved.kind == .ccss && saved.source == .direct { saved.source = .instrument }
+            correctionSettings = saved
+        }
+        if let raw = defaults.string(forKey: "correlationColorimeter"), let meter = DirectInstrument(rawValue: raw), meter.isColorimeter {
+            correlationColorimeter = meter
+        }
         settings.observer = CIEObserver.commandValue(settings.observer)
         let savedBinaryPath = defaults.string(forKey: "binaryPath") ?? ""
         binaryPath = ToolLocator.directory(preferred: savedBinaryPath)?.path ?? (savedBinaryPath.isEmpty ? "/opt/homebrew/bin" : savedBinaryPath)
@@ -213,6 +300,7 @@ final class StudioModel: ObservableObject {
         guard ready else { return }
         defaults.set(try? JSONEncoder().encode(settings), forKey: "calibrationSettings")
         defaults.set(try? JSONEncoder().encode(correctionSettings), forKey: "correctionSettings")
+        defaults.set(correlationColorimeter.rawValue, forKey: "correlationColorimeter")
         defaults.set(binaryPath, forKey: "binaryPath")
         defaults.set(outputPath, forKey: "outputPath")
     }
@@ -222,9 +310,9 @@ final class StudioModel: ObservableObject {
     var hasInstrument: Bool { discovery.instruments.contains { $0.id == settings.instrument && !$0.name.contains("/dev/cu.") } }
     var binURL: URL { URL(fileURLWithPath: binaryPath, isDirectory: true) }
     var outputURL: URL { URL(fileURLWithPath: outputPath, isDirectory: true) }
-    var plannedCommands: [Command] { (try? settings.plan(base: "monitor")) ?? [] }
+    var plannedCommands: [Command] { (try? legacyCalibrationPlan()) ?? [] }
     var calibrationPreviewError: String? {
-        do { _ = try settings.plan(base: "monitor"); return nil } catch { return error.localizedDescription }
+        do { _ = try legacyCalibrationPlan(); return nil } catch { return error.localizedDescription }
     }
     var measurementCommand: Command? { measurementMode == .direct ? nil : try? buildMeasurementCommand() }
     var measurementPreviewError: String? {
@@ -234,10 +322,11 @@ final class StudioModel: ObservableObject {
     var isSpotMeasurement: Bool { measurementMode == .spot }
     var takingSpotReadings: Bool { whiteSession && activeMeasurementMode == .spot }
     var usesNativeToolsOnCurrentPage: Bool {
-        if directStage != nil { return true }
+        if directStage != nil || nativeCorrelationStage != nil { return true }
         if whiteSession { return false }
         switch page {
-        case .calibration, .profiles, .settings: return useNativeCalibration
+        case .calibration, .settings: return useNativeCalibration
+        case .profiles: return useNativeCalibration || selectedProfileMeasuredDisplay != nil
         case .measure: return measurementMode == .direct
         case .corrections: return usesNativeCorrelation
         case .advanced: return false
@@ -268,8 +357,9 @@ final class StudioModel: ObservableObject {
             && measurementPreviewError == nil
     }
     var usesNativeCorrelation: Bool {
-        correctionSettings.kind == .ccmx && correctionSettings.source == .files
-            && CIEObserver.commandValue(settings.observer) == "1931_2"
+        guard correctionSettings.kind == .ccmx else { return false }
+        if correctionSettings.source == .direct { return true }
+        return correctionSettings.source == .files && CIEObserver.commandValue(settings.observer) == "1931_2"
             && correctionSettings.extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     var correctionCommand: Command? { usesNativeCorrelation ? nil : try? buildCorrectionCommand() }
@@ -286,7 +376,7 @@ final class StudioModel: ObservableObject {
     }
 
     private func validateNativeCorrelation() throws {
-        try correctionSettings.validateFileInputs()
+        if correctionSettings.source == .files { try correctionSettings.validateFileInputs() }
         _ = try correctionSettings.outputName()
         guard !correctionSettings.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ArgumentError.invalid("Enter a description for the matrix.")
@@ -295,12 +385,21 @@ final class StudioModel: ObservableObject {
 
     private func buildCorrectionCommand() throws -> Command {
         var draft = correctionSettings
-        if draft.displayName.isEmpty { draft.displayName = displayName }
+        if draft.displayName.isEmpty {
+            let id = NativeDisplayPatch.correctionDisplayID(number: settings.display)
+            draft.displayName = draft.source == .instrument
+                ? NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == id })?.localizedName ?? displayName
+                : displayName
+        }
         return try draft.command(display: settings.display, instrument: settings.instrument, observer: settings)
     }
 
     func startCorrection() {
         guard canStartCorrection else { return }
+        if correctionSettings.source == .direct {
+            startNativeCorrelationCapture()
+            return
+        }
         if usesNativeCorrelation {
             startNativeCorrelation()
             return
@@ -312,8 +411,154 @@ final class StudioModel: ObservableObject {
             try JSONEncoder().encode(correctionSettings).write(to: directory.appendingPathComponent("correction-settings.json"))
             try JSONEncoder().encode(settings).write(to: directory.appendingPathComponent("settings.json"))
             try command.preview.write(to: directory.appendingPathComponent("commands.txt"), atomically: true, encoding: .utf8)
+            correctionDisplayID = correctionSettings.source == .instrument
+                ? NativeDisplayPatch.correctionDisplayID(number: settings.display) : nil
+            let observer = CIEObserver(rawValue: CIEObserver.commandValue(settings.observer))
+            pendingCorrectionObserver = correctionSettings.kind == .ccmx ? observer?.rawValue ?? "custom" : nil
             run([command], directory: directory, correctionOutput: directory.appendingPathComponent(try correctionSettings.outputName()))
+            if !running { pendingCorrectionObserver = nil }
         } catch { self.error = error.localizedDescription }
+    }
+
+    private func startNativeCorrelationCapture() {
+        do {
+            let screen = try selectedNativeDisplay()
+            let directory = try newSession(kind: "Direct USB correction", root: measurementChartsDirectory, name: screen.localizedName)
+            let capture = try NativeCorrelationCapture(screen: screen, directory: directory, colorimeterName: correlationColorimeter.rawValue,
+                                                       settings: correctionSettings, reference: directMeter, colorimeter: directColorimeter)
+            resetCorrectionProgress()
+            pendingCorrectionObserver = nil
+            correlationResult = nil; correlationReportURL = nil; correlationWhiteCheck = nil; correlationSpotWhite = nil
+            correlationChartsURL = directory
+            nativeCorrelationCapture = capture
+            running = true; cancelled = false; sessionFailure = nil
+            currentDirectory = directory; currentTitle = "Connect the i1Pro3 Plus"
+            status = "Running"; error = nil; notice = nil; log = ""; patchProgress = nil
+            stageIndex = 0; stageCount = 0
+            let logURL = directory.appendingPathComponent("correlation.log")
+            sessionLogURL = logURL
+            if FileManager.default.createFile(atPath: logURL.path, contents: nil) {
+                logHandle = try? FileHandle(forWritingTo: logURL)
+            }
+            awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
+                                                               reason: "Capture paired monitor charts")
+            nativeCorrelationStage = .opening
+            runNativeCorrelationCapture {
+                try await capture.connectReference()
+                try Task.checkCancellation()
+                self.currentTitle = "Place the i1Pro3 Plus on its calibration tile"
+                self.nativeCorrelationStage = .tile
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func calibrateNativeCorrelationMeter() {
+        let verifying = nativeCorrelationStage == .verificationTile
+        guard nativeCorrelationStage == .tile || verifying, let capture = nativeCorrelationCapture else { return }
+        nativeCorrelationStage = .calibrating
+        currentTitle = "Calibrate the i1Pro3 Plus"
+        runNativeCorrelationCapture {
+            if verifying { try await capture.connectReference() }
+            let report = try await capture.calibrateReference()
+            self.appendLog(report.summary + "\n")
+            self.currentTitle = "Center the i1Pro3 Plus on the white patch"
+            self.nativeCorrelationStage = verifying ? .verificationReady : .referenceReady
+        }
+    }
+
+    func measureNativeCorrelationReference() {
+        guard nativeCorrelationStage == .referenceReady, let capture = nativeCorrelationCapture else { return }
+        nativeCorrelationStage = .readingReference
+        runNativeCorrelationCapture {
+            try await capture.measureReference { self.updateNativeCorrelationProgress("Reference", completed: $0, total: $1) }
+            self.appendLog("Saved reference.ti3.\n")
+            self.patchProgress = nil
+            self.currentTitle = "Reference chart saved. Return the i1Pro3 Plus to its tile for the white check."
+            self.nativeCorrelationStage = .verificationTile
+        }
+    }
+
+    func verifyNativeCorrelationReferenceWhite() {
+        guard nativeCorrelationStage == .verificationReady, let capture = nativeCorrelationCapture else { return }
+        nativeCorrelationStage = .readingVerification
+        currentTitle = "Measure three independent white readings"
+        runNativeCorrelationCapture {
+            let check = try await capture.verifyReferenceWhite()
+            self.appendLog(String(format: "Chart and independent reference white agree (Δu′v′ %.5f).\n", check.chromaticityDifference))
+            self.currentTitle = "Reference white verified. Remove the i1Pro3 Plus."
+            self.nativeCorrelationStage = .betweenMeters
+        }
+    }
+
+    func showNativeCorrelationColorimeterPatch() {
+        guard nativeCorrelationStage == .betweenMeters, let capture = nativeCorrelationCapture else { return }
+        do {
+            try capture.showAlignment()
+            currentTitle = "Move the \(capture.colorimeterName) to the same center mark"
+            nativeCorrelationStage = .colorimeterReady
+        } catch {
+            nativeCorrelationStage = .stopping
+            Task { await finishNativeCorrelationCapture(error: error.localizedDescription) }
+        }
+    }
+
+    func measureNativeCorrelationColorimeter() {
+        guard nativeCorrelationStage == .colorimeterReady, let capture = nativeCorrelationCapture else { return }
+        nativeCorrelationStage = .readingColorimeter
+        error = nil
+        runNativeCorrelationCapture {
+            do {
+                try await capture.measureColorimeter { self.updateNativeCorrelationProgress("Colorimeter", completed: $0, total: $1) }
+            } catch {
+                await capture.closeColorimeter()
+                try Task.checkCancellation()
+                try capture.showAlignment()
+                self.error = error.localizedDescription
+                self.patchProgress = nil
+                self.currentTitle = "Check the colorimeter and retry its chart"
+                self.nativeCorrelationStage = .colorimeterReady
+                return
+            }
+            self.appendLog("Saved colorimeter.ti3.\n")
+            self.nativeCorrelationStage = .fitting
+            self.currentTitle = "Fit and validate the CCMX"
+            self.patchProgress = nil
+            let result = try capture.fit()
+            self.correlationResult = result.fit
+            self.correlationWhiteCheck = result.white
+            self.correlationSpotWhite = result.spot
+            self.appendLog(String(format: "Corrected colorimeter white agrees with the independent reference (Δu′v′ %.5f).\n",
+                                  result.spot.chromaticityDifference))
+            self.correlationReportURL = result.validation
+            self.pendingCorrectionURL = result.matrix
+            await self.finishNativeCorrelationCapture()
+        }
+    }
+
+    private func updateNativeCorrelationProgress(_ meter: String, completed: Int, total: Int) {
+        currentTitle = "\(meter) patches · \(min(completed + 1, total)) of \(total)"
+        patchProgress = Double(completed) / Double(total)
+    }
+
+    private func runNativeCorrelationCapture(_ operation: @escaping @MainActor () async throws -> Void) {
+        nativeCorrelationTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.nativeCorrelationTask = nil }
+            do { try await operation() }
+            catch { await self.finishNativeCorrelationCapture(error: self.cancelled ? nil : error.localizedDescription) }
+        }
+    }
+
+    private func finishNativeCorrelationCapture(error message: String? = nil) async {
+        await nativeCorrelationCapture?.close()
+        nativeCorrelationCapture = nil
+        nativeCorrelationStage = nil
+        patchProgress = nil
+        if let message {
+            error = message
+            appendLog("Native correlation stopped. \(message)\n")
+        }
+        finish(success: message == nil && !cancelled)
     }
 
     private func startNativeCorrelation() {
@@ -327,7 +572,8 @@ final class StudioModel: ObservableObject {
             let report = directory.appendingPathComponent("near-black-validation.csv")
             let technology = ["l": "LCD", "o": "OLED", "c": "CRT", "m": "Plasma"][draft.technology] ?? ""
             resetCorrectionProgress()
-            correlationResult = nil; correlationReportURL = nil
+            pendingCorrectionObserver = nil
+            correlationResult = nil; correlationReportURL = nil; correlationWhiteCheck = nil; correlationSpotWhite = nil; correlationChartsURL = nil
             running = true; cancelled = false; sessionFailure = nil
             currentDirectory = directory; currentTitle = "Fit monitor correction"
             status = "Running"; error = nil; notice = nil; log = ""
@@ -383,6 +629,50 @@ final class StudioModel: ObservableObject {
         correctionMenuReady = false; correctionCanSave = false
         correctionProgress = CorrectionProgress(); correctionInstrumentChoices = []
         correctionSaved = false; correctionSaveRequested = false
+        correctionMeasuring = false
+        publishedCorrectionURL = nil
+    }
+
+    private var correctionApplication: NSRunningApplication? {
+        guard let pid = runner.processIdentifier else { return nil }
+        return NSRunningApplication(processIdentifier: pid)
+    }
+
+    private func revealCorrectionMenu() {
+        correctionMeasuring = false
+        // Argyll's borderless window can cover Studio even after Argyll returns to the terminal menu.
+        correctionApplication?.hide()
+        showConsole = true
+        if let window = NSApp?.mainWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func updateCorrectionAlignment() {
+        guard let display = correctionDisplayID, !cancelled, correctionAlignmentRelease == nil else { return }
+        if !CorrectionMenu.awaitsScreenPlacement(in: String(correctionOutputSinceInput.suffix(500))) {
+            if let patch = correctionAlignmentPatch {
+                patch.close()
+                correctionAlignmentPatch = nil
+            }
+            return
+        }
+        guard correctionAlignmentPatch == nil,
+              let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else { return }
+        // Argyll places its positioning window at screen-saver level.
+        let level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        correctionAlignmentPatch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, windowLevel: level)
+    }
+
+    private func clearCorrectionAlignment() {
+        correctionAlignmentRelease?.cancel()
+        correctionAlignmentRelease = nil
+        if let patch = correctionAlignmentPatch {
+            patch.close()
+            correctionAlignmentPatch = nil
+        }
+        correctionOutputSinceInput = ""
     }
 
     var correctionNextInstruction: String {
@@ -404,7 +694,48 @@ final class StudioModel: ObservableObject {
     }
 
     var visibleSavedCorrectionURL: URL? {
-        correctionSession && !correctionSaved ? nil : savedCorrectionURL
+        (correctionSession || nativeCorrelationStage != nil) && !correctionSaved ? nil : savedCorrectionURL
+    }
+
+    var correctionsDirectory: URL { outputURL.appendingPathComponent("Corrections", isDirectory: true) }
+    var measurementChartsDirectory: URL { correctionsDirectory.appendingPathComponent("Measurement Charts", isDirectory: true) }
+
+    private func publishCorrection(_ source: URL) throws -> URL {
+        let document = try CorrectionDocument(url: source)
+        if document.kind == .ccmx, let observer = pendingCorrectionObserver, document.metadata["OBSERVER"] != observer {
+            guard document.metadata["OBSERVER"] == nil, let end = document.text.firstIndex(where: \.isNewline) else {
+                throw ArgumentError.invalid("The CCMX observer does not match the selected correction observer.")
+            }
+            let insertion = document.text.index(after: end)
+            var text = document.text
+            let declaration = document.text.contains("KEYWORD \"OBSERVER\"") ? "" : "KEYWORD \"OBSERVER\"\n"
+            text.insert(contentsOf: declaration + "OBSERVER \"\(observer)\"\n", at: insertion)
+            _ = try CorrectionDocument(text: text)
+            try text.write(to: source, atomically: true, encoding: .utf8)
+        }
+        do {
+            let data = try Data(contentsOf: source)
+            if let publishedCorrectionURL, (try? Data(contentsOf: publishedCorrectionURL)) == data {
+                return publishedCorrectionURL
+            }
+            try FileManager.default.createDirectory(at: correctionsDirectory, withIntermediateDirectories: true)
+            let stem = source.deletingPathExtension().lastPathComponent
+            for index in 1...10_000 {
+                let name = index == 1 ? stem : "\(stem)-\(index)"
+                let destination = correctionsDirectory.appendingPathComponent(name).appendingPathExtension(source.pathExtension)
+                do {
+                    try FileManager.default.copyItem(at: source, to: destination)
+                    publishedCorrectionURL = destination
+                    return destination
+                } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                    continue
+                }
+            }
+            throw ArgumentError.invalid("No unused correction filename was available.")
+        } catch {
+            appendLog("\n[Could not copy correction to Corrections: \(error.localizedDescription)]\n")
+            return source
+        }
     }
 
     private func validatedCorrectionURL(_ path: String?) -> URL? {
@@ -479,9 +810,8 @@ final class StudioModel: ObservableObject {
     func startCalibration() {
         guard canStart else { return }
         do {
-            try settings.validate()
+            let plan = try legacyCalibrationPlan()
             let directory = try newSession(kind: "Calibration")
-            let plan = try settings.plan(base: "monitor")
             try JSONEncoder().encode(settings).write(to: directory.appendingPathComponent("settings.json"))
             try plan.map(\.preview).joined(separator: "\n").write(to: directory.appendingPathComponent("commands.txt"), atomically: true, encoding: .utf8)
             lastProfile = nil
@@ -491,6 +821,11 @@ final class StudioModel: ObservableObject {
 
     var canStartNativeCalibration: Bool {
         !running && !detecting && !runner.isRunning && !patchRunner.isRunning
+    }
+
+    var nativeCorrectionURL: URL? {
+        guard directInstrument.isColorimeter, !settings.correction.isEmpty else { return nil }
+        return URL(fileURLWithPath: settings.correction)
     }
 
     func startNativeCalibration() {
@@ -504,10 +839,7 @@ final class StudioModel: ObservableObject {
             return
         }
         let target = nativeWorkflowKind.includesCalibration ? MonitorCalibrationTarget(luminance: y, whitePoint: nativeWhitePoint, tone: nativeTone) : nil
-        let correction = nativeUsesColorimeterCorrection && directInstrument.isColorimeter && !settings.correction.isEmpty
-            ? URL(fileURLWithPath: settings.correction) : nil
-        startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target, buildProfile: nativeWorkflowKind.includesProfile,
-                                                               correction: correction))
+        startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target, buildProfile: nativeWorkflowKind.includesProfile))
     }
 
     func startWhiteMeasurement() {
@@ -527,7 +859,7 @@ final class StudioModel: ObservableObject {
             return
         }
         do {
-            let command = try settings.whiteMeasurement(extra: whiteExtra)
+            let command = try buildMeasurementCommand()
             let directory = try newSession(kind: "White point")
             latestReading = nil; whiteResultCount = 0; whiteRecordID = nil
             whiteReadoutNotice = SpotreadReadoutPolicy(arguments: command.arguments).notice
@@ -550,7 +882,24 @@ final class StudioModel: ObservableObject {
 
     private func startDirectMeasurement(options: NativeMonitorOptions? = nil) {
         do {
+            let correction = try nativeCorrectionURL.map { url in
+                let document: CorrectionDocument
+                do { document = try CorrectionDocument(url: url) }
+                catch { throw ArgumentError.invalid("Could not read the selected correction \(url.lastPathComponent). Choose it again or clear it.") }
+                guard url.pathExtension.lowercased() == "ccmx", document.kind == .ccmx else {
+                    throw ArgumentError.invalid("Direct USB colorimeter measurements require a .ccmx correction.")
+                }
+                guard document.nativeObserverCompatibility != .other else {
+                    throw ArgumentError.invalid("Direct USB requires a CCMX made with the CIE 1931 2° observer.")
+                }
+                guard document.metadata["DISPLAY_TYPE_BASE_ID"] == "1", document.metadata["DISPLAY_TYPE_REFRESH"] != "YES",
+                      directInstrument.acceptsNativeCorrectionInstrument(document) else {
+                    throw ArgumentError.invalid("Choose a CCMX for the \(directInstrument.rawValue)’s non-refresh base mode (1).")
+                }
+                return (url: url, document: document)
+            }
             let directory = try newSession(kind: options == nil ? "Direct USB" : "Native monitor calibration")
+            directCorrection = correction
             nativeOptions = options
             nativeWorkflowActive = options != nil
             if options != nil {
@@ -606,7 +955,9 @@ final class StudioModel: ObservableObject {
                     return
                 }
             } else {
-                try await self.directMeter.calibrate()
+                let report = try await self.directMeter.calibrate()
+                try Task.checkCancellation()
+                self.appendLog(report.summary + "\n")
             }
             try Task.checkCancellation()
             self.appendLog("Dark and wavelength calibration complete.\n")
@@ -628,33 +979,23 @@ final class StudioModel: ObservableObject {
 
         let screen = try selectedNativeDisplay()
         directDisplayID = NativeDisplayPatch.id(of: screen)
-        if let options = nativeOptions {
-            let matrix: [[Double]]?
-            if let correction = options.correction {
-                let document = try CorrectionDocument(url: correction)
-                guard let coefficients = document.matrix, document.metadata["DISPLAY_TYPE_BASE_ID"] == "1",
-                      document.metadata["DISPLAY_TYPE_REFRESH"] != "YES",
-                      directInstrument.matchesCorrectionInstrument(document.metadata["INSTRUMENT"]),
-                      document.metadata["DISPLAY"]?.localizedCaseInsensitiveContains(screen.localizedName) == true else {
-                    throw ArgumentError.invalid("Use a CCMX for this display and the \(directInstrument.rawValue)’s non-refresh base mode (1).")
-                }
-                try bindCorrection(document)
-                matrix = coefficients
-            } else {
-                matrix = nil
+        if let correction = directCorrection {
+            let label = correction.document.metadata["DISPLAY"] ?? ""
+            let legacyManualLabel = TextMatch.first(#"^(Display \d+ · manual selection)$"#, in: label) != nil
+            guard correction.document.metadata["DISPLAY_UUID"] != nil || legacyManualLabel
+                    || label.localizedCaseInsensitiveContains(screen.localizedName) else {
+                throw ArgumentError.invalid("Choose a CCMX measured on \(screen.localizedName).")
             }
+            directCorrectionSetup = try bindCorrection(correction.document, screen: screen)
+            appendLog("CCMX active: \(correction.url.path)\n")
+        }
+        if nativeOptions != nil {
             let meter = directInstrument
             let workflow = try NativeMonitorWorkflow(screen: screen, meter: meter.rawValue,
-                                                     correction: options.correction?.lastPathComponent,
-                                                     lowLightLimit: meter == .spectrometer || matrix != nil ? 0.2 : 0) { [unowned self] in
-                let sample = try await self.readDirectMeter()
-                let xyz = SIMD3(sample.x, sample.y, sample.z)
-                guard let matrix else { return xyz }
-                return SIMD3(
-                    xyz.x * matrix[0][0] + xyz.y * matrix[0][1] + xyz.z * matrix[0][2],
-                    xyz.x * matrix[1][0] + xyz.y * matrix[1][1] + xyz.z * matrix[1][2],
-                    xyz.x * matrix[2][0] + xyz.y * matrix[2][1] + xyz.z * matrix[2][2]
-                )
+                                                     correction: directCorrection?.url.lastPathComponent,
+                                                     lowLightLimit: meter == .spectrometer || directCorrection != nil ? 0.2 : 0) { [unowned self] in
+                let (reading, _) = try await self.readDirectMeter()
+                return SIMD3(reading.x, reading.y, reading.z)
             }
             nativeWorkflow = workflow
             directPatch = workflow.patch
@@ -666,22 +1007,35 @@ final class StudioModel: ObservableObject {
         directStage = .ready
     }
 
-    private func bindCorrection(_ document: CorrectionDocument) throws {
+    private func bindCorrection(_ document: CorrectionDocument, screen: NSScreen) throws -> NativeCorrectionSetup {
         guard let serial = directColorimeterSerial else {
             throw ArgumentError.invalid("The connected colorimeter did not report a serial number. Take uncorrected readings or use a meter that can identify itself.")
         }
         let fingerprint = SHA256.hash(data: Data(document.text.utf8)).map { String(format: "%02x", $0) }.joined()
-        let key = "nativeCorrectionSerial." + fingerprint
-        let declared = document.metadata["INSTRUMENT_SERIAL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let expected = declared.flatMap({ $0.isEmpty ? nil : $0 }) ?? defaults.string(forKey: key) {
-            guard expected == serial else {
-                throw ArgumentError.invalid("This correction belongs to colorimeter \(expected). The connected meter is \(serial).")
-            }
-            return
+        let serialKey = "nativeCorrectionSerial." + fingerprint
+        let displayKey = "nativeCorrectionDisplay." + fingerprint
+        let setupKey = "nativeCorrectionSetup." + fingerprint
+        let current = try NativeCorrectionSetup.current(display: NativeDisplayPatch.id(of: screen))
+        let capturedDisplay = document.metadata["DISPLAY_UUID"]
+        let capturedPreset = document.metadata["DISPLAY_PRESET_ID"]
+        try NativeCorrectionSetup(display: capturedDisplay ?? current.display, preset: capturedPreset ?? current.preset).validate(current: current)
+        let saved = defaults.data(forKey: setupKey).flatMap { try? JSONDecoder().decode(NativeCorrectionSetup.self, from: $0) }
+        if let saved {
+            try saved.validate(current: current)
+        } else if let legacyDisplay = defaults.string(forKey: displayKey), legacyDisplay != current.display {
+            throw ArgumentError.invalid("This CCMX is bound to a different physical display.")
         }
+        let expected = document.declaredInstrumentSerial ?? defaults.string(forKey: serialKey)
+        if let expected, expected != serial {
+            throw ArgumentError.invalid("This correction belongs to colorimeter \(expected). The connected meter is \(serial).")
+        }
+        let completeSetup = capturedDisplay != nil && capturedPreset != nil && document.nativeObserverCompatibility == .standard
+        guard expected == nil || (saved == nil && !completeSetup) else { return current }
         let alert = NSAlert()
-        alert.messageText = "Bind this correction to colorimeter \(serial)?"
-        alert.informativeText = "Use this correction only if it was measured with this physical \(directInstrument.rawValue) on this display. This file has no meter serial number."
+        alert.messageText = "Confirm the CCMX measurement setup"
+        let setup = "Confirm that this correction was measured on this \(screen.localizedName) with the current preset and this \(directInstrument.rawValue) (serial \(serial))."
+        alert.informativeText = document.nativeObserverCompatibility == .unspecified
+            ? setup + " This file has no observer tag. Confirm it was made with CIE 1931 2°." : setup
         alert.addButton(withTitle: "Bind and use correction")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else {
@@ -689,7 +1043,10 @@ final class StudioModel: ObservableObject {
             throw CancellationError()
         }
         try Task.checkCancellation()
-        defaults.set(serial, forKey: key)
+        try current.validate(current: NativeCorrectionSetup.current(display: NativeDisplayPatch.id(of: screen)))
+        defaults.set(try JSONEncoder().encode(current), forKey: setupKey)
+        defaults.set(serial, forKey: serialKey)
+        return current
     }
 
     func takeDirectReading() {
@@ -703,11 +1060,14 @@ final class StudioModel: ObservableObject {
                 throw ArgumentError.invalid("The selected display is disconnected.")
             }
             try await patch.settleForReading()
-            let reading = try await self.readDirectMeter(grid: grid)
+            let (reading, raw) = try await self.readDirectMeter(grid: grid)
             try Task.checkCancellation()
-            let record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue)
+            let correction = self.directCorrection
+            var record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue)
+            record.correctionPath = correction?.url.path ?? ""
             let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue,
-                                       meterSerial: self.directColorimeterSerial, measurement: reading)
+                                       meterSerial: self.directColorimeterSerial, measurement: reading,
+                                       uncorrectedMeasurement: raw, correctionPath: correction?.url.path)
             let samples = self.directReadings + [sample]
             try JSONEncoder().encode(samples).write(to: directory.appendingPathComponent("spectra.json"), options: .atomic)
             self.directReadings = samples
@@ -746,9 +1106,16 @@ final class StudioModel: ObservableObject {
         directStage = .reviewing
     }
 
-    private func readDirectMeter(grid: NativeSpectralGrid = .standard) async throws -> NativeMeterReading {
-        if directInstrument == .spectrometer { return try await directMeter.measure(grid: grid) }
-        return try await directColorimeter.measure()
+    private func readDirectMeter(grid: NativeSpectralGrid = .standard) async throws -> (reading: NativeMeterReading, raw: NativeMeterReading?) {
+        if directInstrument == .spectrometer { return (try await directMeter.measure(grid: grid), nil) }
+        guard let correction = directCorrection else { return (try await directColorimeter.measure(), nil) }
+        guard let setup = directCorrectionSetup else {
+            throw ArgumentError.invalid("The CCMX has no confirmed display setup.")
+        }
+        try setup.validate(current: NativeCorrectionSetup.current(display: directDisplayID))
+        let raw = try await directColorimeter.measure()
+        try setup.validate(current: NativeCorrectionSetup.current(display: directDisplayID))
+        return (try correction.document.correctedReading(raw), raw)
     }
 
     func measureNativeChart() {
@@ -814,12 +1181,16 @@ final class StudioModel: ObservableObject {
     }
 
     private func endDirectMeasurement(error message: String? = nil) async {
+        let returnToProfiles = checkingInstalledProfile && !useNativeCalibration
         directPatch?.close(); directPatch = nil
         await directMeter.close()
         await directColorimeter.close()
         directColorimeterSerial = nil
+        directCorrection = nil
+        directCorrectionSetup = nil
         nativeOptions = nil; nativeWorkflow = nil; nativeWorkflowActive = false
         pendingNativeProfileCheck = nil; directStage = nil
+        if returnToProfiles { page = .profiles }
         if let message { error = message }
         finish(success: message == nil)
     }
@@ -911,8 +1282,21 @@ final class StudioModel: ObservableObject {
     }
 
     private func buildMeasurementCommand() throws -> Command {
+        try validateLegacyMeasurementCorrection()
         if measurementMode == .spot { return try settings.whiteMeasurement(extra: whiteExtra) }
         return try settings.report(raw: measurementMode == .native, extra: reportExtra)
+    }
+
+    private func legacyCalibrationPlan() throws -> [Command] {
+        try validateLegacyMeasurementCorrection()
+        return try settings.plan(base: "monitor")
+    }
+
+    private func validateLegacyMeasurementCorrection() throws {
+        guard !settings.correction.isEmpty,
+              let document = try? CorrectionDocument(url: URL(fileURLWithPath: settings.correction)),
+              document.requiresDirectUSB else { return }
+        throw ArgumentError.invalid("This CCMX requires Direct USB. Switch to Direct USB or clear the correction to measure with ArgyllCMS.")
     }
 
     func runExpert() {
@@ -929,13 +1313,11 @@ final class StudioModel: ObservableObject {
     }
 
     func runProfile(_ url: URL, action: String) {
-        if useNativeCalibration {
-            guard !running, !detecting else { return }
-            let reportURL = url.deletingLastPathComponent().appendingPathComponent("monitor-report.json")
-            let report = url.lastPathComponent == "monitor.icc"
-                ? (try? JSONDecoder().decode(NativeMonitorReport.self, from: Data(contentsOf: reportURL))) : nil
-            if action == "install" { installNativeProfile(url, report: report); return }
-            do {
+        guard !running, !detecting else { return }
+        do {
+            let report = try nativeProfileReport(for: url)
+            if report != nil || useNativeCalibration {
+                if action == "install" { installNativeProfile(url, report: report); return }
                 let display: UInt32
                 if let report { display = try NativeProfileAssignment.display(for: report.displayUUID) }
                 else { display = try NativeDisplayPatch.id(of: selectedNativeDisplay()) }
@@ -947,16 +1329,38 @@ final class StudioModel: ObservableObject {
                     try NativeProfileAssignment.loadCurves(from: url, display: display)
                     notice = "ICC calibration curves loaded"
                 }
-            } catch { self.error = error.localizedDescription }
-            return
+                return
+            }
+            let args: [String]
+            switch action {
+            case "install": args = ["-v", "-d\(settings.display)", "-Su", "-I", url.path]
+            case "verify": args = ["-v", "-d\(settings.display)", "-V", url.path]
+            default: args = ["-v", "-d\(settings.display)", url.path]
+            }
+            run([Command(.dispwin, args, title: action == "install" ? "Install profile for current user" : action == "verify" ? "Verify loaded calibration curves" : "Load calibration curves")], directory: url.deletingLastPathComponent())
+        } catch { self.error = error.localizedDescription }
+    }
+
+    var selectedProfileMeasuredDisplay: String? {
+        guard let selectedProfileURL else { return nil }
+        return (try? nativeProfileReport(for: selectedProfileURL))?.displayName
+    }
+
+    func showProfileInLibrary(_ url: URL) {
+        selectedProfileURL = url.standardizedFileURL
+        page = .profiles
+    }
+
+    private func nativeProfileReport(for url: URL) throws -> NativeMonitorReport? {
+        guard url.lastPathComponent == "monitor.icc" else { return nil }
+        let reportURL = url.deletingLastPathComponent().appendingPathComponent("monitor-report.json")
+        do {
+            return try JSONDecoder().decode(NativeMonitorReport.self, from: Data(contentsOf: reportURL))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        } catch {
+            throw ArgumentError.invalid("Could not read the ICC’s session report. Restore monitor-report.json to use the measured display and verification settings.")
         }
-        let args: [String]
-        switch action {
-        case "install": args = ["-v", "-d\(settings.display)", "-Su", "-I", url.path]
-        case "verify": args = ["-v", "-d\(settings.display)", "-V", url.path]
-        default: args = ["-v", "-d\(settings.display)", url.path]
-        }
-        run([Command(.dispwin, args, title: action == "install" ? "Install profile for current user" : action == "verify" ? "Verify loaded calibration curves" : "Load calibration curves")], directory: url.deletingLastPathComponent())
     }
 
     func restoreInstalled() {
@@ -1080,22 +1484,30 @@ final class StudioModel: ObservableObject {
         }
         commandOutput += text
         let wasWaiting = waitingForInput
-        waitingForInput = OutputParser.awaitingInput(in: String(commandOutput.suffix(2000)))
-        correctionMenuReady = correctionSession && CorrectionMenu.isReady(in: String(commandOutput.suffix(4000)))
-        correctionCanSave = correctionSession && CorrectionMenu.canSave(in: String(commandOutput.suffix(4000)))
         if correctionSession {
+            correctionOutputSinceInput = String((correctionOutputSinceInput + text).suffix(4000))
+            correctionMenuReady = !cancelled && CorrectionMenu.isReady(in: correctionOutputSinceInput)
+            correctionCanSave = correctionMenuReady && CorrectionMenu.canSave(in: correctionOutputSinceInput)
             correctionProgress = CorrectionProgress(output: commandOutput)
             correctionInstrumentChoices = correctionProgress.instrumentChoices
+            updateCorrectionAlignment()
+            if correctionMenuReady, correctionMeasuring { revealCorrectionMenu() }
             if correctionMenuReady, correctionSaveRequested {
                 if let url = pendingCorrectionURL, (try? CorrectionDocument(url: url)) != nil {
-                    correctionSaved = true
-                    recordSavedCorrection(url)
+                    do {
+                        recordSavedCorrection(try publishCorrection(url))
+                        correctionSaved = true
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
                 }
                 correctionSaveRequested = false
             }
         }
+        let promptOutput = correctionSession ? correctionOutputSinceInput : commandOutput
+        waitingForInput = OutputParser.awaitingInput(in: String(promptOutput.suffix(2000)))
         if waitingForInput && !wasWaiting { inputFocusRequest += 1 }
-        patchProgress = OutputParser.progress(in: String(commandOutput.suffix(4000)))
+        patchProgress = correctionMenuReady ? nil : OutputParser.progress(in: String(promptOutput.suffix(4000)))
         guard whiteSession, activeMeasurementMode == .spot, !cancelled, sessionFailure == nil, whiteReadoutNotice == nil,
               var reading = OutputParser.latestWhite(in: commandOutput) else { return }
         reading.method = DisplayMeasurementMode.spot.rawValue
@@ -1150,6 +1562,10 @@ final class StudioModel: ObservableObject {
     }
 
     private func finish(success: Bool) {
+        defer { pendingCorrectionObserver = nil }
+        clearCorrectionAlignment()
+        correctionDisplayID = nil
+        correctionMeasuring = false
         patchRunner.cancel()
         if let token = awakeToken { ProcessInfo.processInfo.endActivity(token); awakeToken = nil }
         running = false; whiteSession = false; waitingForInput = false
@@ -1159,10 +1575,11 @@ final class StudioModel: ObservableObject {
         var correctionCompleted = false
         if success, !cancelled, let url = pendingCorrectionURL {
             do {
-                try loadCorrection(url)
-                if !correctionSaved || savedCorrectionURL != url.standardizedFileURL { recordSavedCorrection(url) }
+                let saved = try publishCorrection(url)
+                try loadCorrection(saved)
+                if !correctionSaved || savedCorrectionURL != saved.standardizedFileURL { recordSavedCorrection(saved) }
                 correctionSaved = true; correctionCompleted = true; page = .corrections
-                notice = "\(correctionDocument?.kind.rawValue ?? "Correction") saved to \(url.path)"
+                notice = "\(correctionDocument?.kind.rawValue ?? "Correction") saved to \(saved.path)"
             } catch { succeeded = false; self.error = "The correction output could not be validated: " + error.localizedDescription }
         }
         pendingCorrectionURL = nil
@@ -1174,6 +1591,15 @@ final class StudioModel: ObservableObject {
 
     func stop() {
         cancelled = true; queue = []
+        clearCorrectionAlignment()
+        if let stage = nativeCorrelationStage {
+            guard stage != .stopping else { return }
+            nativeCorrelationStage = .stopping
+            nativeCorrelationCapture?.closePatch()
+            if let nativeCorrelationTask { nativeCorrelationTask.cancel() }
+            else { Task { await finishNativeCorrelationCapture() } }
+            return
+        }
         if let nativeAssignment { nativeAssignment.cancel(); return }
         if let stage = directStage {
             guard stage != .stopping else { return }
@@ -1190,20 +1616,40 @@ final class StudioModel: ObservableObject {
     private func failSession(_ message: String) {
         guard running, sessionFailure == nil else { return }
         sessionFailure = message; error = message; queue = []
+        clearCorrectionAlignment()
         appendLog("\n[Session failed: \(message)]\n")
         runner.cancel(); patchRunner.cancel()
     }
 
     func send(_ value: String) {
-        guard !cancelled, sessionFailure == nil else { return }
+        guard !value.isEmpty, !cancelled, sessionFailure == nil, correctionAlignmentRelease == nil else { return }
         if correctionSession, correctionMenuReady {
             // Send line/Return appends line endings; preserve the terminal bytes
             // while tracking the same single menu action as the named buttons.
             let choice = value.trimmingCharacters(in: .newlines)
             if choice == "3", correctionCanSave { correctionSaveRequested = true }
-            if choice == "2" { correctionSaved = false }
+            if choice == "2" {
+                correctionSaved = false
+                correctionMeasuring = true
+                if let app = correctionApplication, app.isHidden { app.unhide() }
+            }
         }
-        runner.send(value); waitingForInput = false; correctionMenuReady = false; correctionCanSave = false
+        correctionOutputSinceInput = ""
+        if let patch = correctionAlignmentPatch {
+            patch.close()
+            correctionAlignmentPatch = nil
+            correctionAlignmentRelease = Task { [weak self] in
+                // Let the display settle after removing the marker before Argyll can read.
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard let self else { return }
+                self.correctionAlignmentRelease = nil
+                guard !self.cancelled, self.sessionFailure == nil else { return }
+                self.runner.send(value)
+            }
+        } else {
+            runner.send(value)
+        }
+        waitingForInput = false; correctionMenuReady = false; correctionCanSave = false
         correctionInstrumentChoices = []
     }
     func sendInput() { send(input + "\n"); input = "" }
@@ -1231,10 +1677,10 @@ final class StudioModel: ObservableObject {
         if log.count > 300000 { log = String(log.suffix(250000)) }
     }
 
-    private func newSession(kind: String) throws -> URL {
+    private func newSession(kind: String, root: URL? = nil, name: String? = nil) throws -> URL {
         let date = DateFormatter(); date.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let name = settings.name.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
-        let directory = outputURL.appendingPathComponent("\(date.string(from: Date()))_\(name.isEmpty ? kind : name)_\(UUID().uuidString.prefix(5))", isDirectory: true)
+        let display = (name ?? settings.name).components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
+        let directory = (root ?? outputURL).appendingPathComponent("\(date.string(from: Date()))_\(display.isEmpty ? kind : display)_\(UUID().uuidString.prefix(5))", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
@@ -1264,12 +1710,21 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func chooseCorrection(apply: Bool = true) {
+    func openCorrectionsFolder() { openCorrectionDirectory(correctionsDirectory) }
+
+    func openCorrectionDirectory(_ directory: URL) {
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(directory)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func chooseCorrection() {
         guard !running, !detecting else { return }
-        let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowedContentTypes = []
-        panel.message = "Choose a .ccmx or .ccss correction file. Spectrometers such as the i1Pro3 Plus normally use no colorimeter correction."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try loadCorrection(url, apply: apply) } catch { self.error = error.localizedDescription }
+        let folder = FileManager.default.fileExists(atPath: correctionsDirectory.path) ? correctionsDirectory : nil
+        guard let url = chooseColorFile(extensions: ["ccmx", "ccss"], directory: folder,
+            message: "Choose the correction measured for your colorimeter and display. Direct USB uses CCMX files.") else { return }
+        do { try loadCorrection(url, apply: true) } catch { self.error = error.localizedDescription }
     }
 
     func loadCorrection(_ url: URL, apply: Bool = false) throws {
@@ -1282,16 +1737,6 @@ final class StudioModel: ObservableObject {
             updateSavedCorrectionLocation(url)
         }
         if apply { settings.correction = url.standardizedFileURL.path }
-    }
-
-    func useInspectedCorrection() {
-        guard let url = inspectedCorrectionURL, !running, !detecting else { return }
-        do { try loadCorrection(url, apply: true) } catch { self.error = error.localizedDescription }
-    }
-
-    func useSavedCorrection() {
-        guard let url = savedCorrectionURL, !running, !detecting else { return }
-        do { try loadCorrection(url, apply: true) } catch { self.error = error.localizedDescription }
     }
 
     func copySavedCorrectionPath() {
@@ -1358,10 +1803,21 @@ final class StudioModel: ObservableObject {
     }
 
     func importProfile() {
-        let panel = NSOpenPanel(); panel.canChooseDirectories = false
-        panel.message = "Choose an ICC monitor profile."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try addProfile(url) } catch { self.error = error.localizedDescription }
+        guard let url = chooseColorFile(extensions: ["icc", "icm"], message: "Choose an ICC monitor profile.") else { return }
+        do {
+            try addProfile(url)
+            showProfileInLibrary(url)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func chooseColorFile(extensions: Set<String>, directory: URL? = nil, message: String) -> URL? {
+        let panel = NSOpenPanel()
+        let filter = ColorFilePickerFilter(extensions: extensions)
+        panel.delegate = filter
+        panel.canChooseDirectories = false
+        panel.directoryURL = directory
+        panel.message = message
+        return withExtendedLifetime(filter) { panel.runModal() == .OK ? panel.url : nil }
     }
 
     func addProfile(_ source: URL) throws {

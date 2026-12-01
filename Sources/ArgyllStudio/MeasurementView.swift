@@ -18,7 +18,7 @@ struct MeasurementView: View {
         }
         Panel(title: model.measurementMode == .direct ? "Patch measurement" : "White point & brightness", subtitle: model.latestReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
             HStack(alignment: .top, spacing: 30) {
-                Metric(label: model.measurementMode == .direct ? "Patch luminance (Y)" : "White brightness (Y)", value: model.latestReading.map { displayLuminance($0, digits: 1) } ?? "—", unit: model.latestReading?.luminanceUnit ?? (model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
+                Metric(label: model.measurementMode == .direct ? "Patch luminance (Y)" : "White brightness (Y)", value: model.latestReading.map { displayLuminance($0, digits: 1) } ?? "—", unit: model.latestReading?.luminanceUnit ?? (model.measurementMode == .direct || model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
                 Metric(label: "Colour temperature", value: model.latestReading?.cct.map { String(format: "%.0f", $0) } ?? "—", unit: "K · CCT")
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
@@ -35,7 +35,7 @@ struct MeasurementView: View {
             } else {
                 Text(model.latestReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
             }
-            Text(model.latestReading?.observerDescription ?? model.settings.observerLabel)
+            Text(model.latestReading?.observerDescription ?? (model.measurementMode == .direct ? CIEObserver.cie1931.title : model.settings.observerLabel))
                 .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 .help(model.latestReading?.observerSHA256.map { "Observer data SHA-256: " + $0 } ?? "Compare measurements made with the same observer and display preset.")
             if let reading = model.latestReading {
@@ -144,6 +144,7 @@ struct MeasurementView: View {
                 .help("The fine grid uses the detector samples and this meter’s factory calibration. Spectral sampling does not change the instrument’s optical resolution.")
                 .disabled(!model.canAdjustDirectSpotPatch)
             }
+            if model.directInstrument.isColorimeter { MeasurementCorrectionStatus(model: model) }
             HStack {
                 Slider(value: $model.directPatchLevel, in: 0...100, step: 1) { Text("Neutral patch") }
                 Text("\(model.directPatchLevel, specifier: "%.0f")%").monospacedDigit().frame(width: 42, alignment: .trailing)
@@ -213,6 +214,20 @@ struct ProfilesView: View {
             }
         }
         Panel(title: "ICC profiles", subtitle: "\(model.profiles.count) available", icon: "square.stack.3d.up") {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.selectedProfileURL.map { "Selected: " + $0.lastPathComponent } ?? "Select an ICC profile below.")
+                        .font(.system(size: 12))
+                    if let display = model.selectedProfileMeasuredDisplay {
+                        Text("Installs on measured display: " + display).font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                    }
+                }
+                Spacer()
+                Button("Install ICC") {
+                    if let url = model.selectedProfileURL { model.runProfile(url, action: "install") }
+                }.buttonStyle(PrimaryButton())
+                    .disabled(model.running || model.detecting || !model.profiles.contains { $0.url == model.selectedProfileURL })
+            }
             if model.profiles.isEmpty {
                 VStack(spacing: 13) {
                     Image(systemName: "rectangle.stack.badge.plus").font(.system(size: 36, weight: .ultraLight)).foregroundStyle(Palette.accent)
@@ -222,19 +237,24 @@ struct ProfilesView: View {
             }
             ForEach(model.profiles) { profile in
                 HStack(spacing: 14) {
-                    Image(systemName: "doc.richtext").font(.system(size: 22)).foregroundStyle(Palette.accent).frame(width: 30)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(profile.url.lastPathComponent).font(.system(size: 13, weight: .medium))
-                        Text("\(profile.date.formatted(date: .abbreviated, time: .shortened)) · \(ByteCountFormatter.string(fromByteCount: Int64(profile.size), countStyle: .file))").font(.system(size: 10)).foregroundStyle(Palette.secondary)
-                        Text(profile.url.deletingLastPathComponent().lastPathComponent).font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.secondary)
-                    }
-                    Spacer()
+                    Button { model.selectedProfileURL = profile.url } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: profile.url == model.selectedProfileURL ? "checkmark.circle.fill" : "doc.richtext")
+                                .font(.system(size: 22)).foregroundStyle(Palette.accent).frame(width: 30)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(profile.url.lastPathComponent).font(.system(size: 13, weight: .medium))
+                                Text("\(profile.date.formatted(date: .abbreviated, time: .shortened)) · \(ByteCountFormatter.string(fromByteCount: Int64(profile.size), countStyle: .file))")
+                                    .font(.system(size: 10)).foregroundStyle(Palette.secondary)
+                                Text(profile.url.deletingLastPathComponent().lastPathComponent)
+                                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.secondary)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).disabled(model.running || model.detecting)
                     Menu("Actions") {
                         Button("Load calibration curves") { model.runProfile(profile.url, action: "load") }
                         Button(model.useNativeCalibration ? "Verify active profile" : "Verify loaded curves") { model.runProfile(profile.url, action: "verify") }
                         Button("Reveal in Finder") { model.reveal(profile.url) }
                     }.fixedSize().disabled(model.running || model.detecting)
-                    Button("Install") { model.runProfile(profile.url, action: "install") }.buttonStyle(SmallButton()).disabled(model.running || model.detecting)
                 }.padding(.vertical, 9)
                 Divider()
             }

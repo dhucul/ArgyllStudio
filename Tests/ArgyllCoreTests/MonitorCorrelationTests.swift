@@ -3,6 +3,28 @@ import simd
 @testable import ArgyllCore
 
 final class MonitorCorrelationTests: XCTestCase {
+    func testIndependentWhiteCheckCatchesTheRecordedXDRReferenceShift() throws {
+        func white(_ x: Double, _ y: Double, _ z: Double) -> NativeMeterReading {
+            NativeMeterReading(x: x, y: y, z: z, spectrum: [], minimumChromaticityLuminance: 0.2)
+        }
+        // Means and repeats from the affected chart and the independent Direct USB spot session.
+        let captured = white(114.16141214992959, 122.03509859040824, 129.32185086595486)
+        let spot = [white(115.08727243149086, 121.56720599104338, 132.4541891217127),
+                    white(115.08566348795861, 121.56922645051955, 132.46844158197618),
+                    white(115.06544485804551, 121.54982199619981, 132.4495468931047)]
+        let count = NativeCorrelationChart.patches.count
+        let shifted = try NativeCorrelationChart.compareWhite(chart: Array(repeating: captured, count: count), spot: spot)
+        XCTAssertFalse(shifted.agrees)
+        XCTAssertGreaterThan(shifted.chromaticityDifference, 0.0025)
+        XCTAssertEqual(try XCTUnwrap(shifted.chartCCT), 6488, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(shifted.spotCCT), 6551, accuracy: 2)
+
+        let repeatable = try NativeCorrelationChart.compareWhite(chart: Array(repeating: spot[0], count: count), spot: spot)
+        XCTAssertTrue(repeatable.agrees)
+        XCTAssertThrowsError(try NativeCorrelationChart.compareWhite(chart: Array(repeating: spot[0], count: count),
+                                                                   spot: Array(spot.prefix(2))))
+    }
+
     func testRecoversMatrixFromAbsoluteXYZAndWithholdsNearBlack() throws {
         let samples: [(Double, Double, Double, SIMD3<Double>)] = [
             (100, 0, 0, SIMD3(10, 2, 1)), (0, 100, 0, SIMD3(1, 15, 2)),
@@ -56,6 +78,67 @@ final class MonitorCorrelationTests: XCTestCase {
         XCTAssertThrowsError(try MonitorCorrelation(reference: reference, colorimeter: incomplete)) {
             XCTAssertTrue($0.localizedDescription.contains("same RGB patches"))
         }
+    }
+
+    func testDirectUSBChartsRoundTripThroughTheNativeFitterWithIndependentWhiteChecks() throws {
+        let points = NativeCorrelationChart.patches
+        XCTAssertEqual(points.count, 43)
+        let referenceReadings = points.map { rgb in
+            let r = pow(rgb.x, 2.2), g = pow(rgb.y, 2.2), b = pow(rgb.z, 2.2)
+            return NativeMeterReading(x: 50 * r + 35 * g + 25 * b, y: 24 * r + 90 * g + 7 * b, z: 2 * r + 12 * g + 120 * b,
+                                      spectrum: Array(repeating: 0.01, count: 36), spectralGrid: .standard, minimumChromaticityLuminance: 0.2)
+        }
+        let colorimeterReadings = referenceReadings.map {
+            NativeMeterReading(x: $0.x / 1.04, y: $0.y / 1.02, z: $0.z / 0.99, spectrum: [], minimumChromaticityLuminance: 0)
+        }
+        let referenceText = try NativeCorrelationChart.ti3(readings: referenceReadings, meter: "X-Rite i1Pro3 Plus", serial: nil, display: "Studio Display XDR",
+                                                         displayUUID: "measured-display", presetID: "factory-slot:test", spectral: true)
+        let colorimeterText = try NativeCorrelationChart.ti3(readings: colorimeterReadings, meter: "Calibrite Display Plus HL", serial: "Fixture.42",
+                                                           display: "Studio Display XDR", displayUUID: "measured-display",
+                                                           presetID: "factory-slot:test", spectral: false)
+        XCTAssertTrue(referenceText.contains("NUMBER_OF_SETS 43"))
+        XCTAssertTrue(referenceText.contains("SPEC_730"))
+        let reference = try MonitorMeasurements(text: referenceText)
+        let colorimeter = try MonitorMeasurements(text: colorimeterText)
+        XCTAssertEqual(Set(reference.readings.keys), Set(colorimeter.readings.keys))
+        let whitePatch = SIMD3<Double>(repeating: 100)
+        XCTAssertEqual(reference.readings[whitePatch]?.count, 6)
+        XCTAssertEqual(colorimeter.readings[whitePatch]?.count, 6)
+        XCTAssertEqual(reference.roles?[whitePatch], .check)
+        let table = try CGATSTable(text: referenceText, signatures: ["CTI3"], context: "Reference chart")
+        let spectrumIndex = try XCTUnwrap(table.fields.firstIndex(of: "SPEC_730"))
+        XCTAssertEqual(Double(table.samples[spectrumIndex]), 0.01)
+        let fit = try MonitorCorrelation(reference: reference, colorimeter: colorimeter)
+        XCTAssertEqual(fit.fitPatchCount, 21)
+        XCTAssertEqual(fit.validation.first(where: { $0.rgb == SIMD3(repeating: 6) })?.referenceCount, 3)
+        let validation = try NativeCorrelationChart.validate(reference: referenceReadings, colorimeter: colorimeterReadings, using: fit)
+        let white = try XCTUnwrap(validation.white)
+        XCTAssertEqual(white.sampleCount, 6)
+        XCTAssertGreaterThan(white.rawError, 0.001)
+        XCTAssertEqual(white.correctedError, 0, accuracy: 1e-12)
+        XCTAssertTrue(validation.csv.contains("100.0,100.0,100.0"))
+        let document = try CorrectionDocument(text: fit.ccmx(name: "Native test", display: "Studio Display XDR", technology: "LCD",
+                                                             refresh: "n", reference: reference, colorimeter: colorimeter))
+        XCTAssertEqual(document.metadata["INSTRUMENT_SERIAL"], "Fixture.42")
+        XCTAssertEqual(document.metadata["DISPLAY_UUID"], "measured-display")
+        XCTAssertEqual(document.metadata["DISPLAY_PRESET_ID"], "factory-slot:test")
+        XCTAssertEqual(document.metadata["COLORIMETER_MEASUREMENT_ENGINE"], "Direct USB")
+        XCTAssertTrue(document.requiresDirectUSB)
+
+        let changedReferenceReadings = zip(points, referenceReadings).map { rgb, reading in
+            guard rgb == SIMD3(repeating: 1) else { return reading }
+            return NativeMeterReading(x: reading.x + 20, y: reading.y, z: reading.z, spectrum: reading.spectrum,
+                                      spectralGrid: .standard, minimumChromaticityLuminance: 0.2)
+        }
+        let changedReference = try MonitorMeasurements(text: NativeCorrelationChart.ti3(
+            readings: changedReferenceReadings, meter: "X-Rite i1Pro3 Plus", serial: nil, display: "Studio Display XDR",
+            displayUUID: "measured-display", presetID: "factory-slot:test", spectral: true))
+        XCTAssertEqual(try MonitorCorrelation(reference: changedReference, colorimeter: colorimeter).matrix, fit.matrix)
+        let differentRoles = try MonitorMeasurements(text: colorimeterText.replacingOccurrences(of: "VALIDATION", with: "FIT"))
+        XCTAssertThrowsError(try MonitorCorrelation(reference: reference, colorimeter: differentRoles))
+        let differentPreset = try MonitorMeasurements(text: colorimeterText.replacingOccurrences(of: "factory-slot:test", with: "factory-slot:other"))
+        XCTAssertThrowsError(try MonitorCorrelation(reference: reference, colorimeter: differentPreset))
+        XCTAssertThrowsError(try NativeCorrelationChart.validate(reference: [], colorimeter: colorimeterReadings, using: fit))
     }
 
     private func table(_ rows: [(Double, Double, Double, SIMD3<Double>)], reference: Bool, whiteY: Double?) -> String {

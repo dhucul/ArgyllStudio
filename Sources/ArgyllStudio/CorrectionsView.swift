@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import ArgyllCore
 
@@ -9,8 +10,11 @@ struct CorrectionsView: View {
             PageIntro(eyebrow: "03 / Colorimeter corrections", title: "Create a correction file.",
                       detail: "Use your i1Pro3 Plus as the reference spectrometer. CCSS needs that instrument alone; CCMX also needs the colorimeter you want to correct.")
             Spacer(minLength: 0)
-            createButton
+            Button("Open Corrections folder") { model.openCorrectionsFolder() }.buttonStyle(SmallButton())
+            if model.nativeCorrelationStage == nil { createButton }
         }
+        if model.nativeCorrelationStage != nil { nativeCaptureGuide }
+        measurementCorrection
         if model.visibleSavedCorrectionURL != nil {
             Panel(title: "Last saved correction", icon: "checkmark.circle.fill") {
                 SavedCorrectionLocationView(model: model)
@@ -21,21 +25,29 @@ struct CorrectionsView: View {
             Picker("Correction type", selection: $model.correctionSettings.kind) {
                 ForEach(CorrectionKind.allCases) { kind in Text(kind.rawValue + " · ." + kind.fileExtension).tag(kind) }
             }.pickerStyle(.segmented)
+                .onChange(of: model.correctionSettings.kind) { _, kind in
+                    if kind == .ccss && model.correctionSettings.source == .direct { model.correctionSettings.source = .instrument }
+                    if kind == .ccmx && model.correctionSettings.source == .instrument { model.correctionSettings.source = .direct }
+                }
             Text(model.correctionSettings.kind.detail).font(.system(size: 12)).foregroundStyle(Palette.secondary)
             Picker("Source", selection: $model.correctionSettings.source) {
-                ForEach(CorrectionSource.allCases) { source in Text(source.rawValue).tag(source) }
+                ForEach(CorrectionSource.allCases.filter { $0 != .direct || model.correctionSettings.kind == .ccmx }) { source in
+                    Text(source.title).tag(source)
+                }
             }.pickerStyle(.segmented)
             HStack(alignment: .top, spacing: 18) {
                 FormField(label: "Description (-E)", hint: "Descriptive name stored inside the correction") {
                     TextField("Display correction", text: $model.correctionSettings.name).textFieldStyle(.roundedBorder)
                 }
-                FormField(label: "Output filename", hint: ".\(model.correctionSettings.kind.fileExtension) is added automatically; each run uses a new session folder") {
+                FormField(label: "Output filename", hint: "Files appear in Corrections. The .\(model.correctionSettings.kind.fileExtension) extension is added automatically.") {
                     TextField("display-correction", text: $model.correctionSettings.fileName).textFieldStyle(.roundedBorder)
                 }
             }
             HStack(alignment: .top, spacing: 18) {
-                FormField(label: "Display make & model (-I)", hint: "Blank uses the selected monitor's name") {
-                    TextField(model.displayName, text: $model.correctionSettings.displayName).textFieldStyle(.roundedBorder)
+                if model.correctionSettings.source != .direct {
+                    FormField(label: "Display make & model (-I)", hint: "Blank uses the selected monitor's name") {
+                        TextField(model.displayName, text: $model.correctionSettings.displayName).textFieldStyle(.roundedBorder)
+                    }
                 }
                 FormField(label: "Display technology (-t)", hint: "Generic LCD is appropriate when a more specific backlight type is unknown") {
                     HStack {
@@ -46,14 +58,21 @@ struct CorrectionsView: View {
                                 Text("Custom · " + model.correctionSettings.technology).tag(model.correctionSettings.technology)
                             }
                         }
-                        TextField("Code", text: $model.correctionSettings.technology).textFieldStyle(.roundedBorder).frame(width: 50)
-                            .help("Enter another single-character technology code from ccxxmake -??.")
+                        if model.correctionSettings.source != .direct {
+                            TextField("Code", text: $model.correctionSettings.technology).textFieldStyle(.roundedBorder).frame(width: 50)
+                                .help("Enter another single-character technology code from ccxxmake -??.")
+                        }
                     }
                 }
             }
-            if model.correctionSettings.source == .files { inputFiles }
-            else { measurementControls }
-            if model.usesNativeCorrelation {
+            switch model.correctionSettings.source {
+            case .direct: nativeMeasurementControls
+            case .files: inputFiles
+            case .instrument: measurementControls
+            }
+            if model.correctionSettings.source == .direct {
+                Text(CIEObserver.cie1931.title).font(.system(size: 11)).foregroundStyle(Palette.secondary)
+            } else if model.usesNativeCorrelation {
                 FormField(label: "Reference observer", hint: "Use recorded CIE 1931 2° XYZ from both meters.") {
                     CIEObserverPicker(model: model)
                 }
@@ -65,7 +84,7 @@ struct CorrectionsView: View {
                 Text("CCSS stores display spectra, so no observer flag is applied. A CCSS is separate from an Apple CMF 2026 observer file.")
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary)
             }
-            if !model.usesNativeCorrelation {
+            if model.correctionSettings.source != .direct && !model.usesNativeCorrelation {
                 FormField(label: "Additional ccxxmake flags", hint: "CIE 1931 2° CCMX from files uses native correlation when this field is empty.") {
                     TextField("For example: -N or -D 1", text: $model.correctionSettings.extra)
                         .textFieldStyle(.roundedBorder).font(.system(size: 11, design: .monospaced))
@@ -75,6 +94,17 @@ struct CorrectionsView: View {
         if model.usesNativeCorrelation {
             Panel(title: "Monitor correlation", icon: "chart.xyaxis.line") {
                 if let error = model.correctionPreviewError { Hint(text: error) }
+                if let white = model.correlationWhiteCheck {
+                    LabeledContent("White chromaticity error (Δu′v′) · \(white.sampleCount) readings",
+                                   value: String(format: "%.5f → %.5f", white.rawError, white.correctedError))
+                        .font(.system(size: 12))
+                }
+                if let spot = model.correlationSpotWhite, let chart = spot.chartCCT, let reference = spot.spotCCT {
+                    LabeledContent("Independent white check",
+                                   value: String(format: "%.0f K corrected · %.0f K reference · Δu′v′ %.5f",
+                                                 chart, reference, spot.chromaticityDifference))
+                        .font(.system(size: 12))
+                }
                 if let result = model.correlationResult {
                     Text("Last fit · \(result.fitPatchCount) fit patches · \(result.validationCount) of \(result.validation.count) near-black patches scored")
                         .font(.system(size: 12))
@@ -95,11 +125,24 @@ struct CorrectionsView: View {
                                        value: String(format: "%.5f → %.5f", error.raw, error.corrected))
                             .font(.system(size: 12))
                     }
-                    if let report = model.correlationReportURL {
-                        Button("Reveal validation CSV") { model.reveal(report) }.buttonStyle(SmallButton())
+                    if let patch = result.validation.first(where: { $0.rgb == SIMD3(repeating: 6) }),
+                       let raw = patch.rawChromaticityError, let corrected = patch.correctedChromaticityError {
+                        LabeledContent("6% gray chromaticity error (Δu′v′)",
+                                       value: String(format: "%.5f → %.5f", raw, corrected))
+                            .font(.system(size: 12))
                     }
                 }
-                createButton
+                HStack {
+                    if let report = model.correlationReportURL {
+                        Button("Reveal validation CSV") { model.reveal(report) }
+                    }
+                    if let charts = model.correlationChartsURL {
+                        Button("Open captured charts") { model.openCorrectionDirectory(charts) }
+                    }
+                    if model.correctionSettings.source == .direct {
+                        Button("Open Measurement Charts folder") { model.openCorrectionDirectory(model.measurementChartsDirectory) }
+                    }
+                }.buttonStyle(SmallButton())
             }
         } else {
             Panel(title: "Command to run", subtitle: "ccxxmake", icon: "terminal") {
@@ -117,6 +160,48 @@ struct CorrectionsView: View {
         existingCorrection
     }
 
+    private var nativeMeasurementControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Display", selection: $model.directDisplayID) {
+                Text("Main display").tag(UInt32(0))
+                ForEach(NSScreen.screens, id: \.self) { screen in
+                    Text(screen.localizedName).tag(NativeDisplayPatch.id(of: screen))
+                }
+            }
+            LabeledContent("Reference meter (used first)", value: DirectInstrument.spectrometer.rawValue)
+            Picker("Colorimeter", selection: $model.correlationColorimeter) {
+                ForEach(DirectInstrument.allCases.filter(\.isColorimeter), id: \.self) { meter in
+                    Text(meter.rawValue).tag(meter)
+                }
+            }
+            Hint(text: "Both meters read the same patches. Keep the display preset and brightness fixed while swapping meters.")
+        }
+    }
+
+    private var nativeCaptureGuide: some View {
+        Panel(title: "Direct USB capture", icon: "scope") {
+            Text(model.currentTitle).font(.system(size: 13, weight: .semibold))
+            switch model.nativeCorrelationStage {
+            case .tile:
+                Button("Calibrate on tile") { model.calibrateNativeCorrelationMeter() }.buttonStyle(PrimaryButton())
+            case .referenceReady:
+                Button("Measure reference chart") { model.measureNativeCorrelationReference() }.buttonStyle(PrimaryButton())
+            case .verificationTile:
+                Button("Calibrate for white check") { model.calibrateNativeCorrelationMeter() }.buttonStyle(PrimaryButton())
+            case .verificationReady:
+                Button("Verify reference white") { model.verifyNativeCorrelationReferenceWhite() }.buttonStyle(PrimaryButton())
+            case .betweenMeters:
+                Button("Show colorimeter placement patch") { model.showNativeCorrelationColorimeterPatch() }.buttonStyle(PrimaryButton())
+            case .colorimeterReady:
+                Hint(text: "Move the diffuser away from the lens. The reference chart is saved.")
+                Button("Measure colorimeter chart") { model.measureNativeCorrelationColorimeter() }.buttonStyle(PrimaryButton())
+            default:
+                if let progress = model.patchProgress { ProgressView(value: progress) }
+                else { ProgressView().controlSize(.small) }
+            }
+        }
+    }
+
     private var measurementGuide: some View {
         Panel(title: model.correctionSettings.kind == .ccmx ? "CCMX · two meters, in this order" : "CCSS · reference spectrometer only", icon: "list.number") {
             guideStep("1", title: "Read with the i1Pro3 Plus first", detail: "This is the reference spectrometer. Select it, measure the patches, and follow its white-reference and screen-placement prompts.", complete: model.correctionProgress.referenceMeasured)
@@ -126,7 +211,7 @@ struct CorrectionsView: View {
             guideStep(model.correctionSettings.kind == .ccmx ? "3" : "2", title: "Save the correction, then finish", detail: model.correctionSettings.kind == .ccmx
                       ? "Save unlocks after both meters finish. Choose Save correction, then Finish / Exit. The result is a .ccmx correction file."
                       : "Save unlocks after the reference spectrometer finishes. Choose Save correction, then Finish / Exit. The result is a .ccss correction file; no second meter is needed.", complete: model.correctionSaved)
-            Text("An ICC monitor profile is a separate step. After saving, choose Use for measurements, then open Calibration and select the corrected colorimeter to create the profile. A CCMX must use the same colorimeter base mode it was created with.")
+            Text("Select the finished CCMX under Measurement correction. To create an ICC with it, use that colorimeter in Calibration.")
                 .font(.system(size: 12)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             if model.correctionSession { CorrectionSessionControls(model: model) }
             else { Hint(text: "Keep both readings in one creation session. Start creation when ready; selecting a meter alone does not read patches.") }
@@ -222,27 +307,39 @@ struct CorrectionsView: View {
                 Button("Show active creation") { model.showConsole = true }.buttonStyle(PrimaryButton())
             } else {
                 Button { model.startCorrection() } label: {
-                    Label(model.correctionSettings.source == .instrument ? "Start \(model.correctionSettings.kind.rawValue) creation" : "Create \(model.correctionSettings.kind.rawValue) from files", systemImage: "play.fill")
+                    let title: String = switch model.correctionSettings.source {
+                    case .direct: "Start Direct USB capture"
+                    case .instrument: "Start \(model.correctionSettings.kind.rawValue) creation"
+                    case .files: "Create \(model.correctionSettings.kind.rawValue) from files"
+                    }
+                    Label(title, systemImage: "play.fill")
                 }.buttonStyle(PrimaryButton()).disabled(!model.canStartCorrection)
             }
         }
     }
 
-    private var existingCorrection: some View {
-        Panel(title: "Read & use an existing correction", icon: "doc.text.magnifyingglass") {
+    private var measurementCorrection: some View {
+        Panel(title: "Measurement correction", icon: "scope") {
             HStack {
-                Button("Open .ccss or .ccmx…") { model.chooseCorrection(apply: false) }.buttonStyle(SmallButton()).disabled(model.running || model.detecting)
+                Button("Choose correction…") { model.chooseCorrection() }.buttonStyle(PrimaryButton())
                 Spacer()
-                Text(model.settings.correction.isEmpty ? "Active correction (-X): none" : "Active (-X): " + URL(fileURLWithPath: model.settings.correction).lastPathComponent)
+                Text(model.settings.correction.isEmpty ? "None selected" : "Selected: " + URL(fileURLWithPath: model.settings.correction).lastPathComponent)
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary).lineLimit(1).help(model.settings.correction)
                 if !model.settings.correction.isEmpty {
-                    Button("Clear active") { model.settings.correction = "" }.buttonStyle(SmallButton()).disabled(model.running)
+                    Button("Clear") { model.settings.correction = "" }.buttonStyle(SmallButton())
                 }
-            }
-            if let document = model.correctionDocument, let url = model.inspectedCorrectionURL {
+            }.disabled(model.running || model.detecting)
+            Hint(text: "This file corrects colorimeter readings in White point and Calibration. CCMXs captured with Direct USB require Direct USB. To install an ICC, open Profiles.")
+        }
+    }
+
+    @ViewBuilder
+    private var existingCorrection: some View {
+        if let document = model.correctionDocument, let url = model.inspectedCorrectionURL {
+            Panel(title: "Correction file details", icon: "doc.text.magnifyingglass") {
                 Text(document.title).font(.system(size: 15, weight: .medium)).textSelection(.enabled)
                 Text(url.path).font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.secondary).textSelection(.enabled)
-                ForEach(["DISPLAY", "TECHNOLOGY", "INSTRUMENT", "REFERENCE", "DISPLAY_TYPE_BASE_ID", "DISPLAY_TYPE_REFRESH", "CREATED"], id: \.self) { key in
+                ForEach(["DISPLAY", "TECHNOLOGY", "INSTRUMENT", "REFERENCE", "OBSERVER", "COLORIMETER_MEASUREMENT_ENGINE", "DISPLAY_TYPE_BASE_ID", "DISPLAY_TYPE_REFRESH", "CREATED"], id: \.self) { key in
                     if let value = document.metadata[key] { LabeledContent(key.replacingOccurrences(of: "_", with: " "), value: value).font(.system(size: 11)) }
                 }
                 if let matrix = document.matrix {
@@ -255,18 +352,13 @@ struct CorrectionsView: View {
                     Text("\(document.sampleCount) spectral samples · \(document.spectralBands ?? 0) bands · \(document.wavelengthRange ?? "")")
                         .font(.system(size: 12)).foregroundStyle(Palette.secondary)
                 }
-                HStack {
-                    Button("Use for measurements (-X)") { model.useInspectedCorrection() }.buttonStyle(SmallButton()).disabled(model.running || model.detecting)
-                    Button("Go to Calibration…") { model.page = .calibration }.buttonStyle(SmallButton()).disabled(model.running)
-                    Button("Reveal in Finder") { model.reveal(url) }.buttonStyle(SmallButton())
-                }
+                Button("Reveal in Finder") { model.reveal(url) }.buttonStyle(SmallButton())
                 DisclosureGroup("Complete file contents") {
                     ScrollView([.vertical, .horizontal]) {
                         Text(document.text).font(.system(size: 10, design: .monospaced)).textSelection(.enabled).padding(12)
                     }.frame(height: 230).background(Palette.inset, in: RoundedRectangle(cornerRadius: 6))
                 }.font(.system(size: 12))
             }
-            Hint(text: "CCSS and CCMX correct colorimeter readings for a display. Your i1Pro3 Plus normally needs no correction itself. CCMX is specific to its colorimeter and base mode; CCSS requires a colorimeter with spectral-sensitivity support. New files are checked and opened here after creation, and are applied only when you choose Use for measurements.")
         }
     }
 }
@@ -290,11 +382,14 @@ struct CorrectionSessionControls: View {
                 Text("Choose the meter below. This selects it; then choose Measure patches.")
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 ForEach(model.correctionInstrumentChoices) { instrument in
-                    Button(instrument.name) { model.selectCorrectionInstrument(instrument) }.buttonStyle(SmallButton())
+                    Button("\(instrument.id). \(DirectInstrument.correctionMeterLabel(instrument.name))") {
+                        model.selectCorrectionInstrument(instrument)
+                    }.buttonStyle(SmallButton()).help(instrument.name)
                 }
             } else {
                 if let instrument = model.correctionProgress.selectedInstrument {
-                    Text("Selected meter: " + instrument.name).font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                    Text("Selected meter: " + DirectInstrument.correctionMeterLabel(instrument.name))
+                        .font(.system(size: 11)).foregroundStyle(Palette.secondary).help(instrument.name)
                 }
                 HStack(spacing: 8) {
                     Button("Select meter") { model.sendCorrectionChoice(1) }.disabled(!model.correctionMenuReady)
@@ -302,7 +397,10 @@ struct CorrectionSessionControls: View {
                     Button("Save correction") { model.sendCorrectionChoice(3) }.disabled(!model.correctionMenuReady || !model.correctionCanSave)
                     Button("Finish / Exit") { model.sendCorrectionChoice(4) }.disabled(!model.correctionMenuReady)
                 }.buttonStyle(SmallButton())
-                if !model.correctionMenuReady {
+                if model.correctionAlignmentVisible {
+                    Text("Align the meter’s lens with the center dot, then click Continue (Space) below.")
+                        .font(.system(size: 11)).foregroundStyle(Palette.accent)
+                } else if !model.correctionMenuReady {
                     Text(model.waitingForInput ? "Follow the current calibration or placement prompt below using Continue (Space)." : "Reading or preparing the meter. Wait for the next prompt.")
                         .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 }
@@ -327,12 +425,9 @@ struct SavedCorrectionLocationView: View {
                     Button("Show in Finder") { model.reveal(url) }
                     Button("Copy path") { model.copySavedCorrectionPath() }
                     Button("Save a copy…") { model.saveCorrectionCopy() }.disabled(model.running || model.detecting)
-                    if !compact {
-                        Button("Use this correction") { model.useSavedCorrection() }.disabled(model.running || model.detecting)
-                    }
                 }.buttonStyle(SmallButton())
                 if !compact && model.correctionSession {
-                    Text("The file is saved. Choose Finish / Exit before applying it or saving a copy.")
+                    Text("Choose Finish / Exit to end the session and unlock Measurement correction.")
                         .font(.system(size: 12)).foregroundStyle(Palette.secondary)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)

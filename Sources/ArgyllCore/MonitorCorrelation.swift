@@ -2,9 +2,15 @@ import Foundation
 import simd
 
 public struct MonitorMeasurements {
+    enum PatchRole: String {
+        case fit = "FIT", shadow = "SHADOW", check = "VALIDATION"
+        static let field = "PATCH_ROLE"
+    }
+
     public let instrument: String
     let metadata: [String: String]
     let readings: [SIMD3<Double>: [SIMD3<Double>]]
+    let roles: [SIMD3<Double>: PatchRole]?
 
     public init(url: URL) throws {
         let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
@@ -37,7 +43,9 @@ public struct MonitorMeasurements {
             scale = y / 100
         default: throw ArgumentError.invalid("The .ti3 file has an invalid NORMALIZED_TO_Y_100 value.")
         }
+        let roleColumn = table.fields.firstIndex(of: PatchRole.field)
         var patches: [SIMD3<Double>: [SIMD3<Double>]] = [:]
+        var roles: [SIMD3<Double>: PatchRole] = [:]
         for row in 0..<rows {
             let values = columns.compactMap { Double(table.samples[row * fields + $0]) }
             guard values.count == 6, values[0..<3].allSatisfy({ (0...100).contains($0) }) else {
@@ -47,11 +55,20 @@ public struct MonitorMeasurements {
             guard (0..<3).allSatisfy({ xyz[$0].isFinite && abs(xyz[$0]) <= 1_000_000 }) else {
                 throw ArgumentError.invalid("XYZ is outside the supported range at .ti3 row \(row + 1).")
             }
-            patches[SIMD3(values[0], values[1], values[2]), default: []].append(xyz)
+            let rgb = SIMD3(values[0], values[1], values[2])
+            if let roleColumn {
+                guard let role = PatchRole(rawValue: table.samples[row * fields + roleColumn]),
+                      roles[rgb] == nil || roles[rgb] == role else {
+                    throw ArgumentError.invalid("Invalid or inconsistent patch role at .ti3 row \(row + 1).")
+                }
+                roles[rgb] = role
+            }
+            patches[rgb, default: []].append(xyz)
         }
         self.instrument = instrument
         self.metadata = table.metadata
         self.readings = patches
+        self.roles = roleColumn == nil ? nil : roles
     }
 }
 
@@ -96,12 +113,25 @@ public struct MonitorCorrelation {
     }
 
     public init(reference: MonitorMeasurements, colorimeter: MonitorMeasurements) throws {
+        for key in ["DISPLAY_UUID", "DISPLAY_PRESET_ID"] {
+            if let a = reference.metadata[key], let b = colorimeter.metadata[key], a != b {
+                throw ArgumentError.invalid("Both charts must come from the same physical display and preset.")
+            }
+        }
+        let observers = CorrectionDocument.declaredObservers(in: reference.metadata)
+            + CorrectionDocument.declaredObservers(in: colorimeter.metadata)
+        guard observers.allSatisfy(CorrectionDocument.isStandardObserver) else {
+            throw ArgumentError.invalid("Native correlation needs CIE 1931 2° XYZ from both meters.")
+        }
         guard reference.metadata["INSTRUMENT_TYPE_SPECTRAL"] != "NO",
               colorimeter.metadata["INSTRUMENT_TYPE_SPECTRAL"] != "YES", reference.instrument != colorimeter.instrument else {
             throw ArgumentError.invalid("Use spectrometer readings as the reference and separate, uncorrected colorimeter readings as the target.")
         }
         guard Set(reference.readings.keys) == Set(colorimeter.readings.keys) else {
             throw ArgumentError.invalid("The meters must measure the same RGB patches. Compare the two patch charts and display modes.")
+        }
+        guard reference.roles == colorimeter.roles else {
+            throw ArgumentError.invalid("The two .ti3 files must give matching roles to the same RGB patches.")
         }
 
         // X-Rite specifies 0.2 cd/m² on a typical LCD for i1Pro 3/3 Plus emissive measurements.
@@ -118,7 +148,9 @@ public struct MonitorCorrelation {
                     holdout: rgb.x == rgb.y && rgb.y == rgb.z && rgb.x <= 10,
                     belowRange: referenceValues.contains { $0.y < (minimumY ?? 0) })
         }
-        let fit = pairs.filter { !$0.holdout && !$0.belowRange && $0.reference.y > 0 }
+        let fit = pairs.filter {
+            (reference.roles?[$0.rgb] ?? .fit) == .fit && !$0.holdout && !$0.belowRange && $0.reference.y > 0
+        }
         guard fit.count >= 3, let maxY = fit.map(\.reference.y).max() else {
             throw ArgumentError.invalid("Measure independent red, green and blue patches above the meter’s low-light limit.")
         }
@@ -154,8 +186,17 @@ public struct MonitorCorrelation {
         }
         var lines = ["CCMX", "DESCRIPTOR \"\(value(name))\"", "ORIGINATOR \"ArgyllStudio native correlation\"",
                      "INSTRUMENT \"\(value(colorimeter.instrument))\"", "REFERENCE \"\(value(reference.instrument))\"",
-                     "DISPLAY \"\(value(display))\"", "DISPLAY_TYPE_BASE_ID \"\(baseID)\"", "COLOR_REP \"XYZ\""]
+                     "DISPLAY \"\(value(display))\"", "DISPLAY_TYPE_BASE_ID \"\(baseID)\"",
+                     "KEYWORD \"OBSERVER\"", "OBSERVER \"1931_2\"", "COLOR_REP \"XYZ\""]
+        let key = ColorimeterMeasurementEngine.keyword
+        let engine = ColorimeterMeasurementEngine.recorded(in: colorimeter.metadata)
+        lines += ["KEYWORD \"\(key)\"", "\(key) \"\(engine.rawValue)\""]
         if !technology.isEmpty { lines.append("TECHNOLOGY \"\(value(technology))\"") }
+        for key in ["DISPLAY_UUID", "DISPLAY_PRESET_ID"] {
+            if let confirmed = reference.metadata[key], !confirmed.isEmpty, colorimeter.metadata[key] == confirmed {
+                lines += ["KEYWORD \"\(key)\"", "\(key) \"\(value(confirmed))\""]
+            }
+        }
         if let serial = colorimeter.metadata["TARGET_INSTRUMENT_SERIAL"] ?? colorimeter.metadata["INSTRUMENT_SERIAL"], !serial.isEmpty {
             lines.append("INSTRUMENT_SERIAL \"\(value(serial))\"")
         }

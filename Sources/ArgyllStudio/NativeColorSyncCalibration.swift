@@ -207,7 +207,26 @@ final class NativeColorSyncCalibration {
             .appendingPathComponent("ArgyllStudio/Display Recovery", isDirectory: true)
     }
 
-    private static func assignment(for uuid: CFUUID) throws -> (slot: String, url: URL?) {
+    static func presetIdentifier(display: CGDirectDisplayID) throws -> String {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else {
+            throw ArgumentError.invalid("ColorSync could not identify the display for this correction.")
+        }
+        let current = try assignment(for: uuid)
+        let slot = current.slot
+        let defaultSlot = kColorSyncDeviceDefaultProfileID.takeUnretainedValue() as String
+        if let url = current.factoryURL, url.isFileURL,
+           let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
+            return "factory-slot:" + slot + ":" + NativeProfileAssignment.fingerprint(data)
+        }
+        if slot != defaultSlot { return "factory-slot:" + slot }
+        // Some displays expose no separate preset identifier.
+        guard let profile = NativeProfileAssignment.fingerprint(display: display) else {
+            throw ArgumentError.invalid("ColorSync could not identify the current display preset or profile.")
+        }
+        return "active-profile:" + profile
+    }
+
+    private static func assignment(for uuid: CFUUID) throws -> (slot: String, url: URL?, factoryURL: URL?) {
         guard let info = ColorSyncDeviceCopyDeviceInfo(deviceClass, uuid)?.takeRetainedValue() as? [String: Any] else {
             throw ArgumentError.invalid("ColorSync could not read the display assignment.")
         }
@@ -215,13 +234,15 @@ final class NativeColorSyncCalibration {
         let customKey = kColorSyncCustomProfiles.takeUnretainedValue() as String
         let defaultKey = kColorSyncDeviceDefaultProfileID.takeUnretainedValue() as String
         let urlKey = kColorSyncDeviceProfileURL.takeUnretainedValue() as String
-        let slot = (info[factoryKey] as? [String: Any])?[defaultKey] as? String ?? defaultKey
+        let factory = info[factoryKey] as? [String: Any]
+        let slot = factory?[defaultKey] as? String ?? defaultKey
+        let factoryURL = (factory?[slot] as? [String: Any])?[urlKey] as? URL
         let stored = (info[customKey] as? [String: Any])?[slot]
         let url = stored as? URL ?? (stored as? [String: Any])?[urlKey] as? URL
         guard stored == nil || stored is NSNull || url != nil else {
             throw ArgumentError.invalid("ColorSync could not read the profile assignment for this preset.")
         }
-        return (slot, url)
+        return (slot, url, factoryURL)
     }
 
     private static func restore(_ record: Recovery, uuid: CFUUID, display: CGDirectDisplayID) throws {

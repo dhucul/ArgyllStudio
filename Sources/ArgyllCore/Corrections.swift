@@ -12,8 +12,9 @@ public enum CorrectionKind: String, CaseIterable, Codable, Identifiable {
 }
 
 public enum CorrectionSource: String, CaseIterable, Codable, Identifiable {
-    case instrument = "Measure now", files = "Existing .ti3 files"
+    case direct = "Direct USB", files = "Existing .ti3 files", instrument = "Measure now"
     public var id: String { rawValue }
+    public var title: String { self == .instrument ? "ArgyllCMS" : rawValue }
 }
 
 public struct CorrectionSettings: Codable {
@@ -50,6 +51,7 @@ public struct CorrectionSettings: Codable {
     }
 
     public func command(display: Int, instrument: Int, observer: CalibrationSettings) throws -> Command {
+        guard source != .direct else { throw ArgumentError.invalid("Direct USB captures and fits the CCMX in the app.") }
         let output = try outputName()
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ArgumentError.invalid("Enter a correction description (-E).") }
         guard technology.count == 1, technology.first?.isASCII == true, technology.first?.isLetter == true || technology.first?.isNumber == true else {
@@ -76,6 +78,10 @@ public struct CorrectionSettings: Codable {
         if !refresh.isEmpty { args += ["-Y", refresh] }
         if source == .files {
             try validateFileInputs()
+            if kind == .ccmx, let target = try? MonitorMeasurements(url: URL(fileURLWithPath: colorimeterFile)),
+               ColorimeterMeasurementEngine.recorded(in: target.metadata) == .directUSB {
+                throw ArgumentError.invalid("Direct USB charts need the native CIE 1931 2° fitter. Select CIE 1931 2° and clear additional flags.")
+            }
             // Inputs are copied into the new session: commas in source paths never
             // collide with ccxxmake's comma-separated -f syntax.
             args += ["-f", kind == .ccss ? "reference.ti3" : "reference.ti3,colorimeter.ti3"]
@@ -119,7 +125,28 @@ public struct CorrectionSettings: Codable {
     }
 }
 
+enum ColorimeterMeasurementEngine: String {
+    case directUSB = "Direct USB"
+    case argyllCMS = "ArgyllCMS"
+    case unspecified = "Unspecified"
+
+    static let keyword = "COLORIMETER_MEASUREMENT_ENGINE"
+
+    static func recorded(in chart: [String: String]) -> Self {
+        if let explicit = chart[keyword] { return Self(rawValue: explicit) ?? .unspecified }
+        switch chart["ORIGINATOR"] {
+        case "Argyll Studio Direct USB": return .directUSB
+        case "Argyll dispread": return .argyllCMS
+        default: return .unspecified
+        }
+    }
+}
+
 public struct CorrectionDocument {
+    public enum ObserverCompatibility: Equatable {
+        case standard, other, unspecified
+    }
+
     public let kind: CorrectionKind
     public let metadata: [String: String]
     public let matrix: [[Double]]?
@@ -128,6 +155,59 @@ public struct CorrectionDocument {
     public let wavelengthRange: String?
     public let text: String
     public var title: String { metadata["DESCRIPTOR"] ?? kind.rawValue + " correction" }
+
+    public var declaredInstrumentSerial: String? {
+        guard let serial = metadata["INSTRUMENT_SERIAL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !serial.isEmpty else { return nil }
+        return serial
+    }
+
+    public var requiresDirectUSB: Bool {
+        guard kind == .ccmx else { return false }
+        if let engine = metadata[ColorimeterMeasurementEngine.keyword] {
+            return engine != ColorimeterMeasurementEngine.argyllCMS.rawValue
+        }
+        // Earlier native fits did not record the colorimeter's measurement engine.
+        return metadata["ORIGINATOR"] == "ArgyllStudio native correlation"
+    }
+
+    public var nativeObserverCompatibility: ObserverCompatibility {
+        let declared = Self.declaredObservers(in: metadata)
+        if declared.contains(where: { !Self.isStandardObserver($0) }) { return .other }
+
+        // Older ccxxmake files put the observer in a suffix on the instrument name.
+        if let name = metadata["INSTRUMENT"],
+           let suffix = TextMatch.first(#"\(([^()]*\bobserver\b[^()]*)"#, in: name) {
+            return Self.isStandardObserver(suffix) ? .standard : .other
+        }
+        return declared.isEmpty ? .unspecified : .standard
+    }
+
+    static func declaredObservers(in metadata: [String: String]) -> [String] {
+        ["OBSERVER", "CIE_OBSERVER"].compactMap { metadata[$0] }
+    }
+
+    static func isStandardObserver(_ text: String) -> Bool {
+        switch text.lowercased().filter({ $0.isLetter || $0.isNumber }) {
+        case "19312", "cie19312", "cie19312standard", "cie19312degree", "cie19312degreeobserver": return true
+        default: return false
+        }
+    }
+
+    public func correctedReading(_ reading: NativeMeterReading) throws -> NativeMeterReading {
+        guard let matrix, reading.spectrum.isEmpty else {
+            throw ArgumentError.invalid("Native CCMX correction requires a colorimeter reading.")
+        }
+        let xyz = matrix.map { $0[0] * reading.x + $0[1] * reading.y + $0[2] * reading.z }
+        guard xyz.allSatisfy(\.isFinite) else {
+            throw ArgumentError.invalid("The CCMX produced a nonfinite measurement.")
+        }
+        let reference = metadata["REFERENCE"]?.lowercased().filter(\.isLetter)
+        let minimum = reference?.contains("ipro") == true ? max(0.2, reading.minimumChromaticityLuminance)
+            : reading.minimumChromaticityLuminance
+        return NativeMeterReading(x: xyz[0], y: xyz[1], z: xyz[2], spectrum: [],
+                                 minimumChromaticityLuminance: minimum)
+    }
 
     public init(url: URL) throws {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
@@ -206,6 +286,11 @@ public struct CorrectionProgress: Equatable {
 }
 
 public enum CorrectionMenu {
+    public static func awaitsScreenPlacement(in output: String) -> Bool {
+        let pattern = #"(?im)^\s*(?:Calibration: )?Place (?:the )?instrument (?:back )?on (?:the )?test window\.\s+Hit (?:Esc or Q to give up, )?any (?:other )?key to continue(?::|,\s+or hit Esc or Q to abort:)\s*\z"#
+        return output.range(of: pattern, options: .regularExpression) != nil
+    }
+
     public static func isReady(in output: String) -> Bool {
         let lines = output.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: .newlines)
             .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }

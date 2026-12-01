@@ -69,8 +69,8 @@ public actor NativeI1DisplayPro {
         guard reply.count == 64 else { return nil }
         let serial = String(decoding: reply[16..<36].prefix { $0 != 0 && $0 != 0xff }, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !serial.isEmpty, serial.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }),
-              serial.contains(where: { $0 != "0" }) else { return nil }
+        guard !serial.isEmpty, serial.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".") }),
+              serial.contains(where: { ($0.isLetter || $0.isNumber) && $0 != "0" }) else { return nil }
         return serial
     }
 

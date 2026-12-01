@@ -80,6 +80,48 @@ final class NativeMonitorWorkflowTests: XCTestCase {
         XCTAssertThrowsError(try NativeMonitorProfile.predict(input, using: Data(), whiteY: model.white.y))
     }
 
+    func testCCMXCorrectedColorimeterChartChangesTheExportedICC() throws {
+        let correction = try CorrectionDocument(text: """
+        CCMX
+        NUMBER_OF_FIELDS 3
+        BEGIN_DATA_FORMAT
+        XYZ_X XYZ_Y XYZ_Z
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 3
+        BEGIN_DATA
+        1.06 0 0
+        0 1.04 0
+        0 0 0.96
+        END_DATA
+        """)
+        func expected(_ xyz: SIMD3<Double>) -> SIMD3<Double> {
+            xyz * SIMD3(1.06, 1.04, 0.96)
+        }
+        let rawChart = MonitorCharacterization.chart.map { MonitorPatchReading(rgb: $0, xyz: measured($0)) }
+        let chart = try rawChart.map { patch in
+            let raw = NativeMeterReading(x: patch.xyz.x, y: patch.xyz.y, z: patch.xyz.z, spectrum: [],
+                                         minimumChromaticityLuminance: 0)
+            let sample = try correction.correctedReading(raw)
+            return MonitorPatchReading(rgb: patch.rgb, xyz: SIMD3(sample.x, sample.y, sample.z))
+        }
+        let corrected = try MonitorCharacterization(readings: chart)
+        let uncorrected = try MonitorCharacterization(readings: rawChart)
+        let icc = try NativeMonitorProfile.make(name: "CCMX fixture", display: corrected, calibration: nil)
+        let rawICC = try NativeMonitorProfile.make(name: "CCMX fixture", display: uncorrected, calibration: nil)
+        let white = SIMD3<Double>(repeating: 1)
+        XCTAssertEqual(corrected.white.y, expected(measured(white)).y, accuracy: 0.00001)
+        let input = [SIMD3(0.18, 0.42, 0.79), white]
+        let predicted = try NativeMonitorProfile.predict(input, using: icc, whiteY: corrected.white.y)
+        let rawPredicted = try NativeMonitorProfile.predict(input, using: rawICC, whiteY: uncorrected.white.y)
+        for (index, rgb) in input.enumerated() {
+            let target = expected(measured(rgb))
+            XCTAssertEqual(predicted[index].y, target.y, accuracy: 0.1)
+            let correctedError = try XCTUnwrap(monitorChromaticityError(predicted[index], target))
+            let rawError = try XCTUnwrap(monitorChromaticityError(rawPredicted[index], target))
+            XCTAssertLessThan(correctedError, rawError)
+        }
+    }
+
     @MainActor
     func testNeutralInstalledGrayNeedsCorrectLuminanceBeforeAndAfterAssignment() async throws {
         let white = MonitorWhitePoint.d65.unitXYZ(measured: .zero) * 120

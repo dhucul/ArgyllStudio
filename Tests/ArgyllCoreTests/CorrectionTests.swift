@@ -39,6 +39,46 @@ final class CorrectionTests: XCTestCase {
     END_DATA
     """
 
+    func testNativeWhitePointUsesCorrectedXYZAndReportsTheFile() throws {
+        let document = try CorrectionDocument(text: matrix.replacingOccurrences(of: "1.0 0.0 0.0", with: "1.0 0.1 0.0")
+            .replacingOccurrences(of: "0.0 1.0 0.0", with: "0.0 1.1 0.0"))
+        let raw = NativeMeterReading(x: 80, y: 100, z: 110, spectrum: [], minimumChromaticityLuminance: 0)
+        let corrected = try document.correctedReading(raw)
+        var result = WhiteReading(native: corrected, instrument: "i1Display Pro")
+        result.correctionPath = "/test/display.ccmx"
+        XCTAssertEqual(result.luminance, 110, accuracy: 1e-12)
+        XCTAssertEqual(result.x, 90.0 / 310.0, accuracy: 1e-12)
+        XCTAssertEqual(result.y, 110.0 / 310.0, accuracy: 1e-12)
+        XCTAssertEqual(result.correctionDescription, "CCMX applied · display.ccmx")
+        XCTAssertThrowsError(try CorrectionDocument(text: spectral).correctedReading(raw))
+    }
+
+    func testNativeCCMXObserverCompatibilityChecksTagsAndLegacyNames() throws {
+        func document(_ instrument: String, _ observer: String? = nil) throws -> CorrectionDocument {
+            let text = matrix.replacingOccurrences(of: "INSTRUMENT \"Fixture colorimeter\"",
+                with: "INSTRUMENT \"\(instrument)\"" + (observer.map { "\nOBSERVER \"\($0)\"" } ?? ""))
+            return try CorrectionDocument(text: text)
+        }
+        XCTAssertEqual(try document("i1Display Pro").nativeObserverCompatibility, .unspecified)
+        XCTAssertEqual(try document("i1Display Pro", "1931_2").nativeObserverCompatibility, .standard)
+        XCTAssertEqual(try document("i1Display Pro", "custom").nativeObserverCompatibility, .other)
+        XCTAssertEqual(try document("i1Display Pro (CIE 1931 2 degree observer)").nativeObserverCompatibility, .standard)
+        XCTAssertEqual(try document("i1Display Pro (CIE 1964 10 degree observer)").nativeObserverCompatibility, .other)
+        XCTAssertEqual(try document("i1Display Pro (Custom observer)", "1931_2").nativeObserverCompatibility, .other)
+    }
+
+    func testCorrectionMarkerAppearsOnlyAtActiveScreenPlacementPrompts() {
+        let continuePrompt = "Hit Esc or Q to give up, any other key to continue:"
+        let placement = "Place instrument on test window.\r\n" + continuePrompt
+        XCTAssertTrue(CorrectionMenu.awaitsScreenPlacement(in: placement))
+        XCTAssertTrue(CorrectionMenu.awaitsScreenPlacement(in: "Place instrument back on test window.\n" + continuePrompt))
+        XCTAssertTrue(CorrectionMenu.awaitsScreenPlacement(in:
+            "Calibration: Place instrument on test window.\n Hit any key to continue,\n or hit Esc or Q to abort:"))
+        XCTAssertFalse(CorrectionMenu.awaitsScreenPlacement(in: "Place instrument on test window."))
+        XCTAssertFalse(CorrectionMenu.awaitsScreenPlacement(in: "Place instrument on its reflective white reference.\n" + continuePrompt))
+        XCTAssertFalse(CorrectionMenu.awaitsScreenPlacement(in: placement + "\r\nPatch 1 of 19"))
+    }
+
     func testCCSSUsesItsOwnFlagsAndDoesNotNeedAnObserverFile() throws {
         var common = CalibrationSettings(); common.observer = ObserverFile.appleSelection; common.videoRange = true
         let settings = CorrectionSettings()
@@ -63,14 +103,14 @@ final class CorrectionTests: XCTestCase {
         XCTAssertThrowsError(try settings.command(display: 1, instrument: 1, observer: common))
     }
 
-    func testCustomObserverEnablesConversionBeforeSelectingTheFileForBothSources() throws {
+    func testCustomObserverEnablesConversionBeforeSelectingTheFileForArgyllSources() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("CorrectionObserverTests-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let reference = root.appendingPathComponent("reference.ti3"), target = root.appendingPathComponent("target.ti3")
         try Data("fixture".utf8).write(to: reference); try Data("fixture".utf8).write(to: target)
         var observer = CalibrationSettings(); observer.observer = root.appendingPathComponent("custom observer.cmf").path
-        for source in CorrectionSource.allCases {
+        for source in [CorrectionSource.instrument, .files] {
             var settings = CorrectionSettings(); settings.kind = .ccmx; settings.source = source
             settings.referenceFile = reference.path; settings.colorimeterFile = target.path
             let args = try settings.command(display: 1, instrument: 1, observer: observer).arguments

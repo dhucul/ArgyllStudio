@@ -17,7 +17,6 @@ struct NativeMonitorOptions {
     let name: String
     let target: MonitorCalibrationTarget?
     let buildProfile: Bool
-    let correction: URL?
 }
 
 struct NativeDisplayRestoreError: LocalizedError {
