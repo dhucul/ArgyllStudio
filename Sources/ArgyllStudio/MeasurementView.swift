@@ -103,7 +103,11 @@ struct MeasurementView: View {
 
     private var actionButton: some View {
         Group {
-            if model.measurementMode == .direct {
+            if model.ambientSession {
+                Button("Go to ambient light") { model.page = .ambient }.buttonStyle(SmallButton())
+            } else if model.reflectiveSession {
+                Button("Go to swatches") { model.page = .swatches }.buttonStyle(SmallButton())
+            } else if model.measurementMode == .direct {
                 switch model.directStage {
                 case nil:
                     Button("Start direct session") { model.startWhiteMeasurement() }
@@ -149,14 +153,14 @@ struct MeasurementView: View {
                 Slider(value: $model.directPatchLevel, in: 0...100, step: 1) { Text("Neutral patch") }
                 Text("\(model.directPatchLevel, specifier: "%.0f")%").monospacedDigit().frame(width: 42, alignment: .trailing)
             }.disabled(!model.canAdjustDirectSpotPatch)
-            if model.directStage == .tile {
+            if !model.reflectiveSession, !model.ambientSession, model.directStage == .tile {
                 Text("Seat the spectrometer on its matching white calibration tile and click Calibrate on tile.")
-            } else if model.directStage == .ready {
+            } else if !model.reflectiveSession, !model.ambientSession, model.directStage == .ready {
                 Text("Align the meter’s measuring aperture with the center dot. The target disappears during each reading.")
             }
             HStack {
                 actionButton
-                if model.directStage != nil {
+                if model.directStage != nil && !model.reflectiveSession && !model.ambientSession {
                     Button(model.directStage == .ready || model.directStage == .tile || model.directStage == .reviewing ? "Finish session" : "Stop session") {
                         model.finishDirectMeasurement()
                     }.buttonStyle(SmallButton())

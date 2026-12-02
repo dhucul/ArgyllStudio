@@ -16,6 +16,8 @@ struct StudioView: View {
                             switch model.page {
                             case .calibration: CalibrationView(model: model)
                             case .measure: MeasurementView(model: model)
+                            case .swatches: ReflectiveSwatchView(model: model)
+                            case .ambient: AmbientLightView(model: model)
                             case .corrections: CorrectionsView(model: model)
                             case .profiles: ProfilesView(model: model)
                             case .advanced: ExpertView(model: model)
@@ -51,7 +53,7 @@ struct StudioView: View {
                     Text("S T U D I O").font(.system(size: 9, weight: .medium)).foregroundStyle(Palette.secondary)
                 }
             }.padding(.top, 54).padding(.bottom, 38).padding(.leading, 25)
-            Eyebrow(text: "Display workspace").padding(.leading, 25).padding(.bottom, 14)
+            Eyebrow(text: "Workspace").padding(.leading, 25).padding(.bottom, 14)
             ForEach(Page.allCases.filter { $0 != .settings }) { page in
                 navButton(page)
             }
@@ -60,7 +62,7 @@ struct StudioView: View {
                 HStack(spacing: 7) {
                     Circle().fill(model.usesNativeToolsOnCurrentPage || !model.available.isEmpty ? Palette.green : Palette.accent)
                         .frame(width: 6, height: 6)
-                    Text(model.usesNativeToolsOnCurrentPage ? "Native monitor tools" : model.legacyToolStatus)
+                    Text(model.usesNativeToolsOnCurrentPage ? "Direct USB" : model.legacyToolStatus)
                         .font(.system(size: 11, weight: .medium))
                 }
                 if model.usesNativeToolsOnCurrentPage && (model.page == .measure || model.page == .calibration) {
@@ -114,6 +116,10 @@ struct StudioView: View {
                 Button("Finish session") { model.finishDirectMeasurement() }.buttonStyle(SmallButton())
             } else if let stage = model.nativeCorrelationStage {
                 Button("Stop capture") { model.stop() }.buttonStyle(SmallButton()).disabled(stage == .stopping)
+            } else if model.reflectiveSession {
+                Button("Stop swatch session") { model.stop() }.buttonStyle(SmallButton()).disabled(model.directStage == .stopping)
+            } else if model.ambientSession {
+                Button("Stop ambient session") { model.stop() }.buttonStyle(SmallButton()).disabled(model.directStage == .stopping)
             } else if model.whiteSession {
                 Button("Stop measurement") { model.stop() }.buttonStyle(SmallButton())
             }

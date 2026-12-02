@@ -29,6 +29,144 @@ final class NativeMeterTests: XCTestCase {
         XCTAssertEqual(reading.spectrum.count, 36)
     }
 
+    func testAmbientIrradianceIsReportedAsIlluminanceAndDarknessHasNoColour() throws {
+        let spectrum = Array(repeating: 1.0, count: NativeSpectralGrid.standard.sampleCount)
+        let reading = try NativeAmbientReading(spectrum: spectrum)
+        XCTAssertEqual(reading.illuminanceLux, 72.98, accuracy: 0.05)
+        XCTAssertEqual(try XCTUnwrap(reading.chromaticityX), 1.0 / 3, accuracy: 0.0001)
+        XCTAssertNotNil(reading.colourTemperatureKelvin)
+        XCTAssertEqual(reading.spectralIrradiance, spectrum)
+
+        let dark = try NativeAmbientReading(spectrum: spectrum.map { _ in 0 })
+        XCTAssertEqual(dark.illuminanceLux, 0)
+        XCTAssertNil(dark.chromaticityX)
+        XCTAssertNil(dark.colourTemperatureKelvin)
+    }
+
+    func testAmbientFactoryFactorsScaleEachSpectralBand() throws {
+        let radiance = Array(repeating: 2.0, count: NativeSpectralGrid.standard.sampleCount)
+        let factors = radiance.indices.map { Double($0 + 1) }
+        let corrected = try I1Pro3Factory.ambientGains(radianceGains: radiance, factors: factors)
+        XCTAssertEqual(corrected, factors.map { 2 * $0 })
+        XCTAssertThrowsError(try I1Pro3Factory.ambientGains(radianceGains: radiance, factors: [1]))
+        XCTAssertThrowsError(try I1Pro3Factory.ambientGains(radianceGains: radiance, factors: [0] + factors.dropFirst()))
+    }
+
+    func testWeakNonzeroAmbientReadingKeepsLuxAndOmitsColour() throws {
+        let spectrum = Array(repeating: 0.0001, count: NativeSpectralGrid.standard.sampleCount)
+        let reading = try NativeAmbientReading(spectrum: spectrum)
+        XCTAssertEqual(reading.illuminanceLux, 0.007298, accuracy: 0.000001)
+        XCTAssertTrue(reading.isBelowColourReportingFloor)
+        XCTAssertNil(reading.chromaticityX)
+        XCTAssertNil(reading.chromaticityY)
+        XCTAssertNil(reading.colourTemperatureKelvin)
+        XCTAssertEqual(reading.spectralIrradiance, spectrum)
+
+        let data = try JSONEncoder().encode(reading)
+        let record = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(try XCTUnwrap(record["illuminanceLux"] as? Double), reading.illuminanceLux, accuracy: 1e-12)
+        XCTAssertNil(record["chromaticityX"])
+        XCTAssertNil(record["chromaticityY"])
+        XCTAssertNil(record["colourTemperatureKelvin"])
+
+        let aboveFloor = try NativeAmbientReading(spectrum: spectrum.map { $0 * 150 })
+        XCTAssertFalse(aboveFloor.isBelowColourReportingFloor)
+        XCTAssertNotNil(aboveFloor.chromaticityX)
+        XCTAssertNotNil(aboveFloor.chromaticityY)
+        XCTAssertNotNil(aboveFloor.colourTemperatureKelvin)
+    }
+
+    func testReflectivePacketsUseTheVisibleExposureAndRejectTruncatedFrames() throws {
+        var bytes = [UInt8](repeating: 0, count: 2 * 564)
+        for (packet, value) in [UInt8(40), 80].enumerated() {
+            let base = packet * 564
+            for cell in 0..<5 { bytes[base + 12 + 2 * cell] = 20 }
+            bytes[base + 24] = value
+            bytes[base + 25] = 1
+            bytes[base + 278] = 77
+            bytes[base + 296] = 150 // Second exposure's first active pixel.
+        }
+        let frames = try NativeI1Pro3Plus.decodeReflectiveBurst(Data(bytes), count: 2)
+        XCTAssertEqual(frames.map { $0.visible.count }, [129, 129])
+        XCTAssertEqual(frames.map { $0.visible[0] }, [20, 20])
+        XCTAssertEqual(frames.map { $0.visible[1] }, [296, 336])
+        XCTAssertEqual(frames.map { $0.visible[128] }, [77, 77])
+        XCTAssertEqual(frames.map { $0.ultraviolet[1] }, [150, 150])
+        XCTAssertThrowsError(try NativeI1Pro3Plus.decodeReflectiveBurst(Data(bytes.dropLast()), count: 2))
+    }
+
+    func testReflectiveApertureSeparatesStandardAndPolarizedCalibrationAndCapture() {
+        for condition in ReflectiveCondition.allCases {
+            for (sensor, onTile) in [(UInt8(1), false), (5, true), (2, false), (6, true)] {
+                let aperture = ReflectiveAperture(sensor: sensor)
+                XCTAssertEqual(aperture.accepts(condition, onTile: onTile), condition.usesPolarizer == (sensor == 2 || sensor == 6))
+                XCTAssertFalse(aperture.accepts(condition, onTile: !onTile))
+            }
+            XCTAssertFalse(ReflectiveAperture(sensor: 0).accepts(condition, onTile: false))
+        }
+    }
+
+    func testUnpolarizedConditionsSeparateFluorescenceFromBaseReflectance() throws {
+        let count = ReflectiveSwatchReading.bandCount
+        func flat(_ value: Double) -> [Double] { Array(repeating: value, count: count) }
+        let model = I1Pro3ReflectanceModel(visibleWhite: flat(500), ultravioletWhite: flat(500),
+            radianceGain: flat(1), reflectedUV: flat(0), fluorescenceShape: flat(1),
+            legacyWeight: flat(0.001), daylightWeight: flat(0.002), cutoffWeight: flat(0.001))
+        try model.validate()
+        let tile = flat(1)
+        let neutral = try model.spectrum(visible: flat(200), ultraviolet: flat(200), tile: tile, condition: .m2)
+        XCTAssertEqual(neutral[8], 0.4, accuracy: 0.00001)
+        let readings = try [ReflectiveCondition.m2, .m0, .m1].map {
+            try model.spectrum(visible: flat(200), ultraviolet: flat(240), tile: tile, condition: $0)[8]
+        }
+        XCTAssertEqual(readings[0], 0.4, accuracy: 0.00001)
+        XCTAssertEqual(readings[1], 0.44, accuracy: 0.00001)
+        XCTAssertEqual(readings[2], 0.48, accuracy: 0.00001)
+        XCTAssertThrowsError(try model.spectrum(visible: flat(200), ultraviolet: flat(240), tile: tile, condition: .m3))
+    }
+
+    func testReflectiveStabilityRejectsMovementBetweenColoursWithEqualAverageSignal() {
+        let first = Array(repeating: 4000.0, count: 64) + Array(repeating: 1000.0, count: 64)
+        let second = Array(repeating: 1000.0, count: 64) + Array(repeating: 4000.0, count: 64)
+        XCTAssertEqual(first.reduce(0, +), second.reduce(0, +))
+
+        let stationary = Array(repeating: first, count: 22)
+        let moving = Array(repeating: first, count: 11) + Array(repeating: second, count: 11)
+        XCTAssertTrue(NativeI1Pro3Plus.reflectiveFramesAreStable(stationary))
+        XCTAssertFalse(NativeI1Pro3Plus.reflectiveFramesAreStable(moving))
+        XCTAssertFalse(NativeI1Pro3Plus.reflectiveFramesAreStable(Array(repeating: first, count: 21) + [second]))
+    }
+
+    func testReflectiveStabilityAcceptsDarkNoiseAndRejectsBrightnessChanges() {
+        let dark = (0..<128).map { $0.isMultiple(of: 2) ? 25.0 : -15.0 }
+        XCTAssertTrue(NativeI1Pro3Plus.reflectiveFramesAreStable([dark, Array(dark.reversed())]))
+
+        let dim = Array(repeating: 2000.0, count: 128)
+        let bright = Array(repeating: 3000.0, count: 128)
+        XCTAssertFalse(NativeI1Pro3Plus.reflectiveFramesAreStable([dim, bright]))
+    }
+
+    func testWhiteTileRatioProducesRelativeD50LabAndKeepsValuesAboveOne() throws {
+        let count = ReflectiveSwatchReading.bandCount
+        XCTAssertEqual(count, 36)
+        let white = (0..<count).map { 100 + Double($0) }
+        let tile = Array(repeating: 0.8, count: count)
+        let spectrum = try ReflectiveSwatchReading.normalize(swatch: white.map { 0.625 * $0 }, white: white, tile: tile)
+        let gray = try ReflectiveSwatchReading(spectrum: spectrum, condition: .m2)
+        XCTAssertEqual(gray.relativeXYZ.x, 48.21, accuracy: 0.02)
+        XCTAssertEqual(gray.relativeXYZ.y, 50, accuracy: 1e-10)
+        XCTAssertEqual(gray.relativeXYZ.z, 41.26, accuracy: 0.02)
+        XCTAssertEqual(gray.lab.x, 76.0693, accuracy: 0.0001)
+        XCTAssertEqual(gray.lab.y, 0, accuracy: 1e-10)
+        XCTAssertEqual(gray.lab.z, 0, accuracy: 1e-10)
+
+        let overOne = try ReflectiveSwatchReading.normalize(swatch: white.map { 1.5 * $0 }, white: white, tile: tile)
+        XCTAssertTrue(overOne.allSatisfy { abs($0 - 1.2) < 1e-10 })
+        let dark = try ReflectiveSwatchReading(spectrum: Array(repeating: 0, count: count), condition: .m3)
+        XCTAssertEqual(dark.lab, .zero)
+        XCTAssertThrowsError(try ReflectiveSwatchReading.normalize(swatch: white, white: [0] + white.dropFirst(), tile: tile))
+    }
+
     func testFineGridPreservesTheCIEScaleAndRecordsItsSampling() throws {
         let standard = try CIE1931.reading(spectrum: Array(repeating: 1, count: NativeSpectralGrid.standard.sampleCount))
         let fine = try CIE1931.reading(spectrum: Array(repeating: 1, count: NativeSpectralGrid.fine.sampleCount), grid: .fine)

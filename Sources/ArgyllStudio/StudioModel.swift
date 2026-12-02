@@ -5,12 +5,14 @@ import CryptoKit
 import UniformTypeIdentifiers
 
 enum Page: String, CaseIterable, Identifiable {
-    case calibration = "Calibration", measure = "White point", corrections = "Corrections", profiles = "Profiles", advanced = "Command lab", settings = "Settings"
+    case calibration = "Calibration", measure = "White point", swatches = "Printed swatches", ambient = "Ambient light", corrections = "Corrections", profiles = "Profiles", advanced = "Command lab", settings = "Settings"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .calibration: return "display"
         case .measure: return "scope"
+        case .swatches: return "swatchpalette"
+        case .ambient: return "sun.max"
         case .corrections: return "waveform.path"
         case .profiles: return "square.stack.3d.up"
         case .advanced: return "terminal"
@@ -61,6 +63,10 @@ private final class ColorFilePickerFilter: NSObject, NSOpenSavePanelDelegate {
 
 enum DirectMeasurementStage {
     case opening, tile, calibrating, ready, reading, reviewing, stopping
+}
+
+private enum DirectMeasurementKind {
+    case display, swatch, ambient
 }
 
 enum DirectInstrument: String, CaseIterable {
@@ -163,6 +169,21 @@ final class StudioModel: ObservableObject {
     @Published var measurementMode: DisplayMeasurementMode = .native
     @Published var showWhitePatch = true
     @Published private(set) var directStage: DirectMeasurementStage?
+    @Published private var directMeasurementKind: DirectMeasurementKind = .display
+    var reflectiveSession: Bool { directMeasurementKind == .swatch }
+    var ambientSession: Bool { directMeasurementKind == .ambient }
+    @Published private(set) var reflectiveReadings: [ReflectiveSwatchReading] = []
+    @Published private(set) var reflectiveDirectory: URL?
+    @Published private(set) var meterAperture: ReflectiveAperture?
+    @Published private(set) var ambientReadings: [NativeAmbientReading] = []
+    @Published private(set) var ambientDirectory: URL?
+    @Published private(set) var ambientLiftedFromTile = false
+    @Published private(set) var ambientDiffuserConfirmed = false
+    @Published var reflectiveCondition: ReflectiveCondition = .m2 {
+        didSet {
+            if reflectiveCondition.usesPolarizer != oldValue.usesPolarizer { recalibrateReflection() }
+        }
+    }
     @Published var directInstrument: DirectInstrument = .spectrometer
     @Published var directDisplayID: UInt32 = 0
     @Published var useNativeCalibration = true
@@ -243,6 +264,8 @@ final class StudioModel: ObservableObject {
     private var directCorrection: (url: URL, document: CorrectionDocument)?
     private var directCorrectionSetup: NativeCorrectionSetup?
     private var directTask: Task<Void, Never>?
+    private var directSpectrometerIdentity: NativeI1Pro3Plus.Identity?
+    private var apertureWatch: Task<Void, Never>?
     private var directPatch: NativeDisplayPatch?
     private var directReadings: [DirectReading] = []
     private var nativeOptions: NativeMonitorOptions?
@@ -269,6 +292,26 @@ final class StudioModel: ObservableObject {
         let measurement: NativeMeterReading
         let uncorrectedMeasurement: NativeMeterReading?
         let correctionPath: String?
+    }
+
+    private struct SwatchSession: Encodable {
+        let meterSerial: UInt32
+        let meterFirmware: String
+        let illuminant = "D50"
+        let observer = "CIE 1931 2°"
+        let startNanometers = ReflectiveSwatchReading.startNanometers
+        let spacingNanometers = ReflectiveSwatchReading.spacingNanometers
+        let readings: [ReflectiveSwatchReading]
+    }
+
+    private struct AmbientSession: Encodable {
+        let meterSerial: UInt32
+        let meterFirmware: String
+        let observer = "CIE 1931 2°"
+        let startNanometers = NativeSpectralGrid.standard.startNanometers
+        let spacingNanometers = NativeSpectralGrid.standard.spacingNanometers
+        let spectralIrradianceUnit = "mW/m²/nm"
+        let readings: [NativeAmbientReading]
     }
 
     init(defaults: any StudioPreferences = UserDefaults.standard,
@@ -330,6 +373,7 @@ final class StudioModel: ObservableObject {
         case .calibration, .settings: return useNativeCalibration
         case .profiles: return useNativeCalibration || selectedProfileMeasuredDisplay != nil
         case .measure: return measurementMode == .direct
+        case .swatches, .ambient: return true
         case .corrections: return usesNativeCorrelation
         case .advanced: return false
         }
@@ -343,11 +387,11 @@ final class StudioModel: ObservableObject {
     }
 
     var directSpotPatchVisible: Bool {
-        !nativeWorkflowActive && (directStage == .ready || directStage == .reading)
+        directMeasurementKind == .display && !nativeWorkflowActive && (directStage == .ready || directStage == .reading)
     }
 
     var canAdjustDirectSpotPatch: Bool {
-        !running || (!nativeWorkflowActive && (directStage == .ready || directStage == .reviewing))
+        !running || (directMeasurementKind == .display && !nativeWorkflowActive && (directStage == .ready || directStage == .reviewing))
     }
     var canStart: Bool { !running && !detecting && !runner.isRunning && !patchRunner.isRunning && available.contains(.dispcal) && calibrationPreviewError == nil }
     var canStartMeasurement: Bool {
@@ -890,9 +934,20 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func startDirectMeasurement(options: NativeMonitorOptions? = nil) {
+    func startReflectiveMeasurement() {
+        guard canStartNativeCalibration else { return }
+        startDirectMeasurement(kind: .swatch)
+    }
+
+    func startAmbientMeasurement() {
+        guard canStartNativeCalibration else { return }
+        startDirectMeasurement(kind: .ambient)
+    }
+
+    private func startDirectMeasurement(options: NativeMonitorOptions? = nil, kind: DirectMeasurementKind = .display) {
         do {
-            let correction = try nativeCorrectionURL.map { url in
+            let correctionURL = kind == .display ? nativeCorrectionURL : nil
+            let correction = try correctionURL.map { url in
                 let document: CorrectionDocument
                 do { document = try CorrectionDocument(url: url) }
                 catch { throw ArgumentError.invalid("Could not read the selected correction \(url.lastPathComponent). Choose it again or clear it.") }
@@ -908,31 +963,55 @@ final class StudioModel: ObservableObject {
                 }
                 return (url: url, document: document)
             }
-            let directory = try newSession(kind: options == nil ? "Direct USB" : "Native monitor calibration")
+            let directory: URL
+            switch kind {
+            case .swatch: directory = try newSession(kind: "Printed swatches", name: "Printed swatches")
+            case .ambient: directory = try newSession(kind: "Ambient light", name: "Ambient light")
+            case .display: directory = try newSession(kind: options == nil ? "Direct USB" : "Native monitor calibration")
+            }
             directCorrection = correction
             nativeOptions = options
             nativeWorkflowActive = options != nil
+            directMeasurementKind = kind
+            switch kind {
+            case .swatch:
+                reflectiveDirectory = directory
+                reflectiveReadings = []
+                showConsole = false
+            case .ambient:
+                ambientDirectory = directory
+                ambientReadings = []
+                showConsole = false
+            case .display:
+                latestReading = nil; whiteReadoutNotice = nil; sessionArchive = SessionReadingArchive()
+            }
             if options != nil {
                 lastProfile = nil; nativeMonitorReport = nil; nativeMonitorFolder = nil
                 nativeInstalledProfileReport = nil; nativeInstalledProfileFolder = nil
             }
             running = true; cancelled = false; sessionFailure = nil
-            currentDirectory = directory; currentTitle = "Connect the \(directInstrument.rawValue)"
+            currentDirectory = directory
+            let instrument = kind == .display ? directInstrument : .spectrometer
+            currentTitle = "Connect the \(instrument.rawValue)"
             status = "Running"; error = nil; notice = nil
-            latestReading = nil; whiteReadoutNotice = nil; sessionArchive = SessionReadingArchive()
             stageIndex = 0; stageCount = 0; directReadings = []; log = ""; patchProgress = nil
             let logURL = directory.appendingPathComponent("native-meter.log")
             sessionLogURL = logURL
             if FileManager.default.createFile(atPath: logURL.path, contents: nil) {
                 logHandle = try? FileHandle(forWritingTo: logURL)
             }
-            awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Native monitor measurement")
+            awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
+                                                               reason: "Direct USB measurement")
             directStage = .opening
             runDirectOperation {
-                if self.directInstrument == .spectrometer {
+                if instrument == .spectrometer {
                     let meter = try await self.directMeter.connect()
                     try Task.checkCancellation()
                     self.appendLog("Connected to i1Pro3 Plus \(meter.serial), firmware \(meter.firmware).\n")
+                    if kind != .display {
+                        self.directSpectrometerIdentity = meter
+                        self.watchMeterAperture()
+                    }
                     self.currentTitle = "Place the spectrometer on its calibration tile"
                     self.directStage = .tile
                 } else {
@@ -948,10 +1027,42 @@ final class StudioModel: ObservableObject {
 
     func calibrateDirectMeter() {
         guard directStage == .tile else { return }
+        if ambientSession { ambientLiftedFromTile = false; ambientDiffuserConfirmed = false }
         directStage = .calibrating
-        currentTitle = "Calibrate wavelength and dark reference"
+        currentTitle = reflectiveSession ? "Measure the white calibration tile" : "Calibrate wavelength and dark reference"
         error = nil
+        let condition = reflectiveCondition
         runDirectOperation {
+            if self.ambientSession {
+                do {
+                    let report = try await self.directMeter.calibrateAmbient()
+                    try Task.checkCancellation()
+                    self.appendLog(report.summary + " Ambient dark and wavelength calibration complete.\n")
+                    self.currentTitle = "Lift the meter off the tile before attaching the diffuser"
+                    self.directStage = .ready
+                } catch let failure as ArgumentError {
+                    try Task.checkCancellation()
+                    self.error = failure.localizedDescription
+                    self.currentTitle = "Place the spectrometer on its calibration tile"
+                    self.directStage = .tile
+                }
+                return
+            }
+            if self.reflectiveSession {
+                do {
+                    let report = try await self.directMeter.calibrateReflection(condition: condition)
+                    try Task.checkCancellation()
+                    self.appendLog(report.summary + " Reflective white calibration complete for \(condition.usesPolarizer ? "M3" : "M0–M2").\n")
+                    self.currentTitle = "Place the meter on a printed swatch"
+                    self.directStage = .ready
+                } catch let failure where failure is ArgumentError || failure is ReflectiveCalibrationRequired {
+                    try Task.checkCancellation()
+                    self.error = failure.localizedDescription
+                    self.currentTitle = "Place the spectrometer on its calibration tile"
+                    self.directStage = .tile
+                }
+                return
+            }
             if self.checkingInstalledProfile {
                 do {
                     _ = try await self.directMeter.connect()
@@ -1092,6 +1203,117 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    func takeReflectiveReading() {
+        guard reflectiveSession, directStage == .ready,
+              let meter = directSpectrometerIdentity, let directory = reflectiveDirectory else { return }
+        directStage = .reading
+        currentTitle = "Measure the printed swatch"
+        error = nil
+        let condition = reflectiveCondition
+        runDirectOperation {
+            let reading: ReflectiveSwatchReading
+            do {
+                reading = try await self.directMeter.measureReflection(condition: condition)
+            } catch is ReflectiveCalibrationRequired {
+                try Task.checkCancellation()
+                self.directStage = .tile
+                self.currentTitle = "Recalibrate the meter on its white tile"
+                return
+            } catch let failure as ArgumentError {
+                try Task.checkCancellation()
+                self.error = failure.localizedDescription
+                self.directStage = .ready
+                self.currentTitle = "Place the meter on a printed swatch"
+                return
+            }
+            try Task.checkCancellation()
+            let readings = self.reflectiveReadings + [reading]
+            let record = SwatchSession(meterSerial: meter.serial, meterFirmware: meter.firmware, readings: readings)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(record).write(to: directory.appendingPathComponent("swatches.json"), options: .atomic)
+            self.reflectiveReadings = readings
+            self.currentTitle = "Swatch \(readings.count) saved"
+            self.directStage = .ready
+        }
+    }
+
+    func recalibrateReflection() {
+        guard reflectiveSession, directStage == .ready else { return }
+        directStage = .tile
+        currentTitle = "Place the spectrometer on its calibration tile"
+    }
+
+    private func watchMeterAperture() {
+        apertureWatch?.cancel()
+        apertureWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.directMeasurementKind != .display else { return }
+                if self.directStage == .tile || self.directStage == .ready {
+                    let aperture = try? await self.directMeter.reflectiveAperture()
+                    guard !Task.isCancelled else { return }
+                    if aperture != self.meterAperture { self.meterAperture = aperture }
+                    if self.ambientSession, self.directStage == .ready {
+                        if aperture == .standard, !self.ambientLiftedFromTile {
+                            self.ambientLiftedFromTile = true
+                            self.currentTitle = "Attach the ambient diffuser"
+                        }
+                        if aperture != .standardReference, self.ambientDiffuserConfirmed {
+                            self.ambientDiffuserConfirmed = false
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+
+    var canConfirmAmbientDiffuser: Bool {
+        ambientSession && directStage == .ready && ambientLiftedFromTile && meterAperture == .standardReference
+    }
+
+    func confirmAmbientDiffuser() {
+        guard canConfirmAmbientDiffuser else { return }
+        ambientDiffuserConfirmed = true
+        currentTitle = "Point the diffuser toward the light you want to check"
+    }
+
+    func takeAmbientReading() {
+        guard canConfirmAmbientDiffuser, ambientDiffuserConfirmed, let directory = ambientDirectory,
+              let meter = directSpectrometerIdentity else { return }
+        directStage = .reading
+        currentTitle = "Measuring ambient light"
+        error = nil
+        runDirectOperation {
+            let reading: NativeAmbientReading
+            do {
+                reading = try await self.directMeter.measureAmbient()
+            } catch let failure as ArgumentError {
+                try Task.checkCancellation()
+                self.error = failure.localizedDescription
+                self.directStage = .ready
+                self.currentTitle = "Check the diffuser and measurement setup"
+                return
+            }
+            try Task.checkCancellation()
+            let readings = self.ambientReadings + [reading]
+            let session = AmbientSession(meterSerial: meter.serial, meterFirmware: meter.firmware, readings: readings)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(session).write(to: directory.appendingPathComponent("ambient.json"), options: .atomic)
+            self.ambientReadings = readings
+            self.currentTitle = "Ambient reading saved"
+            self.directStage = .ready
+        }
+    }
+
+    func recalibrateAmbient() {
+        guard ambientSession, directStage == .ready else { return }
+        ambientDiffuserConfirmed = false
+        directStage = .tile
+        currentTitle = "Remove the diffuser and place the meter on its tile"
+    }
+
     func showDirectSpotPatch() {
         guard directStage == .reviewing, let patch = directPatch else { return }
         guard NSScreen.screens.contains(where: { NativeDisplayPatch.id(of: $0) == directDisplayID }) else {
@@ -1193,11 +1415,16 @@ final class StudioModel: ObservableObject {
     private func endDirectMeasurement(error message: String? = nil) async {
         let returnToProfiles = checkingInstalledProfile && !useNativeCalibration
         directPatch?.close(); directPatch = nil
+        apertureWatch?.cancel()
+        apertureWatch = nil
+        meterAperture = nil
         await directMeter.close()
         await directColorimeter.close()
         directColorimeterSerial = nil
         directCorrection = nil
         directCorrectionSetup = nil
+        directSpectrometerIdentity = nil; directMeasurementKind = .display
+        ambientLiftedFromTile = false; ambientDiffuserConfirmed = false
         nativeOptions = nil; nativeWorkflow = nil; nativeWorkflowActive = false
         pendingNativeProfileCheck = nil; directStage = nil
         if returnToProfiles { page = .profiles }

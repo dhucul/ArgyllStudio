@@ -31,7 +31,7 @@ Build the native `.pkg` installer with:
 bash scripts/build-installer.sh
 ```
 
-The current release is **1.3.19** (build 25). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.19-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+The current release is **1.3.21** (build 27). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.21-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
 
 In **White point → Direct USB**, the patch hides after a reading is saved. Use **Show patch** for another reading or **Finish session** to release the meter. While the patch is visible, use **Close patch** or press Esc. The sidebar shows **Native monitor tools** in native workflows and reads the Homebrew ArgyllCMS version for workflows that use it.
 Choose or clear the measurement correction in **Corrections → Measurement correction**. Direct USB requires a CIE 1931 2° CCMX. New CCMX files record the observer. If an older file has no observer, confirm it when binding the file to the meter, physical display, and preset. Argyll Studio uses ColorSync factory preset information when available and uses the active profile as a fallback. If that identity changes, the app stops applying the correction. Results show **CCMX applied**, and spot session JSON retains the uncorrected XYZ.
@@ -63,7 +63,21 @@ python3 installer/tests/test_installer.py
 
 Node.js is used only to test Installer's JavaScript; end users do not need Python or Node to run the package.
 
+## Printed swatches
+
+Open **Printed swatches → Start swatch session** to use the i1Pro 3 Plus over Direct USB. Choose M0 (legacy UV included), M1 (D50 UV included), M2 (UV cut, the default), or M3 (polarized UV cut). Fit the standard aperture for M0–M2 or the polarizing insert for M3. The app displays the detected aperture and checks it before capture. Seat the instrument on its matching white tile and click **Calibrate on tile**. Move the instrument onto a printed swatch that covers its opening and click **Measure swatch**. M0–M2 share a calibration. Changing between M3 and a standard condition requires a new tile calibration.
+
+The app displays CIELAB under D50 with the CIE 1931 2° observer. **Show saved spectra** opens the session’s `swatches.json` with the selected condition for each reading, Lab, relative XYZ (white Y = 100), and reflectance fractions from 380–730 nm at 10 nm intervals. The app uses the instrument’s factory white reference and fluorescence calibration tables for the native conditions. The native results have yet to be independently validated for ISO 13655 conformity. CIE 2022, *CIE standard illuminant D50*, is bundled unmodified under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). [CIE dataset](https://doi.org/10.25039/CIE.DS.etgmuqt5)
+
+## Ambient light
+
+Open **Ambient light → Start ambient session** with an i1Pro 3 Plus. Calibrate on the matching white tile with the standard aperture and the round diffuser removed. Lift the instrument off the tile, pause until the app prompts you to attach the diffuser, then fit and lock the matching ambient-light diffuser. Click **Confirm diffuser attached**. The instrument’s sensor reports the same value for the standard tile and the attached diffuser, so the app uses the lift and your confirmation to distinguish them.
+
+Hold the diffuser at the measurement location and orient it toward the light you want to check. Click **Measure ambient light** to read illuminance in lux, CIE 1931 2° chromaticity, and correlated colour temperature when available. **Show saved readings** opens `ambient.json` with the full irradiance spectrum from 380–730 nm at 10 nm intervals. The workflow uses Direct USB and the instrument’s factory ambient calibration. [X-Rite ambient measurement instructions](https://www.xrite.com/-/media/xrite/files/manuals_and_userguides/i/1/i1pro-3/i1pro3plus_la_manual_qsg.pdf#page=14)
+
 ## White point and brightness, without profiling
+
+Monitor profiling and on-screen patch measurement both measure the light emitted by the display. The i1Pro 3 Plus uses its matching tile to prepare the meter before display readings.
 
 1. Connect the i1Pro3 Plus by USB and **Refresh devices**.
 2. Open **White point** and select **Native display · -R** to run `dispcal -R -v` with your selected monitor and instrument. **Current calibration · -r** runs `dispcal -r -v` instead. Both use Argyll's monitor patches and return a report. The app opens this page in **Direct USB** mode by default.

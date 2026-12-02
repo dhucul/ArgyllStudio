@@ -60,6 +60,13 @@ public actor NativeI1Pro3Plus {
     private var clock: Double = 0
     private var minimumTicks: UInt32 = 0
     private var calibration: DarkCalibration?
+    private var reflectiveWhite: ReflectiveWhiteCalibration?
+
+    private struct ReflectiveWhiteCalibration {
+        let polarized: Bool
+        let multiplier: Int
+        let capture: I1Pro3ReflectiveCapture
+    }
 
     public init() {}
 
@@ -91,9 +98,14 @@ public actor NativeI1Pro3Plus {
 
     @discardableResult
     public func calibrate() throws -> CalibrationReport {
+        try calibrateWavelengthAndDark(tileSensor: 5)
+    }
+
+    private func calibrateWavelengthAndDark(tileSensor: UInt8) throws -> CalibrationReport {
         calibration = nil
+        reflectiveWhite = nil
         guard let usb, let factory else { throw invalid("Connect the i1Pro3 Plus first.") }
-        guard try adapter(usb) == 5 else { throw invalid("Place the meter on its matching white calibration tile.") }
+        guard try adapter(usb) == tileSensor else { throw invalid("Place the meter on its matching white calibration tile.") }
 
         let shortTicks = minimumTicks
         let longTicks = ticks(for: 2)
@@ -110,7 +122,7 @@ public actor NativeI1Pro3Plus {
         }
         let shift = try Self.stableWavelengthShift(shifts)
         let shortAfter = try average(capture(usb, ticks: shortTicks, count: shortCount))
-        guard try adapter(usb) == 5 else { throw invalid("Keep the spectrometer on the calibration tile until calibration completes.") }
+        guard try adapter(usb) == tileSensor else { throw invalid("Keep the spectrometer on the calibration tile until calibration completes.") }
         let shortAverage = zip(short, shortAfter).map { ($0 + $1) / 2 }
         for (frame, exposure) in [(shortAverage, seconds(shortTicks)), (long, seconds(longTicks))] {
             let limit = frame[0] + factory.darkFixedLimit + exposure * factory.darkVariableLimit
@@ -143,6 +155,20 @@ public actor NativeI1Pro3Plus {
         return try CIE1931.reading(spectrum: grid == .standard ? spectra.standard : spectra.fine, grid: grid)
     }
 
+    @discardableResult
+    public func calibrateAmbient() throws -> CalibrationReport {
+        guard let factory else { throw invalid("Connect the i1Pro 3 Plus first.") }
+        _ = try factory.ambientGains()
+        return try calibrate()
+    }
+
+    /// Fits the ambient correction after the operator has mounted the matched diffuser.
+    /// The i1Pro 3 Plus reports sensor value 5 for both the diffuser and the standard tile.
+    public func measureAmbient() throws -> NativeAmbientReading {
+        let spectra = try captureSpectra(includeFine: false, ambient: true)
+        return try NativeAmbientReading(spectrum: spectra.standard)
+    }
+
     /// Both reconstructions use the same exposure, dark correction, and raw detector samples.
     public func measureSpectralPair() throws -> (standard: NativeMeterReading, fine: NativeMeterReading) {
         let spectra = try captureSpectra(includeFine: true)
@@ -150,12 +176,229 @@ public actor NativeI1Pro3Plus {
                 try CIE1931.reading(spectrum: spectra.fine, grid: .fine))
     }
 
-    private func captureSpectra(includeFine: Bool) throws -> (standard: [Double], fine: [Double]) {
+    public func reflectiveAperture() throws -> ReflectiveAperture {
+        guard let usb else { throw invalid("Connect the i1Pro 3 Plus first.") }
+        return ReflectiveAperture(sensor: try adapter(usb))
+    }
+
+    @discardableResult
+    public func calibrateReflection(condition: ReflectiveCondition = .m2) throws -> CalibrationReport {
+        guard let usb, let factory else { throw invalid("Connect the i1Pro 3 Plus first.") }
+        try checkAperture(usb, condition: condition, onTile: true)
+        let report = try calibrateWavelengthAndDark(tileSensor: condition.usesPolarizer ? 6 : 5)
+        try factory.reflectanceModel.validate()
+        guard let calibration else { throw ReflectiveCalibrationRequired() }
+        var multiplier = 1
+        var white = try captureReflection(usb, factory: factory, calibration: calibration, condition: condition,
+                                          onTile: true, multiplier: multiplier)
+        if condition.usesPolarizer, white.peak > 0 {
+            let ratio = 0.60 * factory.saturation / white.peak
+            multiplier = ratio >= 2 ? max(2, Int(min(8, ratio) / 2) * 2) : 1
+            if multiplier > 1 {
+                white = try captureReflection(usb, factory: factory, calibration: calibration, condition: condition,
+                                              onTile: true, multiplier: multiplier)
+            }
+        }
+        let minimum = (white.ultraviolet.spectrum.max() ?? 0) * 0.001
+        guard minimum > 0, white.ultraviolet.spectrum.allSatisfy({ $0.isFinite && $0 > minimum }) else {
+            throw invalid("The white tile gave too little signal. Check that it is clean and reseat the meter.")
+        }
+        if let visible = white.visible {
+            guard visible.spectrum.indices.allSatisfy({ factory.reflectanceModel.visibleWhite[$0] <= 1 || visible.spectrum[$0] > minimum }) else {
+                throw invalid("The visible exposure on the white tile was too weak. Reseat the meter and try again.")
+            }
+        }
+        reflectiveWhite = ReflectiveWhiteCalibration(polarized: condition.usesPolarizer, multiplier: multiplier, capture: white)
+        return report
+    }
+
+    public func measureReflection(condition: ReflectiveCondition = .m2) throws -> ReflectiveSwatchReading {
+        guard let usb, let factory, let calibration, let reflectiveWhite,
+              reflectiveWhite.polarized == condition.usesPolarizer,
+              calibration.created.duration(to: .now) < .seconds(30 * 60) else {
+            throw ReflectiveCalibrationRequired()
+        }
+        let swatch = try captureReflection(usb, factory: factory, calibration: calibration, condition: condition,
+                                           onTile: false, multiplier: reflectiveWhite.multiplier)
+        let white = reflectiveWhite.capture
+        let spectrum: [Double]
+        if let visible = swatch.visible, let whiteVisible = white.visible {
+            let model = factory.reflectanceModel
+            let visibleSignal = try visible.corrected(to: whiteVisible, bands: model.visibleWhite)
+            let uvSignal = try swatch.ultraviolet.corrected(to: white.ultraviolet, bands: model.ultravioletWhite)
+            let unpolarized = model.visibleWhite.indices.map { band in
+                let reference = model.visibleWhite[band]
+                return reference <= 1 ? 0 : visibleSignal[band] * reference / whiteVisible.spectrum[band]
+            }
+            let ultraviolet = model.ultravioletWhite.indices.map { band in
+                uvSignal[band] * model.ultravioletWhite[band] / white.ultraviolet.spectrum[band]
+            }
+            spectrum = try model.spectrum(visible: unpolarized, ultraviolet: ultraviolet,
+                                          tile: factory.tileReflectance, condition: condition)
+        } else {
+            let signal = try swatch.ultraviolet.corrected(to: white.ultraviolet, bands: white.ultraviolet.spectrum)
+            spectrum = try ReflectiveSwatchReading.normalize(swatch: signal, white: white.ultraviolet.spectrum,
+                                                             tile: factory.tileReflectance)
+        }
+        return try ReflectiveSwatchReading(spectrum: spectrum, condition: condition)
+    }
+
+    private func checkAperture(_ usb: MonitorUSB, condition: ReflectiveCondition, onTile: Bool) throws {
+        let aperture = ReflectiveAperture(sensor: try adapter(usb))
+        guard aperture.accepts(condition, onTile: onTile) else {
+            let target = onTile ? "matching white calibration tile" : "printed swatch"
+            throw invalid("Fit the \(condition.apertureName) and place the meter on the \(target) for \(condition.rawValue).")
+        }
+    }
+
+    private func captureReflection(_ usb: MonitorUSB, factory: I1Pro3Factory, calibration: DarkCalibration,
+                                   condition: ReflectiveCondition, onTile: Bool, multiplier: Int) throws -> I1Pro3ReflectiveCapture {
+        try checkAperture(usb, condition: condition, onTile: onTile)
+        let delta = try temperature(usb) - calibration.temperature
+        guard abs(delta) <= 4 else { throw ReflectiveCalibrationRequired() }
+        let currents = try factory.reflectiveLEDCurrents(polarized: condition.usesPolarizer)
+        let placement = onTile ? "Keep the meter on its matching white calibration tile."
+            : "Hold the meter flat on one colour of the printed swatch."
+
+        try usb.writeControl(0x3a, payload: Data([UInt8(multiplier)]))
+        try checkMeasurementStatus(usb)
+        try usb.writeControl(0x2d, payload: Data(currents))
+        let darkBefore = try reflectiveBurst(usb, frames: 10, multiplier: multiplier, flags: 0)
+        let lit = try reflectiveBurst(usb, frames: 22, multiplier: multiplier, flags: condition.usesPolarizer ? 4 : 3)
+        let darkAfter = try reflectiveBurst(usb, frames: 10, multiplier: multiplier, flags: 0)
+        try checkAperture(usb, condition: condition, onTile: onTile)
+        try Task.checkCancellation()
+
+        let exposure = Double(multiplier) * seconds(minimumTicks)
+        func darkCorrected(_ path: KeyPath<ReflectivePacket, [Double]>) throws -> [[Double]] {
+            let before = average(darkBefore.map { $0[keyPath: path] })
+            let after = average(darkAfter.map { $0[keyPath: path] })
+            for frame in [before, after] {
+                let limit = frame[0] + factory.darkFixedLimit + exposure * factory.darkVariableLimit
+                guard frame.dropFirst().reduce(0, +) / 128 < limit else {
+                    throw invalid("Too much light entered the aperture. \(placement)")
+                }
+            }
+            let dark = zip(before, after).map { ($0 + $1) / 2 }
+            let spectra = try lit.map { packet in
+                let values = packet[keyPath: path].dropFirst()
+                let pixels = zip(values, dark.dropFirst()).map(-)
+                guard !values.contains(65_535), pixels.allSatisfy({ $0 < factory.saturation }) else {
+                    throw invalid("The reflective reading saturated. \(placement)")
+                }
+                return pixels
+            }
+            guard Self.reflectiveFramesAreStable(spectra) else {
+                throw invalid("The reading changed during capture. \(placement)")
+            }
+            return spectra
+        }
+
+        let telemetry = try Self.meanLampTelemetry(lit)
+        let visibleLamp = factory.visibleLamp.spectrum(telemetry: telemetry)
+        let uvLamp = factory.uvLamp.spectrum(telemetry: telemetry)
+        func signal(_ frames: [[Double]], lamp: [Double]) throws -> I1Pro3ReflectiveSignal {
+            let counts = (0..<128).map { cell in
+                frames.reduce(0.0) { $0 + factory.linearize($1[cell]) } / Double(frames.count)
+            }
+            let spectrum = try factory.reflectiveSignal(counts: counts, shift: calibration.shift, deltaTemperature: delta)
+            return I1Pro3ReflectiveSignal(spectrum: spectrum, lamp: lamp)
+        }
+        let uvFrames = try darkCorrected(\.ultraviolet)
+        let peak = uvFrames.lazy.compactMap { $0.max() }.max() ?? 0
+        if condition.usesPolarizer {
+            let model = factory.reflectanceModel
+            let mixedLamp = visibleLamp.indices.map { band in
+                let visible = model.visibleWhite[band], uv = model.ultravioletWhite[band]
+                return (visibleLamp[band] * visible + uvLamp[band] * uv) / (visible + uv)
+            }
+            return try I1Pro3ReflectiveCapture(visible: nil, ultraviolet: signal(uvFrames, lamp: mixedLamp), peak: peak)
+        }
+        let visibleFrames = try darkCorrected(\.visible)
+        return try I1Pro3ReflectiveCapture(visible: signal(visibleFrames, lamp: visibleLamp),
+                                          ultraviolet: signal(uvFrames, lamp: uvLamp), peak: peak)
+    }
+
+    static func reflectiveFramesAreStable(_ frames: [[Double]]) -> Bool {
+        guard let first = frames.first, !first.isEmpty,
+              frames.allSatisfy({ $0.count == first.count }) else { return false }
+
+        let pixelCount = Double(first.count)
+        let reference = first.indices.map { pixel in
+            frames.reduce(0.0) { $0 + $1[pixel] } / Double(frames.count)
+        }
+        let referenceLevel = reference.reduce(0, +) / pixelCount
+        let referenceRMS = sqrt(reference.reduce(0.0) { $0 + $1 * $1 } / pixelCount)
+        let levelLimit = max(40, 0.08 * referenceLevel)
+        // The absolute floor is in detector counts, so a dark swatch's read noise does not look like motion.
+        let spectralLimit = max(40, 0.08 * referenceRMS)
+
+        return frames.allSatisfy { frame in
+            let level = frame.reduce(0, +) / pixelCount
+            let squaredDifference = zip(frame, reference).reduce(0.0) { sum, pair in
+                let difference = pair.0 - pair.1
+                return sum + difference * difference
+            }
+            return abs(level - referenceLevel) <= levelLimit
+                && sqrt(squaredDifference / pixelCount) <= spectralLimit
+        }
+    }
+
+    private func reflectiveBurst(_ usb: MonitorUSB, frames: Int, multiplier: Int,
+                                 flags: UInt32) throws -> [ReflectivePacket] {
+        try Task.checkCancellation()
+        let stride = max(1, multiplier / 2)
+        let warmup = flags == 0 ? 0 : ((77 + stride - 1) / stride) * stride
+        let packets = warmup + frames * stride
+        let words = [UInt32(packets), flags].map(\.littleEndian)
+        let payload = words.withUnsafeBytes { Data($0) }
+        let bytes = try usb.exchange(0x22, payload: payload, length: UInt(packets * 564),
+                                     timeout: 2 + Double(packets) * 2 * seconds(minimumTicks))
+        try checkMeasurementStatus(usb)
+        let decoded = try Self.decodeReflectiveBurst(bytes, count: packets)
+        return (0..<frames).map { decoded[warmup + ($0 + 1) * stride - 1] }
+    }
+
+    struct ReflectivePacket {
+        let visible: [Double]
+        let ultraviolet: [Double]
+        let lampTelemetry: [Double]
+    }
+
+    static func decodeReflectiveBurst(_ data: Data, count: Int) throws -> [ReflectivePacket] {
+        let bytes = [UInt8](data)
+        guard count > 0, bytes.count / 564 == count, bytes.count % 564 == 0 else {
+            throw invalid("The spectrometer returned an incomplete reflective burst.")
+        }
+        return stride(from: 0, to: bytes.count, by: 564).map { start in
+            let voltage = (Double(bytes.little16(start)) / 13_107 + 6.5) / 2.988
+            let thermistor = Double(bytes.little16(start + 4))
+            let temperature = 3490 / (11.70551735703505 - log(65_535 / thermistor - 1)) - 273.15
+            let monitors = (0..<6).map { Double(bytes.little16(start + 552 + 2 * $0)) }
+            return ReflectivePacket(visible: decodeSensorFrame(bytes, offset: start + 12),
+                                    ultraviolet: decodeSensorFrame(bytes, offset: start + 284),
+                                    lampTelemetry: [voltage, temperature] + monitors)
+        }
+    }
+
+    private static func meanLampTelemetry(_ packets: [ReflectivePacket]) throws -> [Double] {
+        let valid = packets.filter { (-20...100).contains($0.lampTelemetry[1]) }
+        guard !valid.isEmpty else { throw invalid("The illumination sensor did not report a valid temperature.") }
+        return (0..<8).map { channel in
+            valid.reduce(0.0) { $0 + $1.lampTelemetry[channel] } / Double(valid.count)
+        }
+    }
+
+    private func captureSpectra(includeFine: Bool, ambient: Bool = false) throws -> (standard: [Double], fine: [Double]) {
         guard let usb, let factory, let calibration else { throw invalid("Calibrate the meter on its tile first.") }
         guard calibration.created.duration(to: .now) < .seconds(30 * 60) else {
             throw invalid("The spectrometer calibration expired. Recalibrate on its tile.")
         }
-        guard try adapter(usb) == 1 else { throw invalid("Remove the calibration tile or ambient adapter and place the meter against the screen.") }
+        let expectedAdapter: UInt8 = ambient ? 5 : 1
+        let placement = ambient ? "Fit the matching ambient-light diffuser before measuring."
+            : "Remove the calibration tile or ambient adapter and place the meter against the screen."
+        guard try adapter(usb) == expectedAdapter else { throw invalid(placement) }
+        let ambientGain = try ambient ? factory.ambientGains() : nil
         let boardTemperature = try temperature(usb)
         guard abs(boardTemperature - calibration.temperature) <= 4 else {
             throw invalid("The meter temperature changed. Recalibrate on its tile.")
@@ -169,7 +412,7 @@ public actor NativeI1Pro3Plus {
         var exposureTicks = ticks(for: min(2, desired))
         for _ in 0..<3 {
             let exposure = seconds(exposureTicks)
-            let sampleCount = min(200, max(2, Int(ceil(1.0 / exposure))))
+            let sampleCount = min(200, max(2, Int(ceil((ambient ? 2.0 : 1.0) / exposure))))
             let frames = try capture(usb, ticks: exposureTicks, count: sampleCount)
             let shield = frames.reduce(0.0) { $0 + $1[0] } / Double(frames.count)
             let dark = calibration.dark(shield: shield, seconds: exposure)
@@ -187,15 +430,17 @@ public actor NativeI1Pro3Plus {
             let normalized = counts.map { $0 / (Double(frames.count) * exposure) }
             let deltaTemperature = boardTemperature - calibration.temperature
             let spectra = factory.spectra(counts: normalized, shift: calibration.shift, deltaTemperature: deltaTemperature,
-                                          includeFine: includeFine)
+                                          includeFine: includeFine, ambientGain: ambientGain)
+            if ambient, try adapter(usb) != expectedAdapter { throw invalid(placement) }
             try Task.checkCancellation()
             return spectra
         }
-        throw invalid("The spectrometer saturated. Lower the displayed patch brightness and retry.")
+        throw invalid(ambient ? "The ambient light saturated the meter." : "The spectrometer saturated. Lower the displayed patch brightness and retry.")
     }
 
     public func close() {
         calibration = nil
+        reflectiveWhite = nil
         factory = nil
         usb = nil
     }
@@ -207,15 +452,20 @@ public actor NativeI1Pro3Plus {
         let bytes = [UInt8](try usb.exchange(0x27, payload: payload, length: UInt(count * 268),
                                             timeout: 2 + Double(count) * seconds(ticks)))
         guard bytes.count == count * 268 else { throw invalid("The spectrometer returned an incomplete sample burst.") }
+        try checkMeasurementStatus(usb)
+        return stride(from: 0, to: bytes.count, by: 268).map { Self.decodeSensorFrame(bytes, offset: $0) }
+    }
+
+    private func checkMeasurementStatus(_ usb: MonitorUSB) throws {
         let status = [UInt8](try usb.readControl(0x2b, length: 4))
         guard status.count == 4, status.little32(0) == 0 else { throw invalid("The spectrometer reported a measurement error.") }
         try Task.checkCancellation()
-        return stride(from: 0, to: bytes.count, by: 268).map { offset in
-            var shield = 0.0
-            for cell in 0..<5 { shield += Double(bytes.little16(offset + 2 * cell)) }
-            let pixels = (0..<128).map { cell in Double(bytes.little16(offset + 12 + 2 * cell)) }
-            return [shield / 5] + pixels
-        }
+    }
+
+    private static func decodeSensorFrame(_ bytes: [UInt8], offset: Int) -> [Double] {
+        let shield = (0..<5).reduce(0.0) { $0 + Double(bytes.little16(offset + 2 * $1)) } / 5
+        let pixels = (0..<128).map { Double(bytes.little16(offset + 12 + 2 * $0)) }
+        return [shield] + pixels
     }
 
     private func average(_ frames: [[Double]]) -> [Double] {
@@ -271,8 +521,16 @@ struct I1Pro3Factory {
     private let maximumWavelengthError: Double
     private let thermalSlope: Double
     private let wavelengths: [Double]
+    private let reflectiveWavelengths: [Double]
+    let tileReflectance: [Double]
+    private let ledCurrents: [UInt32]
+    private let polarizerCurrents: [UInt32]
+    let reflectanceModel: I1Pro3ReflectanceModel
+    let visibleLamp: I1Pro3LampModel
+    let uvLamp: I1Pro3LampModel
     private let referenceSpectrum: [Double]
     private let gains: [Double]
+    private let ambientFactors: [Double]
     private let linearity: [Double]
     private let strayLight: [Double]
 
@@ -299,8 +557,24 @@ struct I1Pro3Factory {
         self.maximumWavelengthError = number(0x4f0)
         self.thermalSlope = number(0x2c4c)
         self.wavelengths = (0..<128).map { number(0x1124 + 4 * $0) }
+        self.reflectiveWavelengths = (0..<128).map { number(0xf24 + 4 * $0) }
+        self.tileReflectance = (0..<36).map { number(0x1c + 4 * $0) }
+        self.ledCurrents = [0x1328, 0x132a, 0x132c, 0x132e, 0x1330].map { bytes.big16(base + $0) }
+        self.polarizerCurrents = [0x1328, 0x132a, 0x2c48, 0x2c4a, 0x1330].map { bytes.big16(base + $0) }
+        func spectrum(_ offset: Int) -> [Double] { (0..<36).map { number(offset + 4 * $0) } }
+        func window(_ offset: Int) -> [Double] {
+            (0..<18).map { number(offset + 4 * $0) } + Array(repeating: 0, count: 18)
+        }
+        self.reflectanceModel = I1Pro3ReflectanceModel(
+            visibleWhite: spectrum(0x2b28), ultravioletWhite: spectrum(0x2bb8), radianceGain: spectrum(0x13c),
+            reflectedUV: window(0x2a98), fluorescenceShape: window(0x2ae0), legacyWeight: window(0x29b4),
+            daylightWeight: window(0x29fc), cutoffWeight: window(0x2a44)
+        )
+        self.visibleLamp = I1Pro3LampModel(visible: true, float: number, byte: { bytes[base + $0] })
+        self.uvLamp = I1Pro3LampModel(visible: false, float: number, byte: { bytes[base + $0] })
         self.referenceSpectrum = (0..<128).map { Double(bytes.big16(base + 0x2f0 + 2 * $0)) }
         self.gains = (0..<36).map { number(0x13c + 4 * $0) }
+        self.ambientFactors = spectrum(0x1cc)
         self.linearity = (0..<4).map { number(0x0c + 4 * $0) }
         let scale = number(0xf20)
         self.strayLight = (0..<(36 * 36)).map { index in
@@ -328,6 +602,29 @@ struct I1Pro3Factory {
 
     func linearize(_ count: Double) -> Double {
         linearity.reversed().reduce(0) { $0 * count + $1 }
+    }
+
+    func reflectiveLEDCurrents(polarized: Bool) throws -> [UInt8] {
+        let currents = polarized ? polarizerCurrents : ledCurrents
+        guard currents[0] > 0, currents.allSatisfy({ $0 <= UInt8.max }),
+              tileReflectance.allSatisfy({ (0.2...1.1).contains($0) }) else {
+            throw invalid("The meter’s factory reflective calibration data is invalid.")
+        }
+        return currents.map(UInt8.init)
+    }
+
+    func reflectiveSignal(counts: [Double], shift: Double, deltaTemperature: Double) throws -> [Double] {
+        guard reflectiveWavelengths.first! < 380, reflectiveWavelengths.last! > 730,
+              zip(reflectiveWavelengths, reflectiveWavelengths.dropFirst()).allSatisfy({ $0 < $1 }) else {
+            throw invalid("The meter’s factory reflective wavelength table is invalid.")
+        }
+        let calibrated = reflectiveWavelengths.indices.map {
+            Self.interpolate(reflectiveWavelengths, index: Double($0) + shift) + thermalSlope * deltaTemperature
+        }
+        // White and sample use the same detector response. Their ratio needs no emissive radiance gain.
+        return Self.reconstructSpectra(detector: Array(counts.reversed()), wavelengths: calibrated,
+                                       gains: Array(repeating: 1, count: 36), strayLight: strayLight,
+                                       includeFine: false).standard
     }
 
     func wavelengthShift(measured: [Double]) throws -> Double {
@@ -359,13 +656,28 @@ struct I1Pro3Factory {
         return best.0
     }
 
+    func ambientGains() throws -> [Double] {
+        try Self.ambientGains(radianceGains: gains, factors: ambientFactors)
+    }
+
+    static func ambientGains(radianceGains: [Double], factors: [Double]) throws -> [Double] {
+        guard radianceGains.count == NativeSpectralGrid.standard.sampleCount, factors.count == radianceGains.count else {
+            throw invalid("The meter’s factory ambient calibration is incomplete.")
+        }
+        let corrected = zip(radianceGains, factors).map(*)
+        guard factors.allSatisfy({ $0.isFinite && $0 > 0 }), corrected.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+            throw invalid("The meter’s factory ambient calibration is invalid.")
+        }
+        return corrected
+    }
+
     func spectra(counts: [Double], shift: Double, deltaTemperature: Double,
-                 includeFine: Bool) -> (standard: [Double], fine: [Double]) {
+                 includeFine: Bool, ambientGain: [Double]? = nil) -> (standard: [Double], fine: [Double]) {
         let calibrated = wavelengths.indices.map {
             Self.interpolate(wavelengths, index: Double($0) + shift) + thermalSlope * deltaTemperature
         }
         return Self.reconstructSpectra(detector: Array(counts.reversed()), wavelengths: calibrated,
-                                       gains: gains, strayLight: strayLight, includeFine: includeFine)
+                                       gains: ambientGain ?? gains, strayLight: strayLight, includeFine: includeFine)
     }
 
     static func reconstructSpectra(detector: [Double], wavelengths: [Double], gains: [Double],
@@ -434,6 +746,12 @@ enum CIE1931 {
     }
 
     static func reading(spectrum: [Double], grid: NativeSpectralGrid = .standard) throws -> NativeMeterReading {
+        let xyz = try tristimulus(spectrum: spectrum, grid: grid)
+        return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: spectrum, spectralGrid: grid,
+                                  minimumChromaticityLuminance: 0.2)
+    }
+
+    static func tristimulus(spectrum: [Double], grid: NativeSpectralGrid) throws -> SIMD3<Double> {
         guard spectrum.count == grid.sampleCount, spectrum.allSatisfy(\.isFinite) else { throw invalid("The meter produced an invalid spectrum.") }
         let observer = try curves.get()
         var xyz = SIMD3<Double>.zero
@@ -442,11 +760,11 @@ enum CIE1931 {
             let index = min(grid.sampleCount - 2, Int(band))
             let intensity = spectrum[index] + (band - Double(index)) * (spectrum[index + 1] - spectrum[index])
             let edgeWeight = row[0] == grid.startNanometers || row[0] == grid.endNanometers ? 0.5 : 1.0
-            // Factory radiance is in mW/(m²·sr·nm); photopic efficacy is 0.683 lm/mW.
+            // The input uses milliwatts per nanometre for radiance or irradiance.
+            // The photopic efficacy is 0.683 lm/mW for either quantity.
             // The observer table is sampled at 1 nm, so each integration step is 1 nm.
             xyz += (0.683 * intensity * edgeWeight) * SIMD3(row[1], row[2], row[3])
         }
-        return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: spectrum, spectralGrid: grid,
-                                  minimumChromaticityLuminance: 0.2)
+        return xyz
     }
 }

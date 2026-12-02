@@ -1,0 +1,5 @@
+CIE 2022, CIE standard illuminant D50, International Commission on Illumination, Vienna, AT.
+Dataset: https://doi.org/10.25039/CIE.DS.etgmuqt5
+License: Creative Commons Attribution-ShareAlike 4.0 International
+https://creativecommons.org/licenses/by-sa/4.0/
+The CIE_std_illum_D50.csv file is distributed unmodified.
