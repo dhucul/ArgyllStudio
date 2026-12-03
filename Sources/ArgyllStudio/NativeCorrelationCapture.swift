@@ -16,6 +16,7 @@ final class NativeCorrelationCapture {
     private let setup: NativeCorrectionSetup
     private let startingProfile: String
     private let reference: NativeI1Pro3Plus
+    private let referenceGrid: NativeSpectralGrid
     private let colorimeter: NativeI1DisplayPro
     private let settings: CorrectionSettings
     private let filename: String
@@ -31,7 +32,7 @@ final class NativeCorrelationCapture {
     }
 
     init(screen: NSScreen, directory: URL, colorimeterName: String, settings: CorrectionSettings,
-         reference: NativeI1Pro3Plus, colorimeter: NativeI1DisplayPro) throws {
+         reference: NativeI1Pro3Plus, referenceGrid: NativeSpectralGrid, colorimeter: NativeI1DisplayPro) throws {
         let display = NativeDisplayPatch.id(of: screen)
         guard let startingProfile = NativeProfileAssignment.fingerprint(display: display) else {
             throw ArgumentError.invalid("ColorSync could not identify the display’s active profile.")
@@ -43,6 +44,7 @@ final class NativeCorrelationCapture {
         setup = try NativeCorrectionSetup.current(display: display)
         self.startingProfile = startingProfile
         self.reference = reference
+        self.referenceGrid = referenceGrid
         self.colorimeter = colorimeter
         self.settings = settings
         filename = try settings.outputName()
@@ -70,7 +72,7 @@ final class NativeCorrelationCapture {
     }
 
     func measureReference(progress: (Int, Int) -> Void) async throws {
-        referenceReadings = try await measureChart(progress: progress) { try await self.reference.measure(grid: .standard) }
+        referenceReadings = try await measureChart(progress: progress) { try await self.reference.measure(grid: self.referenceGrid) }
         await reference.close()
         try checkDisplay()
         try writeChart(referenceReadings, meter: DirectInstrument.spectrometer.rawValue, serial: nil, spectral: true, name: "reference.ti3")
@@ -84,7 +86,7 @@ final class NativeCorrelationCapture {
         var readings: [NativeMeterReading] = []
         for _ in 0..<3 {
             try checkDisplay()
-            readings.append(try await reference.measure(grid: .standard))
+            readings.append(try await reference.measure(grid: referenceGrid))
         }
         closePatch()
         await reference.close()

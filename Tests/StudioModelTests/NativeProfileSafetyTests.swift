@@ -25,6 +25,51 @@ final class NativeProfileSafetyTests: XCTestCase {
                                                                         activeHash: "before"))
     }
 
+    func testOpticalVerificationUsesTheRecordedSpectrometerOrCCMXGrid() throws {
+        var report = NativeMonitorReport(displayName: "Fixture", displayUUID: "uuid", startingProfileHash: nil,
+                                         meter: "i1Pro3 Plus", correction: nil, requested: nil, calibrationUnavailable: nil,
+                                         calibrated: true, targetsMet: nil, targetY: nil, white: .zero, black: .zero,
+                                         whiteError: nil, maximumToneError: nil, maximumProfileYError: 0,
+                                         meanProfileChromaticityError: nil, calibrationChart: [], profileChart: [],
+                                         holdout: [], shadow: nil)
+        let legacy = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(report))
+        XCTAssertNil(legacy.spectralGrid)
+        XCTAssertEqual(legacy.verificationSpectralGrid, .standard)
+        report.spectralGrid = .fine
+        let fine = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(report))
+        XCTAssertEqual(fine.verificationSpectralGrid, .fine)
+
+        let ccmx = try CorrectionDocument(text: """
+            CCMX
+            INSTRUMENT "i1Display Pro"
+            REFERENCE "i1Pro3 Plus"
+            KEYWORD "REFERENCE_SPECTRAL_GRID"
+            REFERENCE_SPECTRAL_GRID "fine"
+            NUMBER_OF_FIELDS 3
+            BEGIN_DATA_FORMAT
+            XYZ_X XYZ_Y XYZ_Z
+            END_DATA_FORMAT
+            NUMBER_OF_SETS 3
+            BEGIN_DATA
+            1 0 0
+            0 1 0
+            0 0 1
+            END_DATA
+            """)
+        var corrected = NativeMonitorReport(displayName: "Fixture", displayUUID: "uuid", startingProfileHash: nil,
+                                            meter: "i1Display Pro", correction: "Fixture.ccmx", requested: nil,
+                                            calibrationUnavailable: nil, calibrated: true, targetsMet: nil, targetY: nil,
+                                            white: .zero, black: .zero, whiteError: nil, maximumToneError: nil,
+                                            maximumProfileYError: 0, meanProfileChromaticityError: nil,
+                                            calibrationChart: [], profileChart: [], holdout: [], shadow: nil)
+        XCTAssertEqual(corrected.verificationSpectralGrid, .standard)
+        corrected.correctionReferenceSpectralGrid = ccmx.referenceSpectralGrid
+        let saved = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(corrected))
+        XCTAssertNil(saved.spectralGrid)
+        XCTAssertEqual(saved.correctionReferenceSpectralGrid, .fine)
+        XCTAssertEqual(saved.verificationSpectralGrid, .fine)
+    }
+
     @MainActor
     func testICCPreflightRejectsAColorSyncValidProfileWithZeroWhite() throws {
         let readings = MonitorCharacterization.chart.map { rgb in

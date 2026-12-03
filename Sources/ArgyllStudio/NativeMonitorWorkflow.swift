@@ -17,6 +17,7 @@ struct NativeMonitorOptions {
     let name: String
     let target: MonitorCalibrationTarget?
     let buildProfile: Bool
+    let spectralGrid: NativeSpectralGrid?
 }
 
 struct NativeDisplayRestoreError: LocalizedError {
@@ -47,6 +48,10 @@ struct NativeMonitorReport: Codable {
     let shadow: MonitorShadowCalibration.Report?
     var startingPresetID: String? = nil
     var evaluatedICC: Bool? = nil
+    var spectralGrid: NativeSpectralGrid? = nil
+    var correctionReferenceSpectralGrid: NativeSpectralGrid? = nil
+
+    var verificationSpectralGrid: NativeSpectralGrid { spectralGrid ?? correctionReferenceSpectralGrid ?? .standard }
 }
 
 @MainActor
@@ -59,13 +64,16 @@ final class NativeMonitorWorkflow {
     private let startingSetup: NativeCorrectionSetup
     private let meter: String
     private let correction: String?
+    private let spectralGrid: NativeSpectralGrid?
+    private let correctionReferenceSpectralGrid: NativeSpectralGrid?
     private let lowLightLimit: Double
     private let read: @MainActor () async throws -> SIMD3<Double>
     private var originalGamma: MonitorGammaTable?
     private var gammaTouched = false
     private var colorSyncCalibration: NativeColorSyncCalibration?
 
-    init(screen: NSScreen, meter: String, correction: String?, lowLightLimit: Double,
+    init(screen: NSScreen, meter: String, correction: String?, spectralGrid: NativeSpectralGrid?,
+         correctionReferenceSpectralGrid: NativeSpectralGrid?, lowLightLimit: Double,
          read: @escaping @MainActor () async throws -> SIMD3<Double>) throws {
         let id = NativeDisplayPatch.id(of: screen)
         guard let uuid = NativeProfileAssignment.identifier(display: id) else {
@@ -81,6 +89,8 @@ final class NativeMonitorWorkflow {
         startingSetup = try NativeCorrectionSetup.current(display: id)
         self.meter = meter
         self.correction = correction
+        self.spectralGrid = spectralGrid
+        self.correctionReferenceSpectralGrid = correctionReferenceSpectralGrid
         self.lowLightLimit = lowLightLimit
         self.read = read
         patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true)
@@ -224,7 +234,8 @@ final class NativeMonitorWorkflow {
                                    maximumProfileYError: predictions.map { abs($0.0.y - $0.1.y) }.max() ?? 0,
                                    meanProfileChromaticityError: errors.isEmpty ? nil : errors.reduce(0, +) / Double(errors.count),
                                    calibrationChart: calibrationChart, profileChart: captured, holdout: holdout, shadow: shadow,
-                                   startingPresetID: startingSetup.preset, evaluatedICC: evaluatedICC)
+                                   startingPresetID: startingSetup.preset, evaluatedICC: evaluatedICC, spectralGrid: spectralGrid,
+                                   correctionReferenceSpectralGrid: correctionReferenceSpectralGrid)
     }
 
     private func checkGamma(_ original: MonitorGammaTable) async throws -> String? {

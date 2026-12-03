@@ -155,6 +155,60 @@ final class MonitorCorrelationTests: XCTestCase {
         XCTAssertThrowsError(try NativeCorrelationChart.validate(reference: [], colorimeter: colorimeterReadings, using: fit))
     }
 
+    func testFineReferenceChartFitsAndExportsItsMeasuredXYZ() throws {
+        let points = NativeCorrelationChart.patches
+        let grid = NativeSpectralGrid.fine
+        let fine = try points.map { rgb in
+            var spectrum = Array(repeating: 0.0, count: grid.sampleCount)
+            spectrum[69] = 15 * rgb.x  // 610 nm
+            spectrum[45] = 9 * rgb.y   // 530 nm
+            spectrum[46] = 15 * rgb.y  // 533⅓ nm
+            spectrum[18] = 9 * rgb.z   // 440 nm
+            spectrum[19] = 15 * rgb.z  // 443⅓ nm
+            return try CIE1931.reading(spectrum: spectrum, grid: grid)
+        }
+        let standard = try fine.map { reading in
+            try CIE1931.reading(spectrum: stride(from: 0, to: grid.sampleCount, by: 3).map { reading.spectrum[$0] })
+        }
+        // Use a full-rank detector response based on the reference with a fixed XYZ scale error.
+        let raw = fine.map {
+            NativeMeterReading(x: $0.x / 1.04, y: $0.y / 1.02, z: $0.z / 0.99,
+                               spectrum: [], minimumChromaticityLuminance: 0)
+        }
+        func chart(_ readings: [NativeMeterReading], spectral: Bool) throws -> String {
+            try NativeCorrelationChart.ti3(readings: readings,
+                    meter: spectral ? "X-Rite i1Pro3 Plus" : "i1Display Pro", serial: nil, display: "Fixture",
+                    displayUUID: "display", presetID: "preset", spectral: spectral)
+        }
+
+        let referenceText = try chart(fine, spectral: true)
+        let table = try CGATSTable(text: referenceText, signatures: ["CTI3"], context: "Reference chart")
+        XCTAssertEqual(table.metadata["SPECTRAL_BANDS"], "106")
+        XCTAssertEqual(table.metadata["SPECTRAL_START_NM"], "380")
+        XCTAssertEqual(table.metadata["SPECTRAL_END_NM"], "730")
+        XCTAssertEqual(table.fields.count, 114)
+        let greenColumn = try XCTUnwrap(table.fields.firstIndex(of: "SPEC_533"))
+        XCTAssertEqual(Double(table.samples[greenColumn]), 15)
+        let reference = try MonitorMeasurements(text: referenceText)
+        let colorimeter = try MonitorMeasurements(text: chart(raw, spectral: false))
+        let fit = try MonitorCorrelation(reference: reference, colorimeter: colorimeter)
+        XCTAssertEqual(fit.fitPatchCount, 21)
+        let document = try CorrectionDocument(text: fit.ccmx(name: "Fine", display: "Fixture", technology: "LCD",
+                                                             refresh: "n", reference: reference, colorimeter: colorimeter))
+        XCTAssertEqual(document.referenceSpectralGrid, .fine)
+        let corrected = try document.correctedReading(raw[0])
+        XCTAssertEqual(corrected.x, fine[0].x, accuracy: 1e-10)
+        XCTAssertEqual(corrected.y, fine[0].y, accuracy: 1e-10)
+        XCTAssertEqual(corrected.z, fine[0].z, accuracy: 1e-10)
+
+        let coarseReference = try MonitorMeasurements(text: chart(standard, spectral: true))
+        XCTAssertNotEqual(try MonitorCorrelation(reference: coarseReference, colorimeter: colorimeter).matrix, fit.matrix)
+
+        var mixed = fine
+        mixed[0] = standard[0]
+        XCTAssertThrowsError(try chart(mixed, spectral: true))
+    }
+
     private func table(_ rows: [(Double, Double, Double, SIMD3<Double>)], reference: Bool, whiteY: Double?) -> String {
         let scale = whiteY.map { 100 / $0 } ?? 1
         let body = rows.map { r, g, b, xyz in

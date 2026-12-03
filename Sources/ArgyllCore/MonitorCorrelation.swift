@@ -194,6 +194,10 @@ public struct MonitorCorrelation {
         let engine = ColorimeterMeasurementEngine.recorded(in: colorimeter.metadata)
         lines += ["KEYWORD \"\(key)\"", "\(key) \"\(engine.rawValue)\""]
         if !technology.isEmpty { lines.append("TECHNOLOGY \"\(value(technology))\"") }
+        let gridKey = NativeCorrelationChart.referenceGridKeyword
+        if let rawGrid = reference.metadata[gridKey], let grid = NativeSpectralGrid(rawValue: rawGrid) {
+            lines += ["KEYWORD \"\(gridKey)\"", "\(gridKey) \"\(grid.rawValue)\""]
+        }
         for key in ["DISPLAY_UUID", "DISPLAY_PRESET_ID"] {
             if let confirmed = reference.metadata[key], !confirmed.isEmpty, colorimeter.metadata[key] == confirmed {
                 lines += ["KEYWORD \"\(key)\"", "\(key) \"\(value(confirmed))\""]

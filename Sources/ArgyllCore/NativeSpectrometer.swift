@@ -686,12 +686,31 @@ struct I1Pro3Factory {
             let width = grid.spacingNanometers
             return (0..<grid.sampleCount).map { band in
                 let center = grid.startNanometers + Double(band) * width
-                // Sample the calibrated detector curve with a normalized triangular filter.
-                return (0..<80).reduce(0.0) { sum, step in
-                    let delta = ((Double(step) + 0.5) / 40 - 1) * width
-                    let sensor = interpolateSpectrum(at: center + delta, wavelengths: wavelengths, values: detector)
-                    return sum + sensor * (1 - abs(delta) / width) / 40
+                // Between detector knots the local interpolant is cubic. Split at each
+                // knot and at the filter apex so the integrand is at most quartic.
+                let left = center - width
+                let right = center + width
+                var cuts = wavelengths.filter { left < $0 && $0 < right }
+                cuts.append(center)
+                cuts.sort()
+                cuts.append(right)
+
+                var lower = left
+                var area = 0.0
+                for upper in cuts where upper > lower {
+                    let half = (upper - lower) / 2
+                    let mid = lower + half
+                    let offset = half * sqrt(3.0 / 5.0)
+                    func weightedSignal(_ wavelength: Double) -> Double {
+                        let value = interpolateSpectrum(at: wavelength, wavelengths: wavelengths, values: detector)
+                        return value * (1 - abs(wavelength - center) / width)
+                    }
+                    // Three-point Gauss–Legendre is exact through degree five.
+                    area += half / 9 * (5 * weightedSignal(mid - offset) + 8 * weightedSignal(mid)
+                                        + 5 * weightedSignal(mid + offset))
+                    lower = upper
                 }
+                return area / width
             }
         }
 
@@ -738,9 +757,23 @@ enum CIE1931 {
         guard let url = Bundle.module.url(forResource: "CIE_xyz_1931_2deg", withExtension: "csv") else {
             throw invalid("The CIE standard observer dataset is missing.")
         }
-        return try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map { line in
-            let row = line.split(separator: ",").compactMap { Double($0) }
-            guard row.count == 4 else { throw invalid("The CIE standard observer dataset is invalid.") }
+        return try parseObserverTable(String(contentsOf: url, encoding: .utf8))
+    }
+
+    static func parseObserverTable(_ csv: String) throws -> [[Double]] {
+        // The bundled CIE 1931 table has one row per whole nanometer from 360 to 830.
+        let wavelengths = 360...830
+        let lines = csv.split(whereSeparator: \.isNewline)
+        guard lines.count == wavelengths.count else {
+            throw invalid("The CIE standard observer dataset is invalid.")
+        }
+        return try zip(wavelengths, lines).map { wavelength, line in
+            let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+            let row = fields.compactMap { Double($0) }
+            guard fields.count == 4, row.count == 4, row.allSatisfy(\.isFinite),
+                  row[0] == Double(wavelength) else {
+                throw invalid("The CIE standard observer dataset is invalid.")
+            }
             return row
         }
     }
@@ -755,15 +788,31 @@ enum CIE1931 {
         guard spectrum.count == grid.sampleCount, spectrum.allSatisfy(\.isFinite) else { throw invalid("The meter produced an invalid spectrum.") }
         let observer = try curves.get()
         var xyz = SIMD3<Double>.zero
-        for row in observer where (grid.startNanometers...grid.endNanometers).contains(row[0]) {
-            let band = (row[0] - grid.startNanometers) / grid.spacingNanometers
-            let index = min(grid.sampleCount - 2, Int(band))
-            let intensity = spectrum[index] + (band - Double(index)) * (spectrum[index + 1] - spectrum[index])
-            let edgeWeight = row[0] == grid.startNanometers || row[0] == grid.endNanometers ? 0.5 : 1.0
-            // The input uses milliwatts per nanometre for radiance or irradiance.
-            // The photopic efficacy is 0.683 lm/mW for either quantity.
-            // The observer table is sampled at 1 nm, so each integration step is 1 nm.
-            xyz += (0.683 * intensity * edgeWeight) * SIMD3(row[1], row[2], row[3])
+        // Split each spectral interval at the observer's 1 nm knots. On each
+        // resulting interval both curves are linear, so their product is quadratic.
+        let firstWavelength = Int(observer[0][0])
+        func observerValue(_ index: Int) -> SIMD3<Double> {
+            let row = observer[index - firstWavelength]
+            return SIMD3(row[1], row[2], row[3])
+        }
+        for band in 0..<(grid.sampleCount - 1) {
+            let start = grid.startNanometers + Double(band) * grid.spacingNanometers
+            let end = grid.startNanometers + Double(band + 1) * grid.spacingNanometers
+            let slope = (spectrum[band + 1] - spectrum[band]) / (end - start)
+            var left = start
+            while left < end {
+                let nm = Int(floor(left))
+                let right = min(end, Double(nm + 1))
+                let base = observerValue(nm)
+                let delta = observerValue(nm + 1) - base
+                let c0 = base + (left - Double(nm)) * delta
+                let c1 = base + (right - Double(nm)) * delta
+                let s0 = spectrum[band] + (left - start) * slope
+                let s1 = spectrum[band] + (right - start) * slope
+                // Exact integral of the two linear factors. 0.683 converts mW to photometric units.
+                xyz += (0.683 * (right - left) / 6) * ((2 * s0 + s1) * c0 + (s0 + 2 * s1) * c1)
+                left = right
+            }
         }
         return xyz
     }

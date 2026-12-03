@@ -1,6 +1,8 @@
 import Foundation
 
 public enum NativeCorrelationChart {
+    static let referenceGridKeyword = "REFERENCE_SPECTRAL_GRID"
+
     private typealias Patch = (rgb: SIMD3<Double>, role: MonitorMeasurements.PatchRole)
 
     private static let chart: [Patch] = {
@@ -67,22 +69,21 @@ public enum NativeCorrelationChart {
 
     public static func ti3(readings: [NativeMeterReading], meter: String, serial: String?, display: String,
                            displayUUID: String, presetID: String, spectral: Bool) throws -> String {
-        guard readings.count == chart.count,
+        let grid = spectral ? readings.first?.spectralGrid : nil
+        guard readings.count == chart.count, !spectral || grid != nil,
               readings.allSatisfy({ reading in
-                  [reading.x, reading.y, reading.z].allSatisfy(\.isFinite)
-                      && (spectral
-                          ? reading.spectralGrid == .standard && reading.spectrum.count == NativeSpectralGrid.standard.sampleCount
-                              && reading.spectrum.allSatisfy(\.isFinite)
-                          : reading.spectrum.isEmpty)
+                  guard [reading.x, reading.y, reading.z].allSatisfy(\.isFinite) else { return false }
+                  guard let grid else { return reading.spectrum.isEmpty }
+                  return reading.spectralGrid == grid && reading.spectrum.count == grid.sampleCount
+                      && reading.spectrum.allSatisfy(\.isFinite)
               }) else {
             throw ArgumentError.invalid("A complete native chart needs finite measurements at every patch.")
         }
         func value(_ text: String) -> String {
             text.replacingOccurrences(of: "\"", with: "'").components(separatedBy: .newlines).joined(separator: " ")
         }
-        let spectralFields = stride(from: 380, through: 730, by: 10).map { "SPEC_\($0)" }
         let role = MonitorMeasurements.PatchRole.field
-        let fields = ["SAMPLE_ID", "RGB_R", "RGB_G", "RGB_B", "XYZ_X", "XYZ_Y", "XYZ_Z", role] + (spectral ? spectralFields : [])
+        var fields = ["SAMPLE_ID", "RGB_R", "RGB_G", "RGB_B", "XYZ_X", "XYZ_Y", "XYZ_Z", role]
         var lines = ["CTI3", "DESCRIPTOR \"Direct USB monitor correlation\"", "ORIGINATOR \"Argyll Studio Direct USB\"",
                      "DEVICE_CLASS \"DISPLAY\"", "COLOR_REP \"RGB_XYZ\"", "DISPLAY \"\(value(display))\"",
                      "KEYWORD \"DISPLAY_UUID\"", "DISPLAY_UUID \"\(value(displayUUID))\"",
@@ -91,8 +92,16 @@ public enum NativeCorrelationChart {
                      "INSTRUMENT_TYPE_SPECTRAL \"\(spectral ? "YES" : "NO")\"", "NORMALIZED_TO_Y_100 \"NO\"",
                      "DISPLAY_TYPE_BASE_ID \"1\"", "DISPLAY_TYPE_REFRESH \"NO\""]
         if let serial { lines += ["KEYWORD \"TARGET_INSTRUMENT_SERIAL\"", "TARGET_INSTRUMENT_SERIAL \"\(value(serial))\""] }
-        if spectral { lines += ["SPECTRAL_BANDS \"36\"", "SPECTRAL_START_NM \"380\"", "SPECTRAL_END_NM \"730\"", "SPECTRAL_NORM \"1\""] }
-        else {
+        if let grid {
+            // CGATS names bands by the nearest whole nanometer. The count and range define the exact grid.
+            fields += (0..<grid.sampleCount).map { band in
+                let wavelength = grid.startNanometers + Double(band) * grid.spacingNanometers
+                return String(format: "SPEC_%03d", Int(wavelength.rounded()))
+            }
+            lines += ["SPECTRAL_BANDS \"\(grid.sampleCount)\"", "SPECTRAL_START_NM \"\(Int(grid.startNanometers))\"",
+                      "SPECTRAL_END_NM \"\(Int(grid.endNanometers))\"", "SPECTRAL_NORM \"1\"",
+                      "KEYWORD \"\(referenceGridKeyword)\"", "\(referenceGridKeyword) \"\(grid.rawValue)\""]
+        } else {
             let engine = ColorimeterMeasurementEngine.keyword
             lines += ["KEYWORD \"\(engine)\"", "\(engine) \"\(ColorimeterMeasurementEngine.directUSB.rawValue)\""]
         }

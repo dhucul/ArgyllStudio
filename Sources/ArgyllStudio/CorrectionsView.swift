@@ -169,6 +169,9 @@ struct CorrectionsView: View {
                 }
             }
             LabeledContent("Reference meter (used first)", value: DirectInstrument.spectrometer.rawValue)
+            SpectrumGridPicker(selection: $model.directSpectralGrid)
+            Text("The reference spectrum grid is used to fit the new CCMX.")
+                .font(.system(size: 11)).foregroundStyle(Palette.secondary)
             Picker("Colorimeter", selection: $model.correlationColorimeter) {
                 ForEach(DirectInstrument.allCases.filter(\.isColorimeter), id: \.self) { meter in
                     Text(meter.rawValue).tag(meter)
@@ -341,6 +344,9 @@ struct CorrectionsView: View {
                 Text(url.path).font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.secondary).textSelection(.enabled)
                 ForEach(["DISPLAY", "TECHNOLOGY", "INSTRUMENT", "REFERENCE", "OBSERVER", "COLORIMETER_MEASUREMENT_ENGINE", "DISPLAY_TYPE_BASE_ID", "DISPLAY_TYPE_REFRESH", "CREATED"], id: \.self) { key in
                     if let value = document.metadata[key] { LabeledContent(key.replacingOccurrences(of: "_", with: " "), value: value).font(.system(size: 11)) }
+                }
+                if let grid = document.referenceSpectralGrid {
+                    LabeledContent("Reference spectrum grid", value: grid.menuLabel).font(.system(size: 11))
                 }
                 if let matrix = document.matrix {
                     Grid(alignment: .trailing, horizontalSpacing: 25, verticalSpacing: 8) {

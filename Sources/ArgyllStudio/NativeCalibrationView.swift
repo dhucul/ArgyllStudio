@@ -13,9 +13,10 @@ struct NativeCalibrationView: View {
             action
         }
         Panel(title: "Display and meter", icon: "display") {
-            if let display = model.installedProfileCheckDisplayName {
+            if let display = model.installedProfileCheckDisplayName, let grid = model.installedProfileCheckSpectralGrid {
                 LabeledContent("Display", value: display)
                 LabeledContent("Reference meter", value: DirectInstrument.spectrometer.rawValue)
+                LabeledContent("Spectrum grid", value: grid.menuLabel)
             } else {
                 Picker("Display", selection: $model.directDisplayID) {
                     Text("Main display").tag(UInt32(0))
@@ -28,7 +29,11 @@ struct NativeCalibrationView: View {
                         Text(meter.rawValue).tag(meter)
                     }
                 }
-                if model.directInstrument.isColorimeter { MeasurementCorrectionStatus(model: model) }
+                if model.directInstrument == .spectrometer {
+                    SpectrumGridPicker(selection: $model.directSpectralGrid)
+                } else {
+                    MeasurementCorrectionStatus(model: model)
+                }
             }
             Text("Keep the display preset, brightness, and ambient-light settings fixed throughout the run.")
                 .font(.system(size: 12)).foregroundStyle(Palette.secondary)
@@ -159,8 +164,14 @@ struct NativeCalibrationView: View {
 
     private func results(_ report: NativeMonitorReport, folder: URL) -> some View {
         Panel(title: "Measured results", subtitle: report.displayName, icon: "checkmark.circle") {
+            if let grid = report.spectralGrid {
+                LabeledContent("Spectrum grid", value: grid.menuLabel)
+            }
             if let correction = report.correction {
                 LabeledContent("CCMX applied", value: correction)
+                if let grid = report.correctionReferenceSpectralGrid {
+                    LabeledContent("CCMX reference spectrum grid", value: grid.menuLabel)
+                }
             }
             if let unavailable = report.calibrationUnavailable {
                 Hint(text: unavailable)

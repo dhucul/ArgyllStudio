@@ -141,12 +141,8 @@ struct MeasurementView: View {
                 }
             }.disabled(model.directStage != nil)
             if model.directInstrument == .spectrometer {
-                Picker("Spectrum grid", selection: $model.directSpectralGrid) {
-                    Text("Standard · 10 nm").tag(NativeSpectralGrid.standard)
-                    Text("Fine grid · 3.33 nm").tag(NativeSpectralGrid.fine)
-                }
-                .help("The fine grid uses the detector samples and this meter’s factory calibration. Spectral sampling does not change the instrument’s optical resolution.")
-                .disabled(!model.canAdjustDirectSpotPatch)
+                SpectrumGridPicker(selection: $model.directSpectralGrid)
+                    .disabled(!model.canAdjustDirectSpotPatch)
             }
             if model.directInstrument.isColorimeter { MeasurementCorrectionStatus(model: model) }
             HStack {

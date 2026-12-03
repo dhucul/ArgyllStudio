@@ -91,6 +91,16 @@ final class StudioModelTests: XCTestCase {
     }
 
     @MainActor
+    func testSharedDirectUSBSpectrumGridRestoresTheLastSelection() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        XCTAssertEqual(fixture.model.directSpectralGrid, .standard)
+        fixture.model.directSpectralGrid = .fine
+        XCTAssertEqual(StudioModel(defaults: fixture.defaults).directSpectralGrid, .fine)
+        fixture.model.directSpectralGrid = .standard
+        XCTAssertEqual(StudioModel(defaults: fixture.defaults).directSpectralGrid, .standard)
+    }
+
+    @MainActor
     func testDirectUSBCorrectionCanStartWithoutArgyllOrImportedCharts() throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
         let model = fixture.model

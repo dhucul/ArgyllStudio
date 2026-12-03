@@ -198,7 +198,8 @@ final class StudioModel: ObservableObject {
     @Published private var pendingNativeProfileCheck: InstalledProfileCheck?
     var checkingInstalledProfile: Bool { pendingNativeProfileCheck != nil }
     var installedProfileCheckDisplayName: String? { pendingNativeProfileCheck?.session.displayName }
-    @Published var directSpectralGrid: NativeSpectralGrid = .standard
+    var installedProfileCheckSpectralGrid: NativeSpectralGrid? { pendingNativeProfileCheck?.session.verificationSpectralGrid }
+    @Published var directSpectralGrid: NativeSpectralGrid = .standard { didSet { persist() } }
     @Published var directPatchLevel = 100.0 {
         didSet { directPatch?.update(level: directPatchLevel / 100) }
     }
@@ -326,6 +327,9 @@ final class StudioModel: ObservableObject {
         if let raw = defaults.string(forKey: "correlationColorimeter"), let meter = DirectInstrument(rawValue: raw), meter.isColorimeter {
             correlationColorimeter = meter
         }
+        if let raw = defaults.string(forKey: "directSpectralGrid"), let grid = NativeSpectralGrid(rawValue: raw) {
+            directSpectralGrid = grid
+        }
         settings.observer = CIEObserver.commandValue(settings.observer)
         let savedBinaryPath = defaults.string(forKey: "binaryPath") ?? ""
         binaryPath = ToolLocator.directory(preferred: savedBinaryPath)?.path ?? (savedBinaryPath.isEmpty ? "/opt/homebrew/bin" : savedBinaryPath)
@@ -346,6 +350,7 @@ final class StudioModel: ObservableObject {
         defaults.set(try? JSONEncoder().encode(settings), forKey: "calibrationSettings")
         defaults.set(try? JSONEncoder().encode(correctionSettings), forKey: "correctionSettings")
         defaults.set(correlationColorimeter.rawValue, forKey: "correlationColorimeter")
+        defaults.set(directSpectralGrid.rawValue, forKey: "directSpectralGrid")
         defaults.set(binaryPath, forKey: "binaryPath")
         defaults.set(outputPath, forKey: "outputPath")
     }
@@ -471,7 +476,8 @@ final class StudioModel: ObservableObject {
             let screen = try selectedNativeDisplay()
             let directory = try newSession(kind: "Direct USB correction", root: measurementChartsDirectory, name: screen.localizedName)
             let capture = try NativeCorrelationCapture(screen: screen, directory: directory, colorimeterName: correlationColorimeter.rawValue,
-                                                       settings: correctionSettings, reference: directMeter, colorimeter: directColorimeter)
+                                                       settings: correctionSettings, reference: directMeter, referenceGrid: directSpectralGrid,
+                                                       colorimeter: directColorimeter)
             resetCorrectionProgress()
             pendingCorrectionObserver = nil
             correlationResult = nil; correlationReportURL = nil; correlationWhiteCheck = nil; correlationSpotWhite = nil
@@ -889,7 +895,9 @@ final class StudioModel: ObservableObject {
             return
         }
         let target = nativeWorkflowKind.includesCalibration ? MonitorCalibrationTarget(luminance: y, whitePoint: nativeWhitePoint, tone: nativeTone) : nil
-        startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target, buildProfile: nativeWorkflowKind.includesProfile))
+        let grid = directInstrument == .spectrometer ? directSpectralGrid : nil
+        startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target,
+                                                             buildProfile: nativeWorkflowKind.includesProfile, spectralGrid: grid))
     }
 
     func startWhiteMeasurement() {
@@ -1110,12 +1118,14 @@ final class StudioModel: ObservableObject {
             directCorrectionSetup = try bindCorrection(correction.document, screen: screen)
             appendLog("CCMX active: \(correction.url.path)\n")
         }
-        if nativeOptions != nil {
+        if let options = nativeOptions {
             let meter = directInstrument
+            let grid = options.spectralGrid
             let workflow = try NativeMonitorWorkflow(screen: screen, meter: meter.rawValue,
-                                                     correction: directCorrection?.url.lastPathComponent,
+                                                     correction: directCorrection?.url.lastPathComponent, spectralGrid: grid,
+                                                     correctionReferenceSpectralGrid: directCorrection?.document.referenceSpectralGrid,
                                                      lowLightLimit: meter == .spectrometer || directCorrection != nil ? 0.2 : 0) { [unowned self] in
-                let (reading, _) = try await self.readDirectMeter()
+                let (reading, _) = try await self.readDirectMeter(grid: grid ?? .standard)
                 return SIMD3(reading.x, reading.y, reading.z)
             }
             nativeWorkflow = workflow
@@ -1338,7 +1348,7 @@ final class StudioModel: ObservableObject {
         directStage = .reviewing
     }
 
-    private func readDirectMeter(grid: NativeSpectralGrid = .standard) async throws -> (reading: NativeMeterReading, raw: NativeMeterReading?) {
+    private func readDirectMeter(grid: NativeSpectralGrid) async throws -> (reading: NativeMeterReading, raw: NativeMeterReading?) {
         if directInstrument == .spectrometer { return (try await directMeter.measure(grid: grid), nil) }
         guard let correction = directCorrection else { return (try await directColorimeter.measure(), nil) }
         guard let setup = directCorrectionSetup else {

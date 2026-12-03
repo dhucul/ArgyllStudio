@@ -39,7 +39,7 @@ enum NativeInstalledProfileVerification {
             try control.verifyCurrentAssignment()
             try await patch.settleForReading(rgb: rgb, delay: .milliseconds(400))
             try control.verifyCurrentAssignment()
-            let sample = try await meter.measure()
+            let sample = try await meter.measure(grid: session.verificationSpectralGrid)
             try control.verifyCurrentAssignment()
             return SIMD3(sample.x, sample.y, sample.z)
         }

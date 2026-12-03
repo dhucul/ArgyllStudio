@@ -1,6 +1,28 @@
 import SwiftUI
 import ArgyllCore
 
+struct SpectrumGridPicker: View {
+    @Binding var selection: NativeSpectralGrid
+
+    var body: some View {
+        Picker("Spectrum grid", selection: $selection) {
+            ForEach(NativeSpectralGrid.allCases, id: \.self) { grid in
+                Text(grid.menuLabel).tag(grid)
+            }
+        }
+        .help("Shared by Direct USB spectrometer measurements in White point, Calibration, and Corrections. The grid sets the wavelength spacing of the reconstructed spectrum.")
+    }
+}
+
+extension NativeSpectralGrid {
+    var menuLabel: String {
+        switch self {
+        case .standard: "Standard · 10 nm"
+        case .fine: "Fine grid · 3.33 nm"
+        }
+    }
+}
+
 struct MeasurementCorrectionStatus: View {
     @ObservedObject var model: StudioModel
 

@@ -185,6 +185,62 @@ final class NativeMeterTests: XCTestCase {
         XCTAssertNil(try JSONDecoder().decode(NativeMeterReading.self, from: legacyData).spectralGrid)
     }
 
+    func testObserverTableRequiresCompleteOrderedFiniteRows() throws {
+        let rows = (360...830).map { "\($0),0.1,0.2,0.3" }
+        XCTAssertEqual(try CIE1931.parseObserverTable(rows.joined(separator: "\r\n")).count, rows.count)
+        XCTAssertThrowsError(try CIE1931.parseObserverTable(""))
+        XCTAssertThrowsError(try CIE1931.parseObserverTable(rows.dropLast().joined(separator: "\n")))
+
+        for badRow in ["532,0.1,0.2,0.3", "533.5,0.1,0.2,0.3", "533,0.1,nan,0.3",
+                       "533,0.1,,0.3", "533,0.1,0.2,0.3,"] {
+            var invalid = rows
+            invalid[533 - 360] = badRow
+            XCTAssertThrowsError(try CIE1931.parseObserverTable(invalid.joined(separator: "\n")), badRow)
+        }
+    }
+
+    func testFineGridIntegratesPeakBetweenObserverSamples() throws {
+        var spectrum = Array(repeating: 0.0, count: NativeSpectralGrid.fine.sampleCount)
+        spectrum[46] = 1 // Peak at 533⅓ nm, with zeros at 530 and 536⅔ nm.
+        let xyz = try CIE1931.tristimulus(spectrum: spectrum, grid: .fine)
+        // Independent rational-arithmetic Simpson integration on 1/3 nm intervals.
+        XCTAssertEqual(xyz.x, 0.46760255270203704, accuracy: 1e-12)
+        XCTAssertEqual(xyz.y, 2.045123462244074, accuracy: 1e-12)
+        XCTAssertEqual(xyz.z, 0.07687818698035186, accuracy: 1e-12)
+    }
+
+    func testTriangularBandsIntegrateCurvatureOnIrregularDetectorGrid() {
+        let wavelengths = (0..<128).map { 350.0 + 3.5 * Double($0) + 0.2 * sin(Double($0)) }
+        let detector = wavelengths.map { pow(($0 - 555) / 100, 2) }
+        let count = NativeSpectralGrid.standard.sampleCount
+        let spectra = I1Pro3Factory.reconstructSpectra(detector: detector, wavelengths: wavelengths,
+            gains: Array(repeating: 1, count: count), strayLight: Array(repeating: 0, count: count * count),
+            includeFine: true)
+        for (grid, values) in [(NativeSpectralGrid.standard, spectra.standard), (.fine, spectra.fine)] {
+            for (band, value) in values.enumerated() {
+                let width = grid.spacingNanometers
+                let center = grid.startNanometers + Double(band) * width
+                // A normalized symmetric triangular kernel has variance width²/6.
+                let expected = (pow(center - 555, 2) + width * width / 6) / 10000
+                XCTAssertEqual(value, expected, accuracy: 1e-12)
+            }
+        }
+    }
+
+    func testTriangularBandsIntegrateAcrossChangingDetectorCubics() {
+        // Alternating 3 and 4 nm gaps with a single detector peak at 532 nm.
+        let wavelengths = (0..<128).map { Double(350 + 3 * $0 + $0 / 2) }
+        var detector = Array(repeating: 0.0, count: wavelengths.count)
+        detector[52] = 1
+        let count = NativeSpectralGrid.standard.sampleCount
+        let spectra = I1Pro3Factory.reconstructSpectra(detector: detector, wavelengths: wavelengths,
+            gains: Array(repeating: 1, count: count), strayLight: Array(repeating: 0, count: count * count),
+            includeFine: true)
+        // Exact references from Boole’s rule in rational arithmetic on each quartic piece.
+        XCTAssertEqual(spectra.standard[15], 694483.0 / 2310000, accuracy: 1e-12)
+        XCTAssertEqual(spectra.fine[46], 33751.0 / 63000, accuracy: 1e-12)
+    }
+
     func testFineGridReconstructsTheDetectorCurveAndUsesFactoryCorrections() {
         let wavelength = (0..<128).map { 351 + Double($0) * 3.5 }
         let standardCount = NativeSpectralGrid.standard.sampleCount
