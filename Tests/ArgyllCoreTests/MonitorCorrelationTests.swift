@@ -158,6 +158,7 @@ final class MonitorCorrelationTests: XCTestCase {
     func testFineReferenceChartFitsAndExportsItsMeasuredXYZ() throws {
         let points = NativeCorrelationChart.patches
         let grid = NativeSpectralGrid.fine
+        let slit = "v1:" + String(repeating: "b", count: 64)
         let fine = try points.map { rgb in
             var spectrum = Array(repeating: 0.0, count: grid.sampleCount)
             spectrum[69] = 15 * rgb.x  // 610 nm
@@ -165,7 +166,7 @@ final class MonitorCorrelationTests: XCTestCase {
             spectrum[46] = 15 * rgb.y  // 533⅓ nm
             spectrum[18] = 9 * rgb.z   // 440 nm
             spectrum[19] = 15 * rgb.z  // 443⅓ nm
-            return try CIE1931.reading(spectrum: spectrum, grid: grid)
+            return try CIE1931.reading(spectrum: spectrum, grid: grid, slitFunctionID: slit)
         }
         let standard = try fine.map { reading in
             try CIE1931.reading(spectrum: stride(from: 0, to: grid.sampleCount, by: 3).map { reading.spectrum[$0] })
@@ -186,7 +187,9 @@ final class MonitorCorrelationTests: XCTestCase {
         XCTAssertEqual(table.metadata["SPECTRAL_BANDS"], "106")
         XCTAssertEqual(table.metadata["SPECTRAL_START_NM"], "380")
         XCTAssertEqual(table.metadata["SPECTRAL_END_NM"], "730")
-        XCTAssertEqual(table.fields.count, 114)
+        XCTAssertEqual(table.fields.count, 115)
+        let correctionColumn = try XCTUnwrap(table.fields.firstIndex(of: "SLIT_CORRECTION_APPLIED"))
+        XCTAssertEqual(table.samples[correctionColumn], "YES")
         let greenColumn = try XCTUnwrap(table.fields.firstIndex(of: "SPEC_533"))
         XCTAssertEqual(Double(table.samples[greenColumn]), 15)
         let reference = try MonitorMeasurements(text: referenceText)
@@ -196,6 +199,8 @@ final class MonitorCorrelationTests: XCTestCase {
         let document = try CorrectionDocument(text: fit.ccmx(name: "Fine", display: "Fixture", technology: "LCD",
                                                              refresh: "n", reference: reference, colorimeter: colorimeter))
         XCTAssertEqual(document.referenceSpectralGrid, .fine)
+        XCTAssertEqual(document.referenceSlitFunctionID, slit)
+        XCTAssertEqual(document.referencePatchProtocolID, NativePatchProtocol.identifier)
         let corrected = try document.correctedReading(raw[0])
         XCTAssertEqual(corrected.x, fine[0].x, accuracy: 1e-10)
         XCTAssertEqual(corrected.y, fine[0].y, accuracy: 1e-10)
@@ -204,8 +209,27 @@ final class MonitorCorrelationTests: XCTestCase {
         let coarseReference = try MonitorMeasurements(text: chart(standard, spectral: true))
         XCTAssertNotEqual(try MonitorCorrelation(reference: coarseReference, colorimeter: colorimeter).matrix, fit.matrix)
 
+        let rawChart = try chart(raw, spectral: false)
+        let patchTag = "\(NativePatchProtocol.chartKeyword) \"\(NativePatchProtocol.identifier)\""
+        let mismatched = try MonitorMeasurements(text: rawChart.replacingOccurrences(of: patchTag,
+                                                    with: "\(NativePatchProtocol.chartKeyword) \"LEGACY_DESKTOP\""))
+        XCTAssertThrowsError(try MonitorCorrelation(reference: reference, colorimeter: mismatched))
+        let untagged = try MonitorMeasurements(text: rawChart.replacingOccurrences(of: patchTag + "\n", with: ""))
+        XCTAssertThrowsError(try MonitorCorrelation(reference: reference, colorimeter: untagged))
+        let untaggedReference = try MonitorMeasurements(text: referenceText.replacingOccurrences(of: patchTag + "\n", with: ""))
+        XCTAssertNoThrow(try MonitorCorrelation(reference: untaggedReference, colorimeter: untagged))
+
         var mixed = fine
+        let example = fine[0]
+        mixed[0] = NativeMeterReading(x: 0, y: 0, z: 0, spectrum: Array(repeating: 0, count: grid.sampleCount),
+                                      spectralGrid: grid, minimumChromaticityLuminance: example.minimumChromaticityLuminance,
+                                      slitFunctionID: slit, slitCorrectionApplied: false)
+        let partiallyCorrected = try CGATSTable(text: chart(mixed, spectral: true), signatures: ["CTI3"], context: "Reference chart")
+        XCTAssertEqual(partiallyCorrected.samples[correctionColumn], "NO")
+
         mixed[0] = standard[0]
+        XCTAssertThrowsError(try chart(mixed, spectral: true))
+        mixed[0] = try CIE1931.reading(spectrum: fine[0].spectrum, grid: .fine)
         XCTAssertThrowsError(try chart(mixed, spectral: true))
     }
 

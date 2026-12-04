@@ -10,6 +10,7 @@ struct AmbientLightView: View {
     var body: some View {
         PageIntro(eyebrow: "Direct USB", title: "Ambient light", detail: "Measure illuminance and the colour of the light at your workspace.")
         Panel(title: "i1Pro 3 Plus", icon: "sun.max") {
+            SlitFunctionControls(model: model, mode: .ambient)
             Text(instruction).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
             HStack {
                 action
@@ -22,6 +23,10 @@ struct AmbientLightView: View {
             }
         }
         Panel(title: "Latest reading", subtitle: "CIE 1931 2°", icon: "scope") {
+            if let identifier = latest?.slitFunctionID {
+                Text(latest?.slitCorrectionApplied == true ? "Slit correction applied" : "Slit correction skipped")
+                    .font(.system(size: 11)).foregroundStyle(Palette.secondary).help(identifier)
+            }
             HStack(spacing: 20) {
                 Metric(label: "Illuminance", value: illuminanceText, unit: "lx")
                 if latest?.isBelowColourReportingFloor != true {

@@ -58,6 +58,49 @@ Command lab also accepts a custom `.cmf` observer file, for example `-Q '/path/M
 
 References: [Argyll observer options and Y caveat](https://www.argyllcms.com/doc/dispcal.html#Q), [CIE standard observers and visual fields](https://www.cie.co.at/publications/colorimetry-part-1-cie-standard-colorimetric-observers-0), [ICC colorimetry assumptions](https://registry.color.org/colorimetry-data/), and [ICC recommendations on tristimulus calculation](https://color.org/technotes/ICC_TN-06-2025_Recommendations_on_calculation_of_tristimulus_values.pdf).
 
+## Display patches (Direct USB)
+
+Direct USB display measurements use the same centered 10% area patch on black for spot reads, calibration charts, both meter passes in CCMX capture, and optical ICC verification. The center crossbar is shown for placement. The app clears it before the first read, keeps the black surround visible through each automated chart, and waits 300 ms after presenting each patch before sampling. Press Esc to stop while the surround covers the selected display.
+
+The pointer is hidden during presentation and restored when it ends. The app discards interrupted captures if the patch becomes hidden, the active Space changes, or Argyll Studio loses focus. CCMX fitting requires matching patch protocol tags when either chart declares one. Older ICCs can still be installed. Optical verification requires a calibration recorded with the current patch protocol.
+
+## Slit-function comparison (Direct USB)
+
+Load a measured profile before starting a Direct USB session. The connected meter must match the profile's serial number. The emissive profile selection is shared across **White point**, **Calibration**, and **Corrections → CCMX → Direct USB**.
+
+| Workflow | How it uses the profile |
+| --- | --- |
+| White point | Saves paired baseline and corrected readings from one exposure on the 3.33 nm grid. Choose a neutral, primary, or secondary patch. |
+| Calibration | Uses corrected spectra for native calibration, profiling, and measurement of validation patches. The session report records the profile fingerprint. |
+| CCMX | Uses corrected spectra for the reference chart and its independent white check. The reference chart and fitted CCMX record the profile fingerprint. |
+| Profiles | The optical ICC check reuses the exact emissive profile recorded by Calibration or its CCMX reference. Keep the session's `slit-function.json` beside the ICC or load the matching profile in Calibration. |
+| Ambient light | Uses a diffuser-specific profile at 3.33 nm before calculating illuminance and colour. |
+| Printed swatches | Uses a profile for the current M0–M3 condition on the 10 nm normalized reflectance spectrum before calculating D50 XYZ and Lab. |
+
+The comparison and corrections use CIE 1931 2°. Remove the profile selection in the relevant tab with **Clear slit function**.
+
+Use the following fields in the JSON profile.
+
+| Field | Value |
+| --- | --- |
+| `version` | `1` |
+| `meterSerial` | Numeric serial number reported by the driver |
+| `mode` | `emissive`, `ambient`, `M0`, `M1`, `M2`, or `M3`. Existing files with this field omitted are emissive profiles. |
+| `offsetStepNanometers` | `3.3333333333333335` for emissive or ambient. Use `10` for M0–M3. |
+| `lines` | Array in ascending order of true source wavelength, spanning at least 380–730 nm |
+| `lines[].wavelengthNanometers` | Known central wavelength of the narrow-line calibration source |
+| `lines[].response` | Finite, nonnegative samples with positive area. Use the same odd length for every line. Use 3–105 samples for emissive or ambient and 3–35 for M0–M3. The middle sample corresponds to zero offset from the true source wavelength. |
+
+Characterize the effective response at independently known wavelengths for the intended optical setup and processing stage. For emissive and ambient, use the calibrated fine-grid reconstruction and include the diffuser in ambient mode. For swatches, characterize the response of the normalized reflectance result in the selected condition. Sample each response at the listed offset spacing around the known line wavelength. Include its tails and use enough calibration lines to capture changes in shape across the visible range. The nominal optical resolution alone does not specify this response. [CIE guidance on bandpass and measurement interval](https://www.cie.co.at/publications/effect-instrumental-bandpass-function-and-measurement-interval-spectral-quantities)
+
+The solver interpolates unit-area responses between the measured lines and applies nonnegative regularized least squares before XYZ integration. It models spectral support over 380–730 nm. Treat spectra with significant energy near the limits cautiously. White point's `spectra.json` stores device RGB, display identity information when available, both spectra and XYZ triples, the observer, algorithm version, and the profile SHA-256. Ambient and swatch readings record the applied profile fingerprint. Sessions archive loaded profiles, and CCMX copies carry a fingerprint-named companion JSON when the profile is available.
+
+Slit correction retains the baseline spectrum and XYZ for emissive readings below 0.2 cd/m², and the baseline spectrum and lux reading for ambient readings below 1 lx. The CCMX reference chart records whether correction was applied to each patch. Swatch deconvolution preserves wavelength-independent reflectance across the measured range, including the first and last bands. Optical verification requires the original profile and slit-correction algorithm revision to match.
+
+For Studio Display XDR verification, select a CIE 1931 reference preset such as **Photography (P3-D65)**. Keep the preset, brightness, patch size, screen position and surround fixed. Repeat white, RGB, CMY and several neutral levels with the i1Pro 3 Plus and an independent reference spectroradiometer set to CIE 1931. The comparison uses the app's SDR device-RGB patches. Apple's general-use XDR presets use Apple CMF 2026 and require that observer for a preset-accuracy assessment. [Apple display measurement guidance](https://support.apple.com/en-ca/105101)
+
+Compare each paired exposure to the matching reference patch. Use absolute Y error in cd/m² and chromaticity error in CIE 1976 Δu′v′. For XYZ let `D = X + 15Y + 3Z`, `u′ = 4X/D` and `v′ = 9Y/D`. Score chromaticity only when both branches and the reference are in range and the baseline is at least 0.2 cd/m². Compare per-patch bias and repeatability as well as average and worst errors, and account for the reference's uncertainty before treating an improvement as real.
+
 ## Apple CMF 2026 and imported observers
 
 **Version 1.2 adds the import and command support. It does not bundle Apple's CMF 2026 curves.** No public download containing the full Apple X/Y/Z sensitivity tables was found during implementation. Apple's published D65 target coordinates do not contain those tables. Selecting the Apple option without imported data disables guided measurements and displays the reason; it never substitutes CIE 1931 or CIE 2015.

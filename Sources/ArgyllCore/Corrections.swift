@@ -155,6 +155,8 @@ public struct CorrectionDocument {
     public var referenceSpectralGrid: NativeSpectralGrid? {
         metadata[NativeCorrelationChart.referenceGridKeyword].flatMap(NativeSpectralGrid.init(rawValue:))
     }
+    public var referenceSlitFunctionID: String? { metadata[SlitFunction.keyword] }
+    public var referencePatchProtocolID: String? { metadata[NativePatchProtocol.chartKeyword] }
     public let wavelengthRange: String?
     public let text: String
     public var title: String { metadata["DESCRIPTOR"] ?? kind.rawValue + " correction" }

@@ -1,11 +1,27 @@
 import AppKit
+import ArgyllCore
 import CoreGraphics
 import simd
 
 @MainActor
 final class NativeDisplayPatch {
-    private let window: NSPanel
+    private let onCancel: (() -> Void)?
+    private let displayID: UInt32
+    private let displayFrame: NSRect
+    private let alignmentLevel: NSWindow.Level
+    private let window: NativePatchPanel
     private let content: NativePatchView
+    private weak var priorKeyWindow: NSWindow?
+    private var presentation = NativePatchPresentation()
+    private var presentationObservers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var wasVisible = false
+
+    static func centeredPatch(in frame: NSRect) -> NSRect {
+        let scale = sqrt(NativePatchProtocol.windowAreaFraction)
+        let width = frame.width * scale
+        let height = frame.height * scale
+        return NSRect(x: frame.midX - width / 2, y: frame.midY - height / 2, width: width, height: height)
+    }
 
     static func id(of screen: NSScreen) -> UInt32 {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
@@ -20,14 +36,15 @@ final class NativeDisplayPatch {
         return displays[number - 1]
     }
 
-    init(screen: NSScreen, level: Double, showsAlignmentTarget: Bool = false, windowLevel: NSWindow.Level = .floating) {
-        let display = screen.frame
-        let physical = CGDisplayScreenSize(Self.id(of: screen))
-        let width = physical.width > 0 ? min(display.width, display.width * 100 / physical.width) : 260
-        let height = physical.height > 0 ? min(display.height, display.height * 100 / physical.height) : 260
-        let bounds = NSRect(x: display.midX - width / 2, y: display.midY - height / 2, width: width, height: height)
-        let panel = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false, screen: screen)
+    init(screen: NSScreen, level: Double, showsAlignmentTarget: Bool = false, windowLevel: NSWindow.Level = .floating,
+         onCancel: (() -> Void)? = nil) {
+        displayID = Self.id(of: screen)
+        displayFrame = screen.frame
+        alignmentLevel = windowLevel
+        self.onCancel = onCancel
+        let bounds = Self.centeredPatch(in: screen.frame)
+        let panel = NativePatchPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
+                                     backing: .buffered, defer: false, screen: screen)
         panel.setFrame(bounds, display: false)
         panel.level = windowLevel
         panel.hasShadow = false
@@ -49,40 +66,201 @@ final class NativeDisplayPatch {
     func update(rgb: SIMD3<Double>) { content.rgb = rgb }
 
     func showForAlignment() {
+        if content.showsSurround { close() }
+        window.level = alignmentLevel
+        window.ignoresMouseEvents = true
+        window.collectionBehavior = [.transient, .ignoresCycle]
+        window.setFrame(Self.centeredPatch(in: displayFrame), display: false)
         content.showsAlignmentTarget = true
         window.orderFrontRegardless()
     }
 
-    func settleForReading(rgb: SIMD3<Double>? = nil, delay: Duration = .milliseconds(350)) async throws {
-        try Task.checkCancellation()
-        if let rgb { update(rgb: rgb) }
-        content.showsAlignmentTarget = false
-        content.displayIfNeeded()
-        try await Task.sleep(for: delay)
+    func measure<T>(rgb: SIMD3<Double>? = nil, read: () async throws -> T) async throws -> T {
+        do {
+            try Task.checkCancellation()
+            _ = try measurementScreen()
+            if let rgb { update(rgb: rgb) }
+            content.showsAlignmentTarget = false
+            if content.showsSurround {
+                try checkPresentation()
+            } else {
+                try beginPresentation()
+            }
+            window.displayIfNeeded()
+            try await Task.sleep(for: NativePatchProtocol.settlingTime)
+            try checkPresentation()
+            wasVisible = true
+            let result = try await read()
+            try checkPresentation()
+            return result
+        } catch {
+            close()
+            throw error
+        }
     }
 
-    func close() { window.orderOut(nil) }
+    private func beginPresentation() throws {
+        guard NSApp.isActive, !NSApp.isHidden else {
+            throw ArgumentError.invalid("Bring Argyll Studio to the foreground before measuring the display.")
+        }
+        priorKeyWindow = NSApp.keyWindow
+        content.showsSurround = true
+        window.level = .screenSaver
+        window.ignoresMouseEvents = false
+        window.collectionBehavior = [.stationary, .ignoresCycle]
+        window.onCancel = onCancel
+        window.setFrame(displayFrame, display: false)
+        presentation.begin()
+        window.makeKeyAndOrderFront(nil)
+        wasVisible = patchIsVisible
+        observePresentation()
+    }
+
+    private var patchIsVisible: Bool {
+        window.isVisible && window.isOnActiveSpace && window.occlusionState.contains(.visible)
+    }
+
+    private func checkPresentation() throws {
+        try Task.checkCancellation()
+        _ = try measurementScreen()
+        try presentation.check(isVisible: patchIsVisible && NSApp.isActive && !NSApp.isHidden)
+    }
+
+    private func observePresentation() {
+        observe(NSWindow.didChangeOcclusionStateNotification, object: window) { patch in
+            if patch.patchIsVisible {
+                patch.wasVisible = true
+            } else if patch.wasVisible {
+                patch.interruptPresentation()
+            }
+        }
+        observe(NSApplication.willHideNotification, object: NSApp) { $0.interruptPresentation() }
+        observe(NSApplication.willResignActiveNotification, object: NSApp) { $0.interruptPresentation() }
+        observe(NSWorkspace.activeSpaceDidChangeNotification, center: NSWorkspace.shared.notificationCenter) {
+            $0.interruptPresentation()
+        }
+    }
+
+    private func observe(_ name: Notification.Name, object: AnyObject? = nil, center: NotificationCenter = .default,
+                         handle: @escaping (NativeDisplayPatch) -> Void) {
+        let token = center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let self { handle(self) }
+            }
+        }
+        presentationObservers.append((center, token))
+    }
+
+    private func interruptPresentation() {
+        if presentation.interrupt() { window.orderOut(nil) }
+    }
+
+    func refreshColorSpace() throws {
+        window.colorSpace = try measurementScreen().colorSpace
+        content.needsDisplay = true
+    }
+
+    func close() {
+        for (center, token) in presentationObservers { center.removeObserver(token) }
+        presentationObservers.removeAll()
+        presentation.end()
+        wasVisible = false
+        let restoreFocus = window.isKeyWindow && NSApp.isActive
+        window.orderOut(nil)
+        window.onCancel = nil
+        content.showsSurround = false
+        if restoreFocus { priorKeyWindow?.makeKey() }
+        priorKeyWindow = nil
+    }
+
+    private func measurementScreen() throws -> NSScreen {
+        guard let screen = NSScreen.screens.first(where: { Self.id(of: $0) == displayID }), screen.frame == displayFrame else {
+            throw ArgumentError.invalid("The display layout changed. Start a fresh measurement to keep the patch centered.")
+        }
+        return screen
+    }
+}
+
+@MainActor
+struct NativePatchPresentation {
+    private enum State { case idle, presenting, interrupted }
+    private var state = State.idle
+    private let hideCursor: () -> Void
+    private let restoreCursor: () -> Void
+
+    init(hideCursor: @escaping () -> Void = { NSCursor.hide() },
+         restoreCursor: @escaping () -> Void = { NSCursor.unhide() }) {
+        self.hideCursor = hideCursor
+        self.restoreCursor = restoreCursor
+    }
+
+    mutating func begin() {
+        guard state == .idle else { return }
+        state = .presenting
+        hideCursor()
+    }
+
+    mutating func interrupt() -> Bool {
+        guard state == .presenting else { return false }
+        state = .interrupted
+        restoreCursor()
+        return true
+    }
+
+    mutating func end() {
+        _ = interrupt()
+        state = .idle
+    }
+
+    func check(isVisible: Bool) throws {
+        guard state == .presenting, isVisible else {
+            throw ArgumentError.invalid("The measurement patch was interrupted. Keep it visible and take a fresh reading.")
+        }
+    }
+}
+
+private final class NativePatchPanel: NSPanel {
+    var onCancel: (() -> Void)?
+    override var canBecomeKey: Bool { onCancel != nil }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.charactersIgnoringModifiers == "\u{1b}", let onCancel {
+            onCancel()
+            return
+        }
+        super.sendEvent(event)
+    }
 }
 
 final class NativePatchView: NSView {
     var rgb = SIMD3<Double>(repeating: 1) { didSet { needsDisplay = true } }
+    var showsSurround = false {
+        didSet { if showsSurround != oldValue { needsDisplay = true } }
+    }
     var showsAlignmentTarget = false {
         didSet { if showsAlignmentTarget != oldValue { needsDisplay = true } }
     }
     override var isOpaque: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
+        let patch = showsSurround ? NativeDisplayPatch.centeredPatch(in: bounds) : bounds
+        if showsSurround {
+            NSColor(deviceWhite: 0, alpha: 1).setFill()
+            dirtyRect.fill()
+        }
         NSColor(deviceRed: rgb.x, green: rgb.y, blue: rgb.z, alpha: 1).setFill()
-        dirtyRect.fill()
-        if showsAlignmentTarget { drawAlignmentTarget() }
+        dirtyRect.intersection(patch).fill()
+        if showsAlignmentTarget { drawAlignmentTarget(in: patch) }
     }
 
-    private func drawAlignmentTarget() {
-        let center = NSPoint(x: bounds.midX, y: bounds.midY)
-        let span = min(bounds.width, bounds.height)
-        let radius = span * 0.07
-        let target = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
-                                                width: 2 * radius, height: 2 * radius))
+    private func drawAlignmentTarget(in patch: NSRect) {
+        let center = NSPoint(x: patch.midX, y: patch.midY)
+        let span = min(patch.width, patch.height)
+        let target = NSBezierPath()
         // The outside ticks remain visible on either side of the meter body.
         let inner = span * 0.35
         let outer = span * 0.44
@@ -100,11 +278,17 @@ final class NativePatchView: NSView {
         target.lineWidth = 1.5
         target.stroke()
 
-        let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 2, y: center.y - 2, width: 4, height: 4))
-        NSColor.black.setFill()
-        dot.fill()
+        let crossbar = NSBezierPath()
+        let arm = min(10, span * 0.07)
+        crossbar.move(to: NSPoint(x: center.x - arm, y: center.y))
+        crossbar.line(to: NSPoint(x: center.x + arm, y: center.y))
+        crossbar.move(to: NSPoint(x: center.x, y: center.y - arm))
+        crossbar.line(to: NSPoint(x: center.x, y: center.y + arm))
         NSColor.white.setStroke()
-        dot.lineWidth = 1
-        dot.stroke()
+        crossbar.lineWidth = 3.5
+        crossbar.stroke()
+        NSColor.black.setStroke()
+        crossbar.lineWidth = 1.5
+        crossbar.stroke()
     }
 }

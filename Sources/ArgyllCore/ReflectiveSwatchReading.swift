@@ -62,6 +62,7 @@ public struct ReflectiveSwatchReading: Encodable, Identifiable, Sendable {
     public let relativeXYZ: SIMD3<Double>
     public let lab: SIMD3<Double>
     public let reflectance: [Double]
+    public let slitFunctionID: String?
 
     static func normalize(swatch: [Double], white: [Double], tile: [Double]) throws -> [Double] {
         let count = bandCount
@@ -73,7 +74,7 @@ public struct ReflectiveSwatchReading: Encodable, Identifiable, Sendable {
         return swatch.indices.map { max(0, swatch[$0] / white[$0] * tile[$0]) }
     }
 
-    init(spectrum: [Double], condition: ReflectiveCondition) throws {
+    init(spectrum: [Double], condition: ReflectiveCondition, slitFunctionID: String? = nil) throws {
         guard spectrum.count == Self.bandCount, spectrum.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
             throw ArgumentError.invalid("The swatch reflectance spectrum is invalid.")
         }
@@ -92,6 +93,7 @@ public struct ReflectiveSwatchReading: Encodable, Identifiable, Sendable {
         self.lab = SIMD3(116 * values.y - 16, 500 * (values.x - values.y), 200 * (values.y - values.z))
         self.reflectance = spectrum
         self.condition = condition
+        self.slitFunctionID = slitFunctionID
     }
 
     private static func labCurve(_ value: Double) -> Double {

@@ -14,6 +14,27 @@ struct SpectrumGridPicker: View {
     }
 }
 
+struct SlitFunctionControls: View {
+    @ObservedObject var model: StudioModel
+    let mode: SlitFunction.Mode
+
+    var body: some View {
+        let name = model.slitProfileName(mode: mode)
+        if let name {
+            LabeledContent("Slit-function profile", value: name)
+                .help("Experimental slit correction · \(mode.grid.menuLabel)")
+        }
+        HStack {
+            Button(name == nil ? "Load measured slit function…" : "Replace slit function…") {
+                model.chooseSlitFunction(mode: mode)
+            }.buttonStyle(SmallButton())
+            if name != nil {
+                Button("Clear slit function") { model.clearSlitFunction(mode: mode) }.buttonStyle(SmallButton())
+            }
+        }.disabled(model.running || model.detecting)
+    }
+}
+
 extension NativeSpectralGrid {
     var menuLabel: String {
         switch self {

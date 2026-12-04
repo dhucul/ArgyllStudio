@@ -17,9 +17,11 @@ final class NativeCorrelationCapture {
     private let startingProfile: String
     private let reference: NativeI1Pro3Plus
     private let referenceGrid: NativeSpectralGrid
+    private let slitFunction: SlitFunction?
     private let colorimeter: NativeI1DisplayPro
     private let settings: CorrectionSettings
     private let filename: String
+    private let onCancel: () -> Void
     private var patch: NativeDisplayPatch?
     private var referenceReadings: [NativeMeterReading] = []
     private var colorimeterReadings: [NativeMeterReading] = []
@@ -32,7 +34,8 @@ final class NativeCorrelationCapture {
     }
 
     init(screen: NSScreen, directory: URL, colorimeterName: String, settings: CorrectionSettings,
-         reference: NativeI1Pro3Plus, referenceGrid: NativeSpectralGrid, colorimeter: NativeI1DisplayPro) throws {
+         reference: NativeI1Pro3Plus, referenceGrid: NativeSpectralGrid, slitFunction: SlitFunction?,
+         colorimeter: NativeI1DisplayPro, onCancel: @escaping () -> Void) throws {
         let display = NativeDisplayPatch.id(of: screen)
         guard let startingProfile = NativeProfileAssignment.fingerprint(display: display) else {
             throw ArgumentError.invalid("ColorSync could not identify the display’s active profile.")
@@ -45,12 +48,17 @@ final class NativeCorrelationCapture {
         self.startingProfile = startingProfile
         self.reference = reference
         self.referenceGrid = referenceGrid
+        self.slitFunction = slitFunction
         self.colorimeter = colorimeter
         self.settings = settings
+        self.onCancel = onCancel
         filename = try settings.outputName()
     }
 
-    func connectReference() async throws { _ = try await reference.connect() }
+    func connectReference() async throws {
+        let meter = try await reference.connect()
+        try slitFunction?.validate(meterSerial: meter.serial)
+    }
 
     func calibrateReference() async throws -> NativeI1Pro3Plus.CalibrationReport {
         let report = try await reference.calibrate()
@@ -67,12 +75,12 @@ final class NativeCorrelationCapture {
             guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else {
                 throw ArgumentError.invalid("The selected display disconnected.")
             }
-            patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true)
+            patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, onCancel: onCancel)
         }
     }
 
     func measureReference(progress: (Int, Int) -> Void) async throws {
-        referenceReadings = try await measureChart(progress: progress) { try await self.reference.measure(grid: self.referenceGrid) }
+        referenceReadings = try await measureChart(progress: progress, read: readReference)
         await reference.close()
         try checkDisplay()
         try writeChart(referenceReadings, meter: DirectInstrument.spectrometer.rawValue, serial: nil, spectral: true, name: "reference.ti3")
@@ -82,11 +90,10 @@ final class NativeCorrelationCapture {
     func verifyReferenceWhite() async throws -> NativeCorrelationChart.WhiteComparison {
         guard let patch else { throw ArgumentError.invalid("The native test patch closed.") }
         try checkDisplay()
-        try await patch.settleForReading(rgb: SIMD3(repeating: 1))
         var readings: [NativeMeterReading] = []
         for _ in 0..<3 {
             try checkDisplay()
-            readings.append(try await reference.measure(grid: referenceGrid))
+            readings.append(try await patch.measure(rgb: SIMD3(repeating: 1), read: readReference))
         }
         closePatch()
         await reference.close()
@@ -97,6 +104,10 @@ final class NativeCorrelationCapture {
             throw ArgumentError.invalid(String(format: "The spectrometer’s chart and independent white readings disagree (Δu′v′ %.5f). Leave the display settings as they are, reseat the meter and start a fresh capture.", report.referenceCheck.chromaticityDifference))
         }
         return report.referenceCheck
+    }
+
+    private func readReference() async throws -> NativeMeterReading {
+        try await reference.measure(grid: referenceGrid, slitFunction: slitFunction)
     }
 
     func measureColorimeter(progress: (Int, Int) -> Void) async throws {
@@ -172,8 +183,7 @@ final class NativeCorrelationCapture {
         for (index, point) in points.enumerated() {
             try checkDisplay()
             progress(index, points.count)
-            try await patch.settleForReading(rgb: point, delay: .milliseconds(550))
-            readings.append(try await read())
+            readings.append(try await patch.measure(rgb: point, read: read))
         }
         try checkDisplay()
         progress(points.count, points.count)

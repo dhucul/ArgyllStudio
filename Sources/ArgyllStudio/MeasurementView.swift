@@ -18,7 +18,7 @@ struct MeasurementView: View {
         }
         Panel(title: model.measurementMode == .direct ? "Patch measurement" : "White point & brightness", subtitle: model.latestReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
             HStack(alignment: .top, spacing: 30) {
-                Metric(label: model.measurementMode == .direct ? "Patch luminance (Y)" : "White brightness (Y)", value: model.latestReading.map { displayLuminance($0, digits: 1) } ?? "—", unit: model.latestReading?.luminanceUnit ?? (model.measurementMode == .direct || model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
+                Metric(label: luminanceLabel, value: model.latestReading.map { displayLuminance($0, digits: 1) } ?? "—", unit: model.latestReading?.luminanceUnit ?? (model.measurementMode == .direct || model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
                 Metric(label: "Colour temperature", value: model.latestReading?.cct.map { String(format: "%.0f", $0) } ?? "—", unit: "K · CCT")
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
@@ -41,6 +41,22 @@ struct MeasurementView: View {
             if let reading = model.latestReading {
                 Text([reading.instrumentName, reading.correctionDescription].compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary).textSelection(.enabled)
+            }
+            if model.measurementMode == .direct, let pair = model.latestSlitComparison {
+                LabeledContent("Slit-corrected · experimental") {
+                    let reading = pair.corrected
+                    if reading.slitCorrectionApplied == false {
+                        Text("Below meter range · baseline retained")
+                    } else if pair.baseline.chromaticityX != nil,
+                       let x = reading.chromaticityX, let y = reading.chromaticityY {
+                        Text("Y \(reading.y, specifier: "%.4f") cd/m² · x \(x, specifier: "%.5f") · y \(y, specifier: "%.5f")")
+                    } else {
+                        Text("Y \(reading.y, specifier: "%.4f") cd/m² · chromaticity unavailable")
+                    }
+                }.font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                if let url = model.slitComparisonResults {
+                    Button("Show comparison data") { model.reveal(url) }.buttonStyle(SmallButton())
+                }
             }
         }
         if model.measurementMode == .direct {
@@ -141,18 +157,31 @@ struct MeasurementView: View {
                 }
             }.disabled(model.directStage != nil)
             if model.directInstrument == .spectrometer {
-                SpectrumGridPicker(selection: $model.directSpectralGrid)
-                    .disabled(!model.canAdjustDirectSpotPatch)
+                if model.slitFunctionProfileName != nil {
+                    Text("Each exposure saves a paired baseline and corrected reading on the 3.33 nm grid using CIE 1931 2°.")
+                        .font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                    Picker("Patch colour", selection: $model.slitComparisonPatch) {
+                        ForEach(SlitComparisonPatch.allCases, id: \.self) { patch in
+                            Text(patch.rawValue).tag(patch)
+                        }
+                    }.disabled(!model.canAdjustDirectSpotPatch)
+                } else {
+                    SpectrumGridPicker(selection: $model.directSpectralGrid)
+                        .disabled(!model.canAdjustDirectSpotPatch)
+                }
+                SlitFunctionControls(model: model, mode: .emissive)
             }
             if model.directInstrument.isColorimeter { MeasurementCorrectionStatus(model: model) }
             HStack {
-                Slider(value: $model.directPatchLevel, in: 0...100, step: 1) { Text("Neutral patch") }
+                Slider(value: $model.directPatchLevel, in: 0...100, step: 1) {
+                    Text(model.directInstrument == .spectrometer && model.slitFunctionProfileName != nil ? "Patch level" : "Neutral patch")
+                }
                 Text("\(model.directPatchLevel, specifier: "%.0f")%").monospacedDigit().frame(width: 42, alignment: .trailing)
             }.disabled(!model.canAdjustDirectSpotPatch)
             if !model.reflectiveSession, !model.ambientSession, model.directStage == .tile {
                 Text("Seat the spectrometer on its matching white calibration tile and click Calibrate on tile.")
             } else if !model.reflectiveSession, !model.ambientSession, model.directStage == .ready {
-                Text("Align the meter’s measuring aperture with the center dot. The target disappears during each reading.")
+                Text("Align the meter’s measuring aperture with the center crossbar. The crossbar clears before each reading.")
             }
             HStack {
                 actionButton
@@ -164,6 +193,11 @@ struct MeasurementView: View {
                 }
             }
         }
+    }
+
+    private var luminanceLabel: String {
+        guard model.measurementMode == .direct else { return "White brightness (Y)" }
+        return model.latestSlitComparison == nil ? "Patch luminance (Y)" : "Baseline luminance (Y)"
     }
 
     private func displayLuminance(_ reading: WhiteReading, digits: Int) -> String {

@@ -18,15 +18,19 @@ public struct NativeMeterReading: Codable, Sendable {
     public let spectrum: [Double]
     public let spectralGrid: NativeSpectralGrid?
     public let minimumChromaticityLuminance: Double
+    public let slitFunctionID: String?
+    public let slitCorrectionApplied: Bool?
 
     init(x: Double, y: Double, z: Double, spectrum: [Double], spectralGrid: NativeSpectralGrid? = nil,
-         minimumChromaticityLuminance: Double) {
+         minimumChromaticityLuminance: Double, slitFunctionID: String? = nil, slitCorrectionApplied: Bool = true) {
         self.x = x
         self.y = y
         self.z = z
         self.spectrum = spectrum
         self.spectralGrid = spectralGrid
         self.minimumChromaticityLuminance = minimumChromaticityLuminance
+        self.slitFunctionID = slitFunctionID
+        self.slitCorrectionApplied = slitFunctionID.map { _ in slitCorrectionApplied }
     }
 
     public var chromaticityX: Double? { chromaticity?.x }
@@ -150,9 +154,25 @@ public actor NativeI1Pro3Plus {
         return sorted[1]
     }
 
-    public func measure(grid: NativeSpectralGrid = .standard) throws -> NativeMeterReading {
+    public func measure(grid: NativeSpectralGrid = .standard, slitFunction: SlitFunction? = nil) throws -> NativeMeterReading {
+        if let slitFunction {
+            try validateSlitFunction(slitFunction, mode: .emissive)
+            let spectra = try captureSpectra(includeFine: true)
+            return try slitFunction.emissiveReading(spectrum: spectra.fine)
+        }
         let spectra = try captureSpectra(includeFine: grid == .fine)
         return try CIE1931.reading(spectrum: grid == .standard ? spectra.standard : spectra.fine, grid: grid)
+    }
+
+    public func measureSlitComparison(using slit: SlitFunction) throws -> SlitFunctionComparison {
+        try validateSlitFunction(slit, mode: .emissive)
+        let spectra = try captureSpectra(includeFine: true)
+        return try SlitFunctionComparison(spectrum: spectra.fine, slit: slit)
+    }
+
+    private func validateSlitFunction(_ slit: SlitFunction, mode: SlitFunction.Mode) throws {
+        guard let factory else { throw invalid("Connect the i1Pro 3 Plus first.") }
+        try slit.validate(meterSerial: factory.serial, mode: mode)
     }
 
     @discardableResult
@@ -164,7 +184,12 @@ public actor NativeI1Pro3Plus {
 
     /// Fits the ambient correction after the operator has mounted the matched diffuser.
     /// The i1Pro 3 Plus reports sensor value 5 for both the diffuser and the standard tile.
-    public func measureAmbient() throws -> NativeAmbientReading {
+    public func measureAmbient(slitFunction: SlitFunction? = nil) throws -> NativeAmbientReading {
+        if let slitFunction {
+            try validateSlitFunction(slitFunction, mode: .ambient)
+            let spectra = try captureSpectra(includeFine: true, ambient: true)
+            return try NativeAmbientReading(spectrum: spectra.fine, slitFunction: slitFunction)
+        }
         let spectra = try captureSpectra(includeFine: false, ambient: true)
         return try NativeAmbientReading(spectrum: spectra.standard)
     }
@@ -212,12 +237,14 @@ public actor NativeI1Pro3Plus {
         return report
     }
 
-    public func measureReflection(condition: ReflectiveCondition = .m2) throws -> ReflectiveSwatchReading {
+    public func measureReflection(condition: ReflectiveCondition = .m2,
+                                  slitFunction: SlitFunction? = nil) throws -> ReflectiveSwatchReading {
         guard let usb, let factory, let calibration, let reflectiveWhite,
               reflectiveWhite.polarized == condition.usesPolarizer,
               calibration.created.duration(to: .now) < .seconds(30 * 60) else {
             throw ReflectiveCalibrationRequired()
         }
+        if let slitFunction { try validateSlitFunction(slitFunction, mode: .init(condition: condition)) }
         let swatch = try captureReflection(usb, factory: factory, calibration: calibration, condition: condition,
                                            onTile: false, multiplier: reflectiveWhite.multiplier)
         let white = reflectiveWhite.capture
@@ -240,7 +267,9 @@ public actor NativeI1Pro3Plus {
             spectrum = try ReflectiveSwatchReading.normalize(swatch: signal, white: white.ultraviolet.spectrum,
                                                              tile: factory.tileReflectance)
         }
-        return try ReflectiveSwatchReading(spectrum: spectrum, condition: condition)
+        let reflectance = try slitFunction?.corrected(spectrum) ?? spectrum
+        return try ReflectiveSwatchReading(spectrum: reflectance, condition: condition,
+                                          slitFunctionID: slitFunction?.identifier)
     }
 
     private func checkAperture(_ usb: MonitorUSB, condition: ReflectiveCondition, onTile: Bool) throws {
@@ -778,10 +807,11 @@ enum CIE1931 {
         }
     }
 
-    static func reading(spectrum: [Double], grid: NativeSpectralGrid = .standard) throws -> NativeMeterReading {
+    static func reading(spectrum: [Double], grid: NativeSpectralGrid = .standard,
+                        slitFunctionID: String? = nil) throws -> NativeMeterReading {
         let xyz = try tristimulus(spectrum: spectrum, grid: grid)
         return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: spectrum, spectralGrid: grid,
-                                  minimumChromaticityLuminance: 0.2)
+                                  minimumChromaticityLuminance: 0.2, slitFunctionID: slitFunctionID)
     }
 
     static func tristimulus(spectrum: [Double], grid: NativeSpectralGrid) throws -> SIMD3<Double> {

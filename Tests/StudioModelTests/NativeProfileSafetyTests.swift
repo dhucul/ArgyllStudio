@@ -34,6 +34,8 @@ final class NativeProfileSafetyTests: XCTestCase {
                                          holdout: [], shadow: nil)
         let legacy = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(report))
         XCTAssertNil(legacy.spectralGrid)
+        XCTAssertNil(legacy.verificationSlitFunctionID)
+        XCTAssertFalse(legacy.canVerifyWithCurrentPatchProtocol)
         XCTAssertEqual(legacy.verificationSpectralGrid, .standard)
         report.spectralGrid = .fine
         let fine = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(report))
@@ -68,6 +70,38 @@ final class NativeProfileSafetyTests: XCTestCase {
         XCTAssertNil(saved.spectralGrid)
         XCTAssertEqual(saved.correctionReferenceSpectralGrid, .fine)
         XCTAssertEqual(saved.verificationSpectralGrid, .fine)
+        report.verificationSlitFunctionID = "v1:" + String(repeating: "b", count: 64)
+        report.patchProtocolID = NativePatchProtocol.identifier
+        let withSlit = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(report))
+        XCTAssertEqual(withSlit.verificationSlitFunctionID, report.verificationSlitFunctionID)
+        XCTAssertTrue(withSlit.canVerifyWithCurrentPatchProtocol)
+        report.patchProtocolID = "LEGACY_DESKTOP"
+        XCTAssertFalse(report.canVerifyWithCurrentPatchProtocol)
+    }
+
+    func testSlitProfileLookupUsesExactArchivedBytes() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = directory.appendingPathComponent("original.json")
+        let raw = """
+            {"version":1,"meterSerial":42,"offsetStepNanometers":3.3333333333333335,"lines":[
+              {"wavelengthNanometers":380,"response":[0.1,0.8,0.1]},
+              {"wavelengthNanometers":730,"response":[0.1,0.8,0.1]}
+            ]}
+            """
+        try Data(raw.utf8).write(to: original)
+        let profile = try SlitFunctionProfile(url: original)
+        let id = profile.function.identifier
+        try profile.archive(in: directory)
+        try profile.archiveBesideCorrections(in: directory)
+        let sessionFile = directory.appendingPathComponent("slit-function.json")
+        XCTAssertEqual(SlitFunctionProfile.matching(id, in: directory, selected: nil)?.name, sessionFile.lastPathComponent)
+        try Data((raw + "\n").utf8).write(to: sessionFile)
+        let published = try XCTUnwrap(SlitFunctionProfile.matching(id, in: directory, selected: nil))
+        XCTAssertNotEqual(published.name, sessionFile.lastPathComponent)
+        XCTAssertEqual(published.function.identifier, id)
+        XCTAssertNil(SlitFunctionProfile.matching("v1:" + profile.function.sha256, in: directory, selected: profile))
     }
 
     @MainActor

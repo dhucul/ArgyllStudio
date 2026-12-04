@@ -169,7 +169,12 @@ struct CorrectionsView: View {
                 }
             }
             LabeledContent("Reference meter (used first)", value: DirectInstrument.spectrometer.rawValue)
-            SpectrumGridPicker(selection: $model.directSpectralGrid)
+            if model.slitFunctionProfileName == nil {
+                SpectrumGridPicker(selection: $model.directSpectralGrid)
+            } else {
+                LabeledContent("Spectrum grid", value: NativeSpectralGrid.fine.menuLabel)
+            }
+            SlitFunctionControls(model: model, mode: .emissive)
             Text("The reference spectrum grid is used to fit the new CCMX.")
                 .font(.system(size: 11)).foregroundStyle(Palette.secondary)
             Picker("Colorimeter", selection: $model.correlationColorimeter) {
@@ -348,6 +353,12 @@ struct CorrectionsView: View {
                 if let grid = document.referenceSpectralGrid {
                     LabeledContent("Reference spectrum grid", value: grid.menuLabel).font(.system(size: 11))
                 }
+                if let identifier = document.referenceSlitFunctionID {
+                    LabeledContent("Reference slit correction", value: "Applied").font(.system(size: 11)).help(identifier)
+                }
+                if document.referencePatchProtocolID == NativePatchProtocol.identifier {
+                    LabeledContent("Patch setup", value: "L10 on black · 300 ms").font(.system(size: 11))
+                }
                 if let matrix = document.matrix {
                     Grid(alignment: .trailing, horizontalSpacing: 25, verticalSpacing: 8) {
                         ForEach(0..<3, id: \.self) { row in
@@ -404,7 +415,7 @@ struct CorrectionSessionControls: View {
                     Button("Finish / Exit") { model.sendCorrectionChoice(4) }.disabled(!model.correctionMenuReady)
                 }.buttonStyle(SmallButton())
                 if model.correctionAlignmentVisible {
-                    Text("Align the meter’s lens with the center dot, then click Continue (Space) below.")
+                    Text("Align the meter’s lens with the center crossbar, then click Continue (Space) below.")
                         .font(.system(size: 11)).foregroundStyle(Palette.accent)
                 } else if !model.correctionMenuReady {
                     Text(model.waitingForInput ? "Follow the current calibration or placement prompt below using Continue (Space)." : "Reading or preparing the meter. Wait for the next prompt.")

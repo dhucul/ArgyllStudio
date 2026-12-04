@@ -13,9 +13,15 @@ struct NativeInstalledProfileReport: Codable {
 
 @MainActor
 enum NativeInstalledProfileVerification {
-    static func run(source: URL, session: NativeMonitorReport, patch initialPatch: NativeDisplayPatch,
-                    directory: URL, meter: NativeI1Pro3Plus,
+    static func run(source: URL, session: NativeMonitorReport, patch: NativeDisplayPatch,
+                    directory: URL, meter: NativeI1Pro3Plus, slitFunction: SlitFunction?,
                     progress: (String) -> Void) async throws -> NativeInstalledProfileReport {
+        guard session.verificationSlitFunctionID == slitFunction?.identifier else {
+            throw ArgumentError.invalid("ICC verification requires the slit profile recorded by the original session.")
+        }
+        guard session.canVerifyWithCurrentPatchProtocol else {
+            throw ArgumentError.invalid("Optical verification requires a calibration measured with the current L10 patch setup.")
+        }
         let display = try NativeProfileAssignment.display(for: session.displayUUID)
         guard let target = session.requested, target.whitePoint == .d65, session.calibrated else {
             throw ArgumentError.invalid("Choose a calibrated native D65 profile for the post-activation check.")
@@ -28,7 +34,6 @@ enum NativeInstalledProfileVerification {
         let minimumY = 0.2
         let black = session.black.y >= minimumY ? session.black.y : 0
         let targetY = black + (session.white.y - black) * target.tone.fraction(0.06, black: black, white: session.white.y)
-        var patch = initialPatch
         defer { patch.close() }
 
         func read(_ rgb: SIMD3<Double>) async throws -> SIMD3<Double> {
@@ -37,9 +42,10 @@ enum NativeInstalledProfileVerification {
                 throw ArgumentError.invalid("The selected display disconnected during verification.")
             }
             try control.verifyCurrentAssignment()
-            try await patch.settleForReading(rgb: rgb, delay: .milliseconds(400))
-            try control.verifyCurrentAssignment()
-            let sample = try await meter.measure(grid: session.verificationSpectralGrid)
+            let sample = try await patch.measure(rgb: rgb) {
+                try control.verifyCurrentAssignment()
+                return try await meter.measure(grid: session.verificationSpectralGrid, slitFunction: slitFunction)
+            }
             try control.verifyCurrentAssignment()
             return SIMD3(sample.x, sample.y, sample.z)
         }
@@ -50,11 +56,7 @@ enum NativeInstalledProfileVerification {
             try Task.checkCancellation()
             progress("Temporarily assign the ICC for optical verification")
             try await control.applyBase(profile: baseProfile, table: base)
-            patch.close()
-            guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else {
-                throw ArgumentError.invalid("The display disconnected during verification.")
-            }
-            patch = NativeDisplayPatch(screen: screen, level: 1)
+            try patch.refreshColorSpace()
             let trial = try await MonitorShadowCalibration.refine(base: base, targetY: targetY, minimumY: minimumY,
                                                                  phase: .installedD65, read: read, apply: control.apply,
                                                                  progress: progress)
@@ -69,11 +71,7 @@ enum NativeInstalledProfileVerification {
             let table = trial.table ?? base
             let libraryURL = try NativeProfileAssignment.libraryProfileURL(prefix: trial.table == nil ? "Monitor" : "Monitor-Shadow")
             let data = try await control.activatePermanent(libraryURL, table: table)
-            guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else {
-                throw ArgumentError.invalid("The display disconnected after the shadow profile was assigned.")
-            }
-            patch.close()
-            patch = NativeDisplayPatch(screen: screen, level: 0.06)
+            try patch.refreshColorSpace()
             progress("Remeasure 6% gray and D65 white with the final ICC active")
             let verification = try await MonitorShadowCalibration.verifyInstalledD65(trial.report, targetY: targetY,
                                                                                        minimumY: minimumY, expectedWhiteY: session.white.y,

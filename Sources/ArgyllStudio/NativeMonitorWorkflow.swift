@@ -18,6 +18,7 @@ struct NativeMonitorOptions {
     let target: MonitorCalibrationTarget?
     let buildProfile: Bool
     let spectralGrid: NativeSpectralGrid?
+    let slitFunction: SlitFunction?
 }
 
 struct NativeDisplayRestoreError: LocalizedError {
@@ -50,8 +51,15 @@ struct NativeMonitorReport: Codable {
     var evaluatedICC: Bool? = nil
     var spectralGrid: NativeSpectralGrid? = nil
     var correctionReferenceSpectralGrid: NativeSpectralGrid? = nil
+    var verificationSlitFunctionID: String? = nil
+    var patchProtocolID: String? = nil
 
-    var verificationSpectralGrid: NativeSpectralGrid { spectralGrid ?? correctionReferenceSpectralGrid ?? .standard }
+    var canVerifyWithCurrentPatchProtocol: Bool { patchProtocolID == NativePatchProtocol.identifier }
+
+    var verificationSpectralGrid: NativeSpectralGrid {
+        if verificationSlitFunctionID != nil { return .fine }
+        return spectralGrid ?? correctionReferenceSpectralGrid ?? .standard
+    }
 }
 
 @MainActor
@@ -66,6 +74,7 @@ final class NativeMonitorWorkflow {
     private let correction: String?
     private let spectralGrid: NativeSpectralGrid?
     private let correctionReferenceSpectralGrid: NativeSpectralGrid?
+    private let verificationSlitFunctionID: String?
     private let lowLightLimit: Double
     private let read: @MainActor () async throws -> SIMD3<Double>
     private var originalGamma: MonitorGammaTable?
@@ -73,7 +82,8 @@ final class NativeMonitorWorkflow {
     private var colorSyncCalibration: NativeColorSyncCalibration?
 
     init(screen: NSScreen, meter: String, correction: String?, spectralGrid: NativeSpectralGrid?,
-         correctionReferenceSpectralGrid: NativeSpectralGrid?, lowLightLimit: Double,
+         correctionReferenceSpectralGrid: NativeSpectralGrid?, verificationSlitFunctionID: String?, lowLightLimit: Double,
+         onCancel: @escaping () -> Void,
          read: @escaping @MainActor () async throws -> SIMD3<Double>) throws {
         let id = NativeDisplayPatch.id(of: screen)
         guard let uuid = NativeProfileAssignment.identifier(display: id) else {
@@ -91,9 +101,10 @@ final class NativeMonitorWorkflow {
         self.correction = correction
         self.spectralGrid = spectralGrid
         self.correctionReferenceSpectralGrid = correctionReferenceSpectralGrid
+        self.verificationSlitFunctionID = verificationSlitFunctionID
         self.lowLightLimit = lowLightLimit
         self.read = read
-        patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true)
+        patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, onCancel: onCancel)
     }
 
     func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, directory: URL,
@@ -235,7 +246,9 @@ final class NativeMonitorWorkflow {
                                    meanProfileChromaticityError: errors.isEmpty ? nil : errors.reduce(0, +) / Double(errors.count),
                                    calibrationChart: calibrationChart, profileChart: captured, holdout: holdout, shadow: shadow,
                                    startingPresetID: startingSetup.preset, evaluatedICC: evaluatedICC, spectralGrid: spectralGrid,
-                                   correctionReferenceSpectralGrid: correctionReferenceSpectralGrid)
+                                   correctionReferenceSpectralGrid: correctionReferenceSpectralGrid,
+                                   verificationSlitFunctionID: verificationSlitFunctionID,
+                                   patchProtocolID: NativePatchProtocol.identifier)
     }
 
     private func checkGamma(_ original: MonitorGammaTable) async throws -> String? {
@@ -302,9 +315,10 @@ final class NativeMonitorWorkflow {
     private func measure(_ rgb: SIMD3<Double>) async throws -> MonitorPatchReading {
         try Task.checkCancellation()
         try verifyMeasurementSetup()
-        try await patch.settleForReading(rgb: rgb)
-        try verifyMeasurementSetup()
-        let xyz = try await read()
+        let xyz = try await patch.measure(rgb: rgb) {
+            try verifyMeasurementSetup()
+            return try await read()
+        }
         try verifyMeasurementSetup()
         try Task.checkCancellation()
         guard (0..<3).allSatisfy({ xyz[$0].isFinite }) else { throw ArgumentError.invalid("The meter returned invalid XYZ.") }

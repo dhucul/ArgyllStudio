@@ -119,6 +119,10 @@ public struct MonitorCorrelation {
                 throw ArgumentError.invalid("Both charts must come from the same physical display and preset.")
             }
         }
+        let patchKeyword = NativePatchProtocol.chartKeyword
+        guard reference.metadata[patchKeyword] == colorimeter.metadata[patchKeyword] else {
+            throw ArgumentError.invalid("Both charts must use the same patch size, surround, and settling protocol. Capture a matched pair of charts.")
+        }
         let observers = CorrectionDocument.declaredObservers(in: reference.metadata)
             + CorrectionDocument.declaredObservers(in: colorimeter.metadata)
         guard observers.allSatisfy(CorrectionDocument.isStandardObserver) else {
@@ -198,7 +202,14 @@ public struct MonitorCorrelation {
         if let rawGrid = reference.metadata[gridKey], let grid = NativeSpectralGrid(rawValue: rawGrid) {
             lines += ["KEYWORD \"\(gridKey)\"", "\(gridKey) \"\(grid.rawValue)\""]
         }
-        for key in ["DISPLAY_UUID", "DISPLAY_PRESET_ID"] {
+        let slitKey = SlitFunction.keyword
+        if let slit = reference.metadata[slitKey] {
+            guard reference.metadata[gridKey] == NativeSpectralGrid.fine.rawValue, SlitFunction.isIdentifier(slit) else {
+                throw ArgumentError.invalid("The reference chart contains invalid slit-function metadata.")
+            }
+            lines += ["KEYWORD \"\(slitKey)\"", "\(slitKey) \"\(slit)\""]
+        }
+        for key in ["DISPLAY_UUID", "DISPLAY_PRESET_ID", NativePatchProtocol.chartKeyword] {
             if let confirmed = reference.metadata[key], !confirmed.isEmpty, colorimeter.metadata[key] == confirmed {
                 lines += ["KEYWORD \"\(key)\"", "\(key) \"\(value(confirmed))\""]
             }

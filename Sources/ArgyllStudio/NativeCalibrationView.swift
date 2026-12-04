@@ -17,6 +17,9 @@ struct NativeCalibrationView: View {
                 LabeledContent("Display", value: display)
                 LabeledContent("Reference meter", value: DirectInstrument.spectrometer.rawValue)
                 LabeledContent("Spectrum grid", value: grid.menuLabel)
+                if let identifier = model.installedProfileCheckSlitFunctionID {
+                    LabeledContent("Slit correction", value: "Recorded profile").help(identifier)
+                }
             } else {
                 Picker("Display", selection: $model.directDisplayID) {
                     Text("Main display").tag(UInt32(0))
@@ -30,7 +33,12 @@ struct NativeCalibrationView: View {
                     }
                 }
                 if model.directInstrument == .spectrometer {
-                    SpectrumGridPicker(selection: $model.directSpectralGrid)
+                    if model.slitFunctionProfileName == nil {
+                        SpectrumGridPicker(selection: $model.directSpectralGrid)
+                    } else {
+                        LabeledContent("Spectrum grid", value: NativeSpectralGrid.fine.menuLabel)
+                    }
+                    SlitFunctionControls(model: model, mode: .emissive)
                 } else {
                     MeasurementCorrectionStatus(model: model)
                 }
@@ -71,7 +79,7 @@ struct NativeCalibrationView: View {
                          : "Place the i1Pro3 Plus on its matching white calibration tile.")
                 }
                 if model.directStage == .ready {
-                    Hint(text: "Align the meter’s measuring aperture with the center dot. Keep it in place while the patch colors change.")
+                    Hint(text: "Align the meter’s aperture with the center crossbar. Keep it in place while the patches change. Press Esc to stop.")
                 }
                 if let progress = model.patchProgress { ProgressView(value: progress) }
                 HStack {
@@ -166,6 +174,10 @@ struct NativeCalibrationView: View {
         Panel(title: "Measured results", subtitle: report.displayName, icon: "checkmark.circle") {
             if let grid = report.spectralGrid {
                 LabeledContent("Spectrum grid", value: grid.menuLabel)
+            }
+            if let identifier = report.verificationSlitFunctionID {
+                LabeledContent("Slit correction", value: report.correction == nil ? "Applied" : "CCMX reference")
+                    .help(identifier)
             }
             if let correction = report.correction {
                 LabeledContent("CCMX applied", value: correction)

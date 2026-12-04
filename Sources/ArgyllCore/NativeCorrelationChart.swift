@@ -70,9 +70,13 @@ public enum NativeCorrelationChart {
     public static func ti3(readings: [NativeMeterReading], meter: String, serial: String?, display: String,
                            displayUUID: String, presetID: String, spectral: Bool) throws -> String {
         let grid = spectral ? readings.first?.spectralGrid : nil
+        let slitFunctionID = readings.first?.slitFunctionID
         guard readings.count == chart.count, !spectral || grid != nil,
+              slitFunctionID.map({ grid == .fine && SlitFunction.isIdentifier($0) }) ?? true,
               readings.allSatisfy({ reading in
-                  guard [reading.x, reading.y, reading.z].allSatisfy(\.isFinite) else { return false }
+                  guard reading.slitFunctionID == slitFunctionID, [reading.x, reading.y, reading.z].allSatisfy(\.isFinite) else {
+                      return false
+                  }
                   guard let grid else { return reading.spectrum.isEmpty }
                   return reading.spectralGrid == grid && reading.spectrum.count == grid.sampleCount
                       && reading.spectrum.allSatisfy(\.isFinite)
@@ -83,15 +87,23 @@ public enum NativeCorrelationChart {
             text.replacingOccurrences(of: "\"", with: "'").components(separatedBy: .newlines).joined(separator: " ")
         }
         let role = MonitorMeasurements.PatchRole.field
+        let correctionStatus = "SLIT_CORRECTION_APPLIED"
+        let patchKeyword = NativePatchProtocol.chartKeyword
         var fields = ["SAMPLE_ID", "RGB_R", "RGB_G", "RGB_B", "XYZ_X", "XYZ_Y", "XYZ_Z", role]
         var lines = ["CTI3", "DESCRIPTOR \"Direct USB monitor correlation\"", "ORIGINATOR \"Argyll Studio Direct USB\"",
                      "DEVICE_CLASS \"DISPLAY\"", "COLOR_REP \"RGB_XYZ\"", "DISPLAY \"\(value(display))\"",
                      "KEYWORD \"DISPLAY_UUID\"", "DISPLAY_UUID \"\(value(displayUUID))\"",
                      "KEYWORD \"DISPLAY_PRESET_ID\"", "DISPLAY_PRESET_ID \"\(value(presetID))\"",
+                     "KEYWORD \"\(patchKeyword)\"", "\(patchKeyword) \"\(NativePatchProtocol.identifier)\"",
                      "TARGET_INSTRUMENT \"\(value(meter))\"", "KEYWORD \"OBSERVER\"", "OBSERVER \"1931_2\"",
                      "INSTRUMENT_TYPE_SPECTRAL \"\(spectral ? "YES" : "NO")\"", "NORMALIZED_TO_Y_100 \"NO\"",
                      "DISPLAY_TYPE_BASE_ID \"1\"", "DISPLAY_TYPE_REFRESH \"NO\""]
         if let serial { lines += ["KEYWORD \"TARGET_INSTRUMENT_SERIAL\"", "TARGET_INSTRUMENT_SERIAL \"\(value(serial))\""] }
+        if let slitFunctionID {
+            let key = SlitFunction.keyword
+            lines += ["KEYWORD \"\(key)\"", "\(key) \"\(slitFunctionID)\"", "KEYWORD \"\(correctionStatus)\""]
+            fields.append(correctionStatus)
+        }
         if let grid {
             // CGATS names bands by the nearest whole nanometer. The count and range define the exact grid.
             fields += (0..<grid.sampleCount).map { band in
@@ -111,8 +123,10 @@ public enum NativeCorrelationChart {
             let (patch, reading) = sample
             let rgb = (0..<3).map { patch.rgb[$0] * 100 }
             let values = (rgb + [reading.x, reading.y, reading.z]).map { String($0) }
-            lines.append(([String(index + 1)] + values + [patch.role.rawValue] + reading.spectrum.map { String($0) })
-                .joined(separator: " "))
+            var row = [String(index + 1)] + values + [patch.role.rawValue]
+            if slitFunctionID != nil { row.append(reading.slitCorrectionApplied.map { $0 ? "YES" : "NO" } ?? "UNKNOWN") }
+            row += reading.spectrum.map { String($0) }
+            lines.append(row.joined(separator: " "))
         }
         return (lines + ["END_DATA", ""]).joined(separator: "\n")
     }

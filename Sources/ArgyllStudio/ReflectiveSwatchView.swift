@@ -13,6 +13,7 @@ struct ReflectiveSwatchView: View {
             Picker("Measurement condition", selection: $model.reflectiveCondition) {
                 ForEach(ReflectiveCondition.allCases) { condition in Text(condition.title).tag(condition) }
             }.disabled(stage != nil && stage != .tile && stage != .ready)
+            SlitFunctionControls(model: model, mode: .init(condition: model.reflectiveCondition))
             if let aperture = model.meterAperture {
                 Text(aperture.description).font(.system(size: 12)).foregroundStyle(Palette.secondary)
             }
@@ -28,6 +29,9 @@ struct ReflectiveSwatchView: View {
             }
         }
         Panel(title: "Latest swatch", subtitle: "\(model.reflectiveReadings.last?.condition.rawValue ?? model.reflectiveCondition.rawValue) · CIELAB · D50 · CIE 1931 2°", icon: "scope") {
+            if let identifier = model.reflectiveReadings.last?.slitFunctionID {
+                Text("Slit correction applied").font(.system(size: 11)).foregroundStyle(Palette.secondary).help(identifier)
+            }
             HStack(spacing: 20) {
                 Metric(label: "L*", value: number(model.reflectiveReadings.last?.lab.x), unit: "")
                 Metric(label: "a*", value: number(model.reflectiveReadings.last?.lab.y), unit: "")
