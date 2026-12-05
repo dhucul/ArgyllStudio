@@ -5,12 +5,18 @@ struct SpectrumGridPicker: View {
     @Binding var selection: NativeSpectralGrid
 
     var body: some View {
-        Picker("Spectrum grid", selection: $selection) {
-            ForEach(NativeSpectralGrid.allCases, id: \.self) { grid in
-                Text(grid.menuLabel).tag(grid)
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("Spectrum grid", selection: $selection) {
+                ForEach(NativeSpectralGrid.allCases, id: \.self) { grid in
+                    Text(grid.menuLabel).tag(grid)
+                }
+            }
+            .help("The wavelength spacing of the reconstructed spectrum, shared by White point, Calibration, and Corrections.")
+            if selection == .fine {
+                Text("The fine grid reports samples every 3.33 nm. X-Rite specifies 10 nm optical resolution.")
+                    .font(.system(size: 11)).foregroundStyle(Palette.secondary)
             }
         }
-        .help("Shared by Direct USB spectrometer measurements in White point, Calibration, and Corrections. The grid sets the wavelength spacing of the reconstructed spectrum.")
     }
 }
 

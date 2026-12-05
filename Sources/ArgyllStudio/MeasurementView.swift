@@ -4,6 +4,18 @@ import ArgyllCore
 
 struct MeasurementView: View {
     @ObservedObject var model: StudioModel
+    @State private var showAllReadings = false
+    @State private var pendingDeletion: ReadingDeletion?
+    private static let overRangeNotice = "Above the i1Pro 3 Plus’s specified maximum of 5,000 cd/m² for a typical LCD."
+
+    private struct ReadingDeletion: Identifiable {
+        let id = UUID()
+        let readingIDs: Set<UUID>
+        let title: String
+        let message: String
+        let buttonTitle: String
+    }
+
     var body: some View {
         HStack(spacing: 18) {
             PageIntro(eyebrow: "02 / Monitor measurement", title: "Measure your monitor.", detail: "Read screen luminance and chromaticity.")
@@ -30,7 +42,9 @@ struct MeasurementView: View {
                     }.font(.system(size: 17, weight: .light, design: .monospaced))
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.padding(.vertical, 12)
-            if let notice = model.whiteReadoutNotice {
+            if model.latestReading?.isAboveMeterLuminanceRange == true {
+                Hint(text: Self.overRangeNotice)
+            } else if let notice = model.whiteReadoutNotice {
                 Hint(text: notice)
             } else {
                 Text(model.latestReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
@@ -110,8 +124,9 @@ struct MeasurementView: View {
                     Text("x").frame(width: 80, alignment: .trailing)
                     Text("y").frame(width: 80, alignment: .trailing)
                     Text("CCT · K").frame(width: 80, alignment: .trailing)
+                    Color.clear.frame(width: 40, height: 1)
                 }.font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(Palette.secondary)
-                ForEach(model.readings.suffix(8).reversed()) { reading in
+                ForEach(model.readings.suffix(showAllReadings ? model.readings.count : 8).reversed()) { reading in
                     HStack {
                         Text(reading.date.formatted(date: .omitted, time: .standard)).frame(maxWidth: .infinity, alignment: .leading)
                         VStack(alignment: .leading, spacing: 3) {
@@ -122,13 +137,53 @@ struct MeasurementView: View {
                                 reading.method ?? "Spot measurement", reading.instrumentName, reading.correctionDescription,
                                 reading.observerDescription, reading.observerSHA256.map { "Observer SHA-256 " + $0 }
                             ].compactMap { $0 }.joined(separator: "\n"))
-                        Text(displayLuminance(reading, digits: 2)).frame(width: 80, alignment: .trailing).help(reading.luminanceUnit)
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text(displayLuminance(reading, digits: 2)).help(reading.luminanceUnit)
+                            if reading.isAboveMeterLuminanceRange == true {
+                                Text("Over range").foregroundStyle(Palette.accent).help(Self.overRangeNotice)
+                            }
+                        }.frame(width: 80, alignment: .trailing)
                         Text(chromaticity(reading, \.x)).frame(width: 80, alignment: .trailing)
                         Text(chromaticity(reading, \.y)).frame(width: 80, alignment: .trailing)
                         Text(reading.cct.map { String(format: "%.0f", $0) } ?? "—").frame(width: 80, alignment: .trailing)
+                        Button(role: .destructive) {
+                            let timestamp = reading.date.formatted(date: .abbreviated, time: .standard)
+                            let luminance = displayLuminance(reading, digits: 2) + " " + reading.luminanceUnit
+                            let method = reading.method ?? "Spot measurement"
+                            pendingDeletion = ReadingDeletion(
+                                readingIDs: [reading.id], title: "Delete this white point reading?",
+                                message: "\(timestamp)\n\(luminance)\n\(method)\n\nRemove this reading from history and future CSV exports.",
+                                buttonTitle: "Delete reading")
+                        } label: {
+                            Label("Delete reading", systemImage: "trash").labelStyle(.iconOnly)
+                        }.buttonStyle(SmallButton()).frame(width: 40).help("Delete from reading history")
                     }.font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                 }
-                HStack { Spacer(); Button("Export readings as CSV…") { model.exportReadings() }.buttonStyle(SmallButton()) }
+                HStack {
+                    if model.readings.count > 8 {
+                        Button(showAllReadings ? "Show fewer" : "Show all \(model.readings.count) readings") {
+                            showAllReadings.toggle()
+                        }.buttonStyle(SmallButton())
+                    }
+                    Spacer()
+                    Button("Delete all…", role: .destructive) {
+                        let ids = Set(model.readings.map(\.id))
+                        let count = ids.count
+                        let countLabel = count == 1 ? "1 reading" : "\(count) readings"
+                        pendingDeletion = ReadingDeletion(
+                            readingIDs: ids, title: "Delete all white point readings?",
+                            message: "Remove \(countLabel) from history and future CSV exports.",
+                            buttonTitle: "Delete all")
+                    }.buttonStyle(SmallButton())
+                    Button("Export readings as CSV…") { model.exportReadings() }.buttonStyle(SmallButton())
+                }
+            }
+            .alert(item: $pendingDeletion) { deletion in
+                Alert(title: Text(deletion.title), message: Text(deletion.message),
+                      primaryButton: .destructive(Text(deletion.buttonTitle)) {
+                          model.deleteWhiteReadings(deletion.readingIDs)
+                      },
+                      secondaryButton: .cancel())
             }
         }
     }
@@ -174,8 +229,10 @@ struct MeasurementView: View {
                 }
             }.disabled(model.directStage != nil)
             if model.directInstrument == .spectrometer {
+                Text("X-Rite specifies a range of 0.2–5,000 cd/m² on a typical LCD.")
+                    .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 if model.slitFunctionProfileName != nil {
-                    Text("Each exposure saves a paired baseline and corrected reading on the 3.33 nm grid using the selected observer.")
+                    Text("Each exposure saves paired baseline and corrected readings with 3.33 nm sample spacing. X-Rite specifies 10 nm optical resolution.")
                         .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                     Picker("Patch colour", selection: $model.slitComparisonPatch) {
                         ForEach(SlitComparisonPatch.allCases, id: \.self) { patch in

@@ -100,6 +100,17 @@ final class StudioModelTests: XCTestCase {
         XCTAssertEqual(StudioModel(defaults: fixture.defaults).directSpectralGrid, .standard)
     }
 
+    func testDirectSpotRangeAppliesOnlyToTheSupportedMeter() {
+        let meter = DirectInstrument.spectrometer
+        XCTAssertEqual(meter.displayLuminanceRange?.upperBound, 5_000)
+        XCTAssertTrue(meter.whiteReadoutNotice(photometricY: 0.19, chromaticityReliable: false)?.contains("0.2 cd/m²") == true)
+        XCTAssertNil(meter.whiteReadoutNotice(photometricY: 0.2, chromaticityReliable: true))
+        XCTAssertNil(DirectInstrument.displayPlusHL.displayLuminanceRange)
+        XCTAssertNil(DirectInstrument.colorimeter.displayLuminanceRange)
+        XCTAssertEqual(DirectInstrument.colorimeter.whiteReadoutNotice(photometricY: 0.19, chromaticityReliable: false),
+                       "Chromaticity is unavailable for this reading.")
+    }
+
     @MainActor
     func testDirectUSBCorrectionCanStartWithoutArgyllOrImportedCharts() throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
@@ -920,6 +931,83 @@ final class StudioModelTests: XCTestCase {
         let directory = try XCTUnwrap(fixture.model.currentDirectory)
         let data = try Data(contentsOf: directory.appendingPathComponent("readings.json"))
         XCTAssertEqual(try JSONDecoder().decode([WhiteReading].self, from: data), readings)
+    }
+
+    @MainActor
+    func testDeletingWhiteReadingsPersistsHistoryAndKeepsLateTemperatureInTheArchive() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        try fixture.executable("spotread", """
+        import os
+        print('Result is Yxy: 110 .31 .33', flush=True)
+        print('Result is Yxy: 120 .31 .33', flush=True)
+        print('Result is Yxy: 130 .31 .33', flush=True)
+        os.read(0, 1)
+        print('CCT = 6504', flush=True)
+        """)
+        model.showWhitePatch = false
+        model.startWhiteMeasurement()
+        try await waitUntil { model.readings.count == 3 }
+        let original = model.readings
+        let first = try XCTUnwrap(original.first)
+        let middle = try XCTUnwrap(original.dropFirst().first)
+        let last = try XCTUnwrap(original.last)
+
+        model.deleteWhiteReadings([middle.id])
+        XCTAssertEqual(model.latestReading?.id, last.id)
+        model.deleteWhiteReadings([last.id])
+        XCTAssertEqual(model.latestReading?.id, first.id)
+        model.send("\n")
+        try await waitUntil { !model.running }
+
+        let reopened = StudioModel(defaults: fixture.defaults)
+        XCTAssertEqual(reopened.readings, [first])
+        let csv = WhiteReading.csv(reopened.readings)
+        XCTAssertTrue(csv.contains(",110.0,"))
+        XCTAssertFalse(csv.contains(",120.0,"))
+        XCTAssertFalse(csv.contains(",130.0,"))
+
+        let directory = try XCTUnwrap(model.currentDirectory)
+        let data = try Data(contentsOf: directory.appendingPathComponent("readings.json"))
+        let archive = try JSONDecoder().decode([WhiteReading].self, from: data)
+        XCTAssertEqual(archive.map(\.id), original.map(\.id))
+        XCTAssertEqual(archive.last?.cct, 6504)
+
+        model.deleteWhiteReadings([first.id])
+        XCTAssertNil(model.latestReading)
+        XCTAssertTrue(StudioModel(defaults: fixture.defaults).readings.isEmpty)
+    }
+
+    @MainActor
+    func testDeletingAllWhiteReadingsUsesTheConfirmedIDs() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        try fixture.executable("spotread", """
+        import os
+        print('Result is Yxy: 110 .31 .33', flush=True)
+        print('Result is Yxy: 120 .31 .33', flush=True)
+        os.read(0, 1)
+        print('Result is Yxy: 130 .31 .33', flush=True)
+        """)
+        model.showWhitePatch = false
+        model.startWhiteMeasurement()
+        try await waitUntil { model.readings.count == 2 }
+        let confirmedIDs = Set(model.readings.map(\.id))
+        model.send("\n")
+        try await waitUntil { !model.running }
+        let newest = try XCTUnwrap(model.latestReading)
+        XCTAssertEqual(newest.luminance, 130)
+
+        model.deleteWhiteReadings(confirmedIDs)
+        XCTAssertEqual(model.readings, [newest])
+        XCTAssertEqual(model.latestReading, newest)
+        XCTAssertEqual(StudioModel(defaults: fixture.defaults).readings, [newest])
+
+        model.deleteWhiteReadings(Set(model.readings.map(\.id)))
+        XCTAssertTrue(model.readings.isEmpty)
+        XCTAssertNil(model.latestReading)
+        XCTAssertTrue(StudioModel(defaults: fixture.defaults).readings.isEmpty)
+        XCTAssertEqual(WhiteReading.csv(model.readings).split(separator: "\n").count, 1)
     }
 
     @MainActor

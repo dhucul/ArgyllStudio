@@ -7,6 +7,8 @@ struct SessionReadingArchive {
     private var pending: [WhiteReading] = []
     private var lastRecordOffset: UInt64?
 
+    var latestReading: WhiteReading? { pending.last }
+
     mutating func record(_ reading: WhiteReading) {
         if pending.last?.id == reading.id {
             pending[pending.count - 1] = reading

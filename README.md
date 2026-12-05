@@ -31,9 +31,11 @@ Build the native `.pkg` installer with:
 bash scripts/build-installer.sh
 ```
 
-The current release is **1.3.26** (build 32). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.26-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+The current release is **1.3.28** (build 34). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.28-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
 
 The Direct USB **Spectrum grid** setting is shared by **White point**, **Calibration**, and **Corrections → CCMX → Direct USB**. Choose **Standard · 10 nm** or **Fine grid · 3.33 nm** with the i1Pro3 Plus. Calibration and correction captures hold the selected grid for the whole session. A new CCMX records its reference grid and keeps the fitted matrix when you change the setting.
+
+The fine grid reports wavelength samples every 3.33 nm. X-Rite specifies 10 nm optical resolution and a luminance range of 0.2–5,000 cd/m² on a typical LCD. In **White point → Direct USB**, the app withholds i1Pro 3 Plus chromaticity below the minimum and flags readings above the maximum. The flag stays with the reading in history and in the CSV’s **Over range** column. A blank cell indicates that range status is unavailable. [X-Rite i1Pro 3 Plus specification](https://www.caldera.com/wp-content/uploads/2023/10/X-Rite_i1Pro3_Plus.pdf)
 
 Direct USB display reads use a centered patch covering 10% of the selected screen with a black surround. Use the crossbar to place the meter. The app clears the crossbar and waits 300 ms before sampling each patch. Press Esc to stop an active chart or reading.
 
@@ -96,7 +98,7 @@ Monitor profiling and on-screen patch measurement both measure the light emitted
 
 `dispwin -r -v` tests video-LUT loading and beeps; it does not measure white point. Uppercase `dispwin -R` is not an option in the installed ArgyllCMS 3.5.0. Flags are case sensitive and tool specific.
 
-Up to 100 absolute readings are retained, with the measurement method recorded. Export them to CSV; current-session readings are also saved as `readings.json`. **Clear output** clears the visible console while preserving readings, command state, and the full session log. **Export log** exports that complete log, including cleared text.
+Up to 100 absolute readings are retained, with the measurement method recorded. In **Recent absolute readings**, use **Show all readings** to find an older entry. Use the trash button for one reading or **Delete all…** for the full history. Confirm the selected reading or the number of readings to remove them from history and future CSV exports. The original session archive is saved separately as `readings.json`. **Clear output** clears the visible console while preserving readings, command state, and the full session log. **Export log** exports that complete log, including cleared text.
 
 Use **Options guide** in the app toolbar for the offline reference. The same [Controls and commands](docs/Controls-and-commands.md) document lists every guided control's flag and scope, all measurement methods, profile actions, and keyboard controls.
 

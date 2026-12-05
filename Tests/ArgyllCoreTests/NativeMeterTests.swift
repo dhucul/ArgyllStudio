@@ -285,6 +285,26 @@ final class NativeMeterTests: XCTestCase {
         XCTAssertTrue(csv.contains(",cd/m²,,,,X-Rite i1Pro3 Plus,"))
     }
 
+    func testOverRangeFlagUsesPhotometricYAndSurvivesStorageAndCSVExport() throws {
+        let observer = try NativeObserver.resolve(CIEObserver.cie2015Two.rawValue)
+        let meter = "X-Rite i1Pro3 Plus"
+        let limit = NativeI1Pro3Plus.displayLuminanceRange.upperBound
+        let high = NativeMeterReading(x: 3_800, y: 4_000, z: 4_400, spectrum: [], minimumChromaticityLuminance: 0.2,
+                                      observer: observer.identity, standardXYZ: SIMD3(4_750, 5_001, 5_450))
+        let atLimit = NativeMeterReading(x: 4_750, y: 5_000, z: 5_450, spectrum: [], minimumChromaticityLuminance: 0.2)
+        let flagged = WhiteReading(native: high, instrument: meter, observer: observer, meterLuminanceMaximum: limit)
+        let unflagged = WhiteReading(native: atLimit, instrument: meter, meterLuminanceMaximum: limit)
+        let older = WhiteReading(native: high, instrument: meter, observer: observer)
+        let restored = try JSONDecoder().decode([WhiteReading].self, from: JSONEncoder().encode([flagged, unflagged, older]))
+        XCTAssertEqual(restored[0].luminance, 4_000)
+        XCTAssertEqual(restored[0].isAboveMeterLuminanceRange, true)
+        XCTAssertEqual(restored[1].isAboveMeterLuminanceRange, false)
+        XCTAssertNil(restored[2].isAboveMeterLuminanceRange)
+        let lines = WhiteReading.csv(restored).split(separator: "\n")
+        XCTAssertEqual(lines.map { $0.split(separator: ",", omittingEmptySubsequences: false).last },
+                       ["Over range", "Yes", "No", ""])
+    }
+
     func testNativeWhiteReadoutUsesAbsoluteYAndCIEColorTemperature() throws {
         let whitePoints: [(x: Double, y: Double, kelvin: Double)] = [
             (0.31271, 0.32902, 6504), // CIE D65

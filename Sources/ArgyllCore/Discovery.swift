@@ -90,6 +90,8 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public var observerSHA256: String?
     public var instrumentName: String?
     public var chromaticityReliable: Bool?
+    // A missing flag means the instrument's upper luminance limit was not checked.
+    public private(set) var isAboveMeterLuminanceRange: Bool?
     public var d65DeltaUVPrime: Double?
     // An empty path records a session run without a correction option.
     public var correctionPath: String?
@@ -110,7 +112,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         func cell(_ value: String) -> String {
             value.contains(where: { ",\n\r\"".contains($0) }) ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
         }
-        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K\n"
+        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K,Over range\n"
         return header + readings.map { reading in
             let original = [formatter.string(from: reading.date), reading.method ?? "Spot measurement", reading.observerDescription,
              reading.observerSHA256 ?? "", String(reading.luminance), reading.luminanceUnit,
@@ -121,13 +123,18 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
             let prime = reading.uvPrime
             let approximateCCT = reading.cct.flatMap { _ in reading.mcCamyCCT }
             let derived = [uv?.x, uv?.y, prime?.x, prime?.y, reading.d65DeltaUVPrime, approximateCCT]
-            return (original + derived.map { $0.map { String($0) } ?? "" }).map(cell).joined(separator: ",")
+            let overRange = reading.isAboveMeterLuminanceRange.map { $0 ? "Yes" : "No" } ?? ""
+            return (original + derived.map { $0.map { String($0) } ?? "" } + [overRange]).map(cell).joined(separator: ",")
         }.joined(separator: "\n")
     }
 
-    public init(native reading: NativeMeterReading, instrument: String, observer selected: NativeObserver = .standard) {
+    public init(native reading: NativeMeterReading, instrument: String, observer selected: NativeObserver = .standard,
+                meterLuminanceMaximum: Double? = nil) {
         let chromaticity = reading.chromaticity
         luminance = reading.y
+        if reading.photometricY.isFinite {
+            isAboveMeterLuminanceRange = meterLuminanceMaximum.map { reading.photometricY > $0 }
+        }
         x = chromaticity?.x ?? 0
         y = chromaticity?.y ?? 0
         cct = chromaticity.flatMap(selected.temperature)

@@ -52,6 +52,9 @@ public struct NativeMeterReading: Codable, Sendable {
 }
 
 public actor NativeI1Pro3Plus {
+    /// X-Rite's specified emissive measurement range on a typical LCD.
+    public static let displayLuminanceRange = 0.2...5_000.0
+
     public struct Identity: Sendable {
         public let serial: UInt32
         public let firmware: String
@@ -820,7 +823,8 @@ enum CIE1931 {
                         slitFunctionID: String? = nil) throws -> NativeMeterReading {
         let xyz = try tristimulus(spectrum: spectrum, grid: grid)
         return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: spectrum, spectralGrid: grid,
-                                  minimumChromaticityLuminance: 0.2, slitFunctionID: slitFunctionID)
+                                  minimumChromaticityLuminance: NativeI1Pro3Plus.displayLuminanceRange.lowerBound,
+                                  slitFunctionID: slitFunctionID)
     }
 
     static func tristimulus(spectrum: [Double], grid: NativeSpectralGrid) throws -> SIMD3<Double> {

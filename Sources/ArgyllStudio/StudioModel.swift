@@ -93,6 +93,17 @@ enum DirectInstrument: String, CaseIterable {
 
     var isColorimeter: Bool { self != .spectrometer }
 
+    var displayLuminanceRange: ClosedRange<Double>? {
+        self == .spectrometer ? NativeI1Pro3Plus.displayLuminanceRange : nil
+    }
+
+    func whiteReadoutNotice(photometricY: Double, chromaticityReliable: Bool) -> String? {
+        if let minimum = displayLuminanceRange?.lowerBound, photometricY < minimum {
+            return "Below the i1Pro 3 Plus’s specified minimum of 0.2 cd/m². Chromaticity is withheld."
+        }
+        return chromaticityReliable ? nil : "Chromaticity is unavailable for this reading."
+    }
+
     func matchesCorrectionInstrument(_ description: String?) -> Bool {
         guard let name = description?.lowercased().filter(\.isLetter) else { return false }
         switch self {
@@ -1317,7 +1328,8 @@ final class StudioModel: ObservableObject {
             }
             try Task.checkCancellation()
             let correction = self.directCorrection
-            var record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue, observer: self.directObserver)
+            var record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue, observer: self.directObserver,
+                                      meterLuminanceMaximum: self.directInstrument.displayLuminanceRange?.upperBound)
             record.correctionPath = correction?.url.path ?? ""
             let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue,
                                        meterSerial: slit.map { String($0.meterSerial) } ?? self.directColorimeterSerial,
@@ -1331,11 +1343,8 @@ final class StudioModel: ObservableObject {
             self.saveReading(record)
             self.latestSlitComparison = comparison
             if comparison != nil { self.slitComparisonResults = results }
-            self.whiteReadoutNotice = record.chromaticityReliable == false
-                ? self.directInstrument == .spectrometer && reading.photometricY < reading.minimumChromaticityLuminance
-                    ? "Below the i1Pro3 Plus’s specified 0.2 cd/m² range. Chromaticity is withheld."
-                    : "Chromaticity is unavailable for this reading."
-                : nil
+            self.whiteReadoutNotice = self.directInstrument.whiteReadoutNotice(photometricY: reading.photometricY,
+                                                                              chromaticityReliable: record.chromaticityReliable != false)
             self.appendLog("Patch \(level)% · XYZ \(reading.x), \(reading.y), \(reading.z).\n")
             self.hideDirectSpotPatch(patch, title: "Reading saved · patch closed")
         }
@@ -2001,13 +2010,15 @@ final class StudioModel: ObservableObject {
             appendReading(reading)
             whiteRecordID = reading.id
             return true
-        } else if let id = whiteRecordID, var last = readings.last, last.id == id,
+        } else if let id = whiteRecordID, var last = sessionArchive.latestReading, last.id == id,
                   let temperature = WhiteReading.temperature(in: line), last.cct != temperature {
             last.cct = temperature
             last.source += "\n" + line
-            readings[readings.count - 1] = last
             sessionArchive.record(last)
-            latestReading = last
+            if readings.last?.id == id {
+                readings[readings.count - 1] = last
+                latestReading = last
+            }
             return true
         }
         return false
@@ -2043,6 +2054,24 @@ final class StudioModel: ObservableObject {
             .trimmingCharacters(in: .whitespaces)
     }
 
+    func deleteWhiteReadings(_ ids: Set<UUID>) {
+        let remaining = readings.filter { !ids.contains($0.id) }
+        guard remaining.count != readings.count else { return }
+        do {
+            try persistReadingHistory(remaining)
+        } catch {
+            self.error = "Could not delete the reading. " + error.localizedDescription
+            return
+        }
+        readings = remaining
+        if let latestReading, ids.contains(latestReading.id) {
+            self.latestReading = remaining.last
+            whiteReadoutNotice = nil
+            latestSlitComparison = nil
+            slitComparisonResults = nil
+        }
+    }
+
     private func saveReading(_ reading: WhiteReading) {
         appendReading(reading)
         persistReadings()
@@ -2057,14 +2086,17 @@ final class StudioModel: ObservableObject {
 
     private func persistReadings() {
         do {
-            let recent = try JSONEncoder().encode(readings)
-            defaults.set(recent, forKey: "whiteReadings")
+            try persistReadingHistory(readings)
             if let directory = currentDirectory {
                 try sessionArchive.save(to: directory.appendingPathComponent("readings.json"))
             }
         } catch {
             self.error = "Could not save the readings. " + error.localizedDescription
         }
+    }
+
+    private func persistReadingHistory(_ history: [WhiteReading]) throws {
+        defaults.set(try JSONEncoder().encode(history), forKey: "whiteReadings")
     }
 
     private func finish(success: Bool) {
