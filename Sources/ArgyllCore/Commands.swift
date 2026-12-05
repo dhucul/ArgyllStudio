@@ -99,7 +99,7 @@ public enum DisplayMeasurementMode: String, CaseIterable, Identifiable {
         case .native: return "dispcal -R -v shows its own monitor patches and reports white brightness, chromaticity, colour temperature, black level, and gamma. It measures the native response with calibration bypassed."
         case .calibrated: return "dispcal -r -v shows its own monitor patches and reports the response with the currently loaded calibration applied."
         case .spot: return "spotread -v -e -x -T takes repeatable spot readings. An optional dispwin white patch uses the current calibration. This is a separate measurement method."
-        case .direct: return "Measures screen emission using the app’s meter drivers and the CIE 1931 2° observer. The test patch uses the current display response."
+        case .direct: return "Measures screen emission over USB using the selected observer. The test patch uses the current display response."
         }
     }
 }

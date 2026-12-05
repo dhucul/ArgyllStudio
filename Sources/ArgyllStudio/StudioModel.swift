@@ -216,6 +216,7 @@ final class StudioModel: ObservableObject {
     var checkingInstalledProfile: Bool { pendingNativeProfileCheck != nil }
     var installedProfileCheckDisplayName: String? { pendingNativeProfileCheck?.session.displayName }
     var installedProfileCheckSpectralGrid: NativeSpectralGrid? { pendingNativeProfileCheck?.session.verificationSpectralGrid }
+    var installedProfileCheckObserver: String? { pendingNativeProfileCheck?.observer.identity.name }
     var installedProfileCheckSlitFunctionID: String? { pendingNativeProfileCheck?.session.verificationSlitFunctionID }
     @Published var directSpectralGrid: NativeSpectralGrid = .standard { didSet { persist() } }
     @Published var directPatchLevel = 100.0 {
@@ -293,6 +294,7 @@ final class StudioModel: ObservableObject {
     private var directSpectrometerIdentity: NativeI1Pro3Plus.Identity?
     private var apertureWatch: Task<Void, Never>?
     private var directPatch: NativeDisplayPatch?
+    private var directObserver = NativeObserver.standard
     private var directReadings: [DirectReading] = []
     private var emissiveSlitProfile: SlitFunctionProfile? { slitProfiles[.emissive] }
     private var emissiveSpectralGrid: NativeSpectralGrid { emissiveSlitProfile == nil ? directSpectralGrid : .fine }
@@ -311,6 +313,7 @@ final class StudioModel: ObservableObject {
         let source: URL
         let session: NativeMonitorReport
         let slitFunction: SlitFunction?
+        let observer: NativeObserver
     }
 
     private struct DirectReading: Encodable {
@@ -332,7 +335,7 @@ final class StudioModel: ObservableObject {
         let meterSerial: UInt32
         let meterFirmware: String
         let illuminant = "D50"
-        let observer = "CIE 1931 2°"
+        let observer: String
         let startNanometers = ReflectiveSwatchReading.startNanometers
         let spacingNanometers = ReflectiveSwatchReading.spacingNanometers
         let readings: [ReflectiveSwatchReading]
@@ -341,7 +344,7 @@ final class StudioModel: ObservableObject {
     private struct AmbientSession: Encodable {
         let meterSerial: UInt32
         let meterFirmware: String
-        let observer = "CIE 1931 2°"
+        let observer: String
         let startNanometers = NativeSpectralGrid.standard.startNanometers
         let spacingNanometers: Double
         let spectralIrradianceUnit = "mW/m²/nm"
@@ -448,8 +451,16 @@ final class StudioModel: ObservableObject {
     var usesNativeCorrelation: Bool {
         guard correctionSettings.kind == .ccmx else { return false }
         if correctionSettings.source == .direct { return true }
-        return correctionSettings.source == .files && CIEObserver.commandValue(settings.observer) == "1931_2"
-            && correctionSettings.extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard correctionSettings.source == .files,
+              correctionSettings.extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if CIEObserver.commandValue(settings.observer) == "1931_2" { return true }
+        guard !correctionSettings.referenceFile.isEmpty else { return false }
+        let reference = try? MonitorMeasurements(url: URL(fileURLWithPath: correctionSettings.referenceFile))
+        return reference?.nativeReferenceObserverID != nil
+    }
+
+    private func selectedNativeObserver() throws -> NativeObserver {
+        try NativeObserver.resolve(CIEObserver.commandValue(settings.observer), file: settings.selectedObserverFile)
     }
     var correctionCommand: Command? { usesNativeCorrelation ? nil : try? buildCorrectionCommand() }
     var correctionPreviewError: String? {
@@ -511,12 +522,13 @@ final class StudioModel: ObservableObject {
 
     private func startNativeCorrelationCapture() {
         do {
+            let observer = try selectedNativeObserver()
             let screen = try selectedNativeDisplay()
             let directory = try newSession(kind: "Direct USB correction", root: measurementChartsDirectory, name: screen.localizedName)
             try emissiveSlitProfile?.archive(in: directory)
             let capture = try NativeCorrelationCapture(screen: screen, directory: directory, colorimeterName: correlationColorimeter.rawValue,
                                                        settings: correctionSettings, reference: directMeter, referenceGrid: emissiveSpectralGrid,
-                                                       slitFunction: emissiveSlitProfile?.function,
+                                                       slitFunction: emissiveSlitProfile?.function, observer: observer,
                                                        colorimeter: directColorimeter, onCancel: { [weak self] in self?.stop() })
             resetCorrectionProgress()
             pendingCorrectionObserver = nil
@@ -947,12 +959,21 @@ final class StudioModel: ObservableObject {
             error = "Enter a target between 1 and 10,000 cd/m² or leave it blank for the maximum at this white point."
             return
         }
-        let target = nativeWorkflowKind.includesCalibration ? MonitorCalibrationTarget(luminance: y, whitePoint: nativeWhitePoint, tone: nativeTone) : nil
-        let grid = directInstrument == .spectrometer ? emissiveSpectralGrid : nil
-        let slit = directInstrument == .spectrometer ? emissiveSlitProfile?.function : nil
-        startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target,
-                                                             buildProfile: nativeWorkflowKind.includesProfile, spectralGrid: grid,
-                                                             slitFunction: slit))
+        do {
+            let observer = try selectedNativeObserver()
+            if directInstrument.isColorimeter, nativeWorkflowKind.includesProfile, !observer.identity.isStandard {
+                throw ArgumentError.invalid("Use the i1Pro 3 Plus to build a CIE 1931 ICC while calibrating under an alternate observer.")
+            }
+            let target = try nativeWorkflowKind.includesCalibration ? MonitorCalibrationTarget(
+                luminance: y, whitePoint: nativeWhitePoint, tone: nativeTone,
+                whiteChromaticity: observer.whiteChromaticity(nativeWhitePoint)
+            ) : nil
+            let grid = directInstrument == .spectrometer ? emissiveSpectralGrid : nil
+            let slit = directInstrument == .spectrometer ? emissiveSlitProfile?.function : nil
+            startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target,
+                                                                 buildProfile: nativeWorkflowKind.includesProfile, spectralGrid: grid,
+                                                                 slitFunction: slit, observer: observer))
+        } catch { self.error = error.localizedDescription }
     }
 
     func startWhiteMeasurement() {
@@ -1009,6 +1030,7 @@ final class StudioModel: ObservableObject {
 
     private func startDirectMeasurement(options: NativeMonitorOptions? = nil, kind: DirectMeasurementKind = .display) {
         do {
+            let observer = try options?.observer ?? selectedNativeObserver()
             let correctionURL = kind == .display ? nativeCorrectionURL : nil
             let correction = try correctionURL.map { url in
                 let document: CorrectionDocument
@@ -1017,14 +1039,15 @@ final class StudioModel: ObservableObject {
                 guard url.pathExtension.lowercased() == "ccmx", document.kind == .ccmx else {
                     throw ArgumentError.invalid("Direct USB colorimeter measurements require a .ccmx correction.")
                 }
-                guard document.nativeObserverCompatibility != .other else {
-                    throw ArgumentError.invalid("Direct USB requires a CCMX made with the CIE 1931 2° observer.")
-                }
+                try document.validateNativeObserver(observer.identity)
                 guard document.metadata["DISPLAY_TYPE_BASE_ID"] == "1", document.metadata["DISPLAY_TYPE_REFRESH"] != "YES",
                       directInstrument.acceptsNativeCorrectionInstrument(document) else {
                     throw ArgumentError.invalid("Choose a CCMX for the \(directInstrument.rawValue)’s non-refresh base mode (1).")
                 }
                 return (url: url, document: document)
+            }
+            if kind == .display, directInstrument.isColorimeter, !observer.identity.isStandard, correction == nil {
+                throw ArgumentError.invalid("Use the i1Pro 3 Plus or apply a Direct USB CCMX for the selected observer.")
             }
             let directory: URL
             switch kind {
@@ -1053,6 +1076,7 @@ final class StudioModel: ObservableObject {
                 try profile?.archive(in: directory)
             }
             directCorrection = correction
+            directObserver = observer
             nativeOptions = options
             nativeWorkflowActive = options != nil
             directMeasurementKind = kind
@@ -1208,9 +1232,9 @@ final class StudioModel: ObservableObject {
                                                      correctionReferenceSpectralGrid: directCorrection?.document.referenceSpectralGrid,
                                                      verificationSlitFunctionID: slit?.identifier ?? directCorrection?.document.referenceSlitFunctionID,
                                                      lowLightLimit: meter == .spectrometer || directCorrection != nil ? 0.2 : 0,
-                                                     onCancel: cancel) { [unowned self] in
+                                                     observer: options.observer, onCancel: cancel) { [unowned self] in
                 let (reading, _) = try await self.readDirectMeter(grid: grid ?? .standard, slitFunction: slit)
-                return SIMD3(reading.x, reading.y, reading.z)
+                return reading
             }
             nativeWorkflow = workflow
             directPatch = workflow.patch
@@ -1245,7 +1269,7 @@ final class StudioModel: ObservableObject {
         if let expected, expected != serial {
             throw ArgumentError.invalid("This correction belongs to colorimeter \(expected). The connected meter is \(serial).")
         }
-        let completeSetup = capturedDisplay != nil && capturedPreset != nil && document.nativeObserverCompatibility == .standard
+        let completeSetup = capturedDisplay != nil && capturedPreset != nil && document.nativeObserverCompatibility != .unspecified
         guard expected == nil || (saved == nil && !completeSetup) else { return current }
         let alert = NSAlert()
         alert.messageText = "Confirm the CCMX measurement setup"
@@ -1281,7 +1305,7 @@ final class StudioModel: ObservableObject {
             let (reading, raw, comparison): (NativeMeterReading, NativeMeterReading?, SlitFunctionComparison?) =
                 try await patch.measure(rgb: rgb) {
                     if let slit {
-                        let pair = try await self.directMeter.measureSlitComparison(using: slit)
+                        let pair = try await self.directMeter.measureSlitComparison(using: slit, observer: self.directObserver)
                         return (pair.baseline, nil, pair)
                     }
                     let (reading, raw) = try await self.readDirectMeter(grid: grid)
@@ -1293,7 +1317,7 @@ final class StudioModel: ObservableObject {
             }
             try Task.checkCancellation()
             let correction = self.directCorrection
-            var record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue)
+            var record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue, observer: self.directObserver)
             record.correctionPath = correction?.url.path ?? ""
             let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue,
                                        meterSerial: slit.map { String($0.meterSerial) } ?? self.directColorimeterSerial,
@@ -1308,7 +1332,7 @@ final class StudioModel: ObservableObject {
             self.latestSlitComparison = comparison
             if comparison != nil { self.slitComparisonResults = results }
             self.whiteReadoutNotice = record.chromaticityReliable == false
-                ? self.directInstrument == .spectrometer && reading.y < reading.minimumChromaticityLuminance
+                ? self.directInstrument == .spectrometer && reading.photometricY < reading.minimumChromaticityLuminance
                     ? "Below the i1Pro3 Plus’s specified 0.2 cd/m² range. Chromaticity is withheld."
                     : "Chromaticity is unavailable for this reading."
                 : nil
@@ -1328,7 +1352,7 @@ final class StudioModel: ObservableObject {
         runDirectOperation {
             let reading: ReflectiveSwatchReading
             do {
-                reading = try await self.directMeter.measureReflection(condition: condition, slitFunction: slit)
+                reading = try await self.directMeter.measureReflection(condition: condition, slitFunction: slit, observer: self.directObserver)
             } catch is ReflectiveCalibrationRequired {
                 try Task.checkCancellation()
                 self.directStage = .tile
@@ -1343,7 +1367,8 @@ final class StudioModel: ObservableObject {
             }
             try Task.checkCancellation()
             let readings = self.reflectiveReadings + [reading]
-            let record = SwatchSession(meterSerial: meter.serial, meterFirmware: meter.firmware, readings: readings)
+            let record = SwatchSession(meterSerial: meter.serial, meterFirmware: meter.firmware,
+                                       observer: self.directObserver.identity.name, readings: readings)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             try encoder.encode(record).write(to: directory.appendingPathComponent("swatches.json"), options: .atomic)
@@ -1403,7 +1428,7 @@ final class StudioModel: ObservableObject {
         runDirectOperation {
             let reading: NativeAmbientReading
             do {
-                reading = try await self.directMeter.measureAmbient(slitFunction: slit)
+                reading = try await self.directMeter.measureAmbient(slitFunction: slit, observer: self.directObserver)
             } catch let failure as ArgumentError {
                 try Task.checkCancellation()
                 self.error = failure.localizedDescription
@@ -1415,6 +1440,7 @@ final class StudioModel: ObservableObject {
             let readings = self.ambientReadings + [reading]
             let grid = slit?.mode.grid ?? .standard
             let session = AmbientSession(meterSerial: meter.serial, meterFirmware: meter.firmware,
+                                         observer: self.directObserver.identity.name,
                                          spacingNanometers: grid.spacingNanometers, readings: readings)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
@@ -1459,7 +1485,7 @@ final class StudioModel: ObservableObject {
     private func readDirectMeter(grid: NativeSpectralGrid,
                                  slitFunction: SlitFunction? = nil) async throws -> (reading: NativeMeterReading, raw: NativeMeterReading?) {
         if directInstrument == .spectrometer {
-            return (try await directMeter.measure(grid: grid, slitFunction: slitFunction), nil)
+            return (try await directMeter.measure(grid: grid, slitFunction: slitFunction, observer: directObserver), nil)
         }
         guard let correction = directCorrection else { return (try await directColorimeter.measure(), nil) }
         guard let setup = directCorrectionSetup else {
@@ -1468,7 +1494,7 @@ final class StudioModel: ObservableObject {
         try setup.validate(current: NativeCorrectionSetup.current(display: directDisplayID))
         let raw = try await directColorimeter.measure()
         try setup.validate(current: NativeCorrectionSetup.current(display: directDisplayID))
-        return (try correction.document.correctedReading(raw), raw)
+        return (try correction.document.correctedReading(raw, observer: directObserver), raw)
     }
 
     func measureNativeChart() {
@@ -1503,7 +1529,7 @@ final class StudioModel: ObservableObject {
         runDirectOperation {
             let result = try await NativeInstalledProfileVerification.run(
                 source: pending.source, session: pending.session, patch: patch, directory: directory,
-                meter: self.directMeter, slitFunction: pending.slitFunction
+                meter: self.directMeter, slitFunction: pending.slitFunction, observer: pending.observer
             ) { title in self.currentTitle = title }
             self.nativeInstalledProfileReport = result
             self.nativeInstalledProfileFolder = directory
@@ -1600,6 +1626,13 @@ final class StudioModel: ObservableObject {
     }
 
     private func beginInstalledProfileCheck(source: URL, report: NativeMonitorReport) throws {
+        let identity = report.observer ?? NativeObserver.standard.identity
+        let imported = identity.id == ObserverFile.appleSelection ? settings.appleObserver : settings.customObserver
+        let matchingImport = imported.flatMap { $0.sha256 == identity.sha256 ? $0 : nil }
+        let observer = try NativeObserver.resolve(identity.id, file: matchingImport ?? report.observerFile)
+        guard observer.matches(identity) else {
+            throw ArgumentError.invalid("Optical verification needs the exact observer recorded by the original calibration.")
+        }
         let slit = try report.verificationSlitFunctionID.map { identifier in
             guard identifier.hasPrefix("v\(SlitFunction.algorithmVersion):") else {
                 throw ArgumentError.invalid("Repeat the original calibration or CCMX reference capture with the current slit-correction algorithm before optical verification.")
@@ -1613,7 +1646,7 @@ final class StudioModel: ObservableObject {
         let directory = try newSession(kind: "Installed ICC verification")
         try slit?.archive(in: directory)
         currentDirectory = directory
-        pendingNativeProfileCheck = InstalledProfileCheck(source: source, session: report, slitFunction: slit?.function)
+        pendingNativeProfileCheck = InstalledProfileCheck(source: source, session: report, slitFunction: slit?.function, observer: observer)
         nativeWorkflowActive = true
         page = .calibration
         patchProgress = nil
@@ -2280,22 +2313,22 @@ final class StudioModel: ObservableObject {
         slitProfiles[mode] = nil
     }
 
-    func chooseObserver() {
+    func chooseObserver(directUSB: Bool = false) {
         guard !running, !detecting else { return }
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.message = settings.observer == ObserverFile.appleSelection
             ? "Import Apple CMF 2026 X/Y/Z sensitivity curves obtained from Apple or your vendor. A white-point coordinate file is not sufficient. Accepted: Argyll .cmf or uniformly sampled wavelength_nm,x_bar,y_bar,z_bar CSV."
             : "Import an Argyll .cmf file, or CSV with wavelength_nm,x_bar,y_bar,z_bar columns."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try importObserver(url, apple: settings.observer == ObserverFile.appleSelection) }
+        do { try importObserver(url, apple: settings.observer == ObserverFile.appleSelection, directUSB: directUSB) }
         catch { self.error = error.localizedDescription }
     }
 
-    func importObserver(_ source: URL, apple: Bool, directory: URL? = nil) throws {
+    func importObserver(_ source: URL, apple: Bool, directory: URL? = nil, directUSB: Bool = false) throws {
         guard !running, !detecting else { throw ArgumentError.invalid("Finish the running command before replacing observer data.") }
         let folder = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ArgyllStudio/Observers", isDirectory: true)
-        let file = try ObserverFile.importFile(source, directory: folder)
+        let file = try ObserverFile.importFile(source, directory: folder, directUSB: directUSB)
         var updated = settings
         if apple { updated.appleObserver = file; updated.observer = ObserverFile.appleSelection }
         else { updated.customObserver = file; updated.observer = ObserverFile.customSelection }

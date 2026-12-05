@@ -90,9 +90,13 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public var observerSHA256: String?
     public var instrumentName: String?
     public var chromaticityReliable: Bool?
+    public var d65DeltaUVPrime: Double?
     // An empty path records a session run without a correction option.
     public var correctionPath: String?
     public var luminanceUnit: String { observer == "1931_2" ? "cd/m²" : observer == nil ? "Y · observer unrecorded" : "Y · selected CMF" }
+    public var uvPrime: SIMD2<Double>? { chromaticityReliable == false ? nil : Chromaticity.uvPrime(x: x, y: y) }
+    public var uv1960: SIMD2<Double>? { chromaticityReliable == false ? nil : Chromaticity.uv1960(x: x, y: y) }
+    public var mcCamyCCT: Double? { uvPrime == nil ? nil : Chromaticity.mcCamyCCT(x: x, y: y) }
     public var observerDescription: String { observerName ?? observer ?? "Observer not recorded" }
     public var correctionDescription: String {
         guard let correctionPath else { return "Correction not recorded" }
@@ -106,28 +110,38 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         func cell(_ value: String) -> String {
             value.contains(where: { ",\n\r\"".contains($0) }) ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
         }
-        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file\n"
+        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K\n"
         return header + readings.map { reading in
-            [formatter.string(from: reading.date), reading.method ?? "Spot measurement", reading.observerDescription,
+            let original = [formatter.string(from: reading.date), reading.method ?? "Spot measurement", reading.observerDescription,
              reading.observerSHA256 ?? "", String(reading.luminance), reading.luminanceUnit,
              reading.chromaticityReliable == false ? "" : String(reading.x), reading.chromaticityReliable == false ? "" : String(reading.y),
              reading.cct.map { String($0) } ?? "", reading.instrumentName ?? "", reading.correctionDescription,
-             reading.correctionPath ?? ""].map(cell).joined(separator: ",")
+             reading.correctionPath ?? ""]
+            let uv = reading.uv1960
+            let prime = reading.uvPrime
+            let approximateCCT = reading.cct.flatMap { _ in reading.mcCamyCCT }
+            let derived = [uv?.x, uv?.y, prime?.x, prime?.y, reading.d65DeltaUVPrime, approximateCCT]
+            return (original + derived.map { $0.map { String($0) } ?? "" }).map(cell).joined(separator: ",")
         }.joined(separator: "\n")
     }
 
-    public init(native reading: NativeMeterReading, instrument: String) {
+    public init(native reading: NativeMeterReading, instrument: String, observer selected: NativeObserver = .standard) {
         let chromaticity = reading.chromaticity
         luminance = reading.y
         x = chromaticity?.x ?? 0
         y = chromaticity?.y ?? 0
-        cct = chromaticity.flatMap { CorrelatedColorTemperature.kelvin(for: $0) }
+        cct = chromaticity.flatMap(selected.temperature)
+        if let chromaticity {
+            let target = selected.identity.isStandard ? SIMD2(0.3127, 0.3290) : (try? selected.whiteChromaticity(.d65))
+            d65DeltaUVPrime = target.flatMap { Chromaticity.deltaUVPrime(chromaticity, $0) }
+        }
         chromaticityReliable = chromaticity != nil
         source = "Direct USB · " + instrument
         method = reading.spectralGrid == .fine ? "Direct USB · 3.33 nm" : DisplayMeasurementMode.direct.rawValue
-        observer = "1931_2"
-        observerName = "CIE 1931 · 2° (standard)"
-        observerSHA256 = "fa663e3535a7e0763a745993a1f0a192eb0275ac46ad2d1befd7626841e713c1"
+        let identity = reading.observer ?? selected.identity
+        observer = identity.id
+        observerName = identity.name
+        observerSHA256 = identity.sha256
         instrumentName = instrument
         correctionPath = ""
     }

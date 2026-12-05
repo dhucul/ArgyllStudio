@@ -19,6 +19,7 @@ struct NativeMonitorOptions {
     let buildProfile: Bool
     let spectralGrid: NativeSpectralGrid?
     let slitFunction: SlitFunction?
+    let observer: NativeObserver
 }
 
 struct NativeDisplayRestoreError: LocalizedError {
@@ -53,8 +54,11 @@ struct NativeMonitorReport: Codable {
     var correctionReferenceSpectralGrid: NativeSpectralGrid? = nil
     var verificationSlitFunctionID: String? = nil
     var patchProtocolID: String? = nil
+    var observer: NativeObserver.Identity? = nil
+    var observerFile: ObserverFile? = nil
 
     var canVerifyWithCurrentPatchProtocol: Bool { patchProtocolID == NativePatchProtocol.identifier }
+    var measurementYUnit: String { observer?.isStandard == false ? "Y · selected CMF" : "cd/m²" }
 
     var verificationSpectralGrid: NativeSpectralGrid {
         if verificationSlitFunctionID != nil { return .fine }
@@ -76,15 +80,16 @@ final class NativeMonitorWorkflow {
     private let correctionReferenceSpectralGrid: NativeSpectralGrid?
     private let verificationSlitFunctionID: String?
     private let lowLightLimit: Double
-    private let read: @MainActor () async throws -> SIMD3<Double>
+    private let observer: NativeObserver
+    private let read: @MainActor () async throws -> NativeMeterReading
     private var originalGamma: MonitorGammaTable?
     private var gammaTouched = false
     private var colorSyncCalibration: NativeColorSyncCalibration?
 
     init(screen: NSScreen, meter: String, correction: String?, spectralGrid: NativeSpectralGrid?,
          correctionReferenceSpectralGrid: NativeSpectralGrid?, verificationSlitFunctionID: String?, lowLightLimit: Double,
-         onCancel: @escaping () -> Void,
-         read: @escaping @MainActor () async throws -> SIMD3<Double>) throws {
+         observer: NativeObserver, onCancel: @escaping () -> Void,
+         read: @escaping @MainActor () async throws -> NativeMeterReading) throws {
         let id = NativeDisplayPatch.id(of: screen)
         guard let uuid = NativeProfileAssignment.identifier(display: id) else {
             throw ArgumentError.invalid("Could not identify the selected display in ColorSync.")
@@ -103,6 +108,7 @@ final class NativeMonitorWorkflow {
         self.correctionReferenceSpectralGrid = correctionReferenceSpectralGrid
         self.verificationSlitFunctionID = verificationSlitFunctionID
         self.lowLightLimit = lowLightLimit
+        self.observer = observer
         self.read = read
         patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, onCancel: onCancel)
     }
@@ -188,10 +194,14 @@ final class NativeMonitorWorkflow {
         var table = plan?.table
         var shadow: MonitorShadowCalibration.Report?
         if let plan {
-            let black = characterization.black.y >= lowLightLimit ? characterization.black.y : 0
+            let black = characterization.black.y
             let refinement = try await MonitorShadowCalibration.refine(
-                base: plan.table, targetY: plan.targetY(at: 0.06, black: black), minimumY: lowLightLimit,
-                read: { try await self.measure($0).xyz }, apply: setGamma, progress: { progress($0, nil) }
+                base: plan.table, targetY: plan.targetY(at: 0.06, black: black),
+                minimumY: observer.identity.isStandard ? lowLightLimit : 0,
+                read: {
+                    let sample = try await self.measure($0)
+                    return sample.photometricY >= self.lowLightLimit ? sample.xyz : .zero
+                }, apply: setGamma, progress: { progress($0, nil) }
             )
             table = refinement.table ?? plan.table
             shadow = refinement.report
@@ -204,30 +214,41 @@ final class NativeMonitorWorkflow {
         try Task.checkCancellation()
         let profileData: Data?
         let predicted: [SIMD3<Double>]
+        let evaluatedHoldout: [SIMD3<Double>]
         if profile {
+            guard observer.identity.isStandard || (captured + holdout).allSatisfy({ $0.standardXYZ != nil }) else {
+                throw ArgumentError.invalid("Building the ICC requires CIE 1931 XYZ for every profiling patch.")
+            }
             progress("Build the ICC and evaluate its ColorSync transform", nil)
             let existingTable = unavailable == nil ? originalGamma : nil
-            let data = try NativeMonitorProfile.make(name: name, display: characterization, calibration: table ?? existingTable)
-            predicted = try NativeMonitorProfile.predict(holdout.map(\.rgb), using: data, whiteY: characterization.white.y)
+            let pcs = try MonitorCharacterization(readings: captured.map {
+                MonitorPatchReading(rgb: $0.rgb, xyz: $0.standardXYZ ?? $0.xyz)
+            }, minimumBlackLuminance: minimumBlackLuminance)
+            let data = try NativeMonitorProfile.make(name: name, display: pcs, calibration: table ?? existingTable)
+            predicted = try NativeMonitorProfile.predict(holdout.map(\.rgb), using: data, whiteY: pcs.white.y)
+            evaluatedHoldout = holdout.map { $0.standardXYZ ?? $0.xyz }
             profileData = data
         } else {
             predicted = holdout.map { characterization.predict(rgb: $0.rgb) }
+            evaluatedHoldout = holdout.map(\.xyz)
             profileData = nil
         }
         let report = score(plan: plan, target: target, unavailable: unavailable,
                            characterization: characterization, calibrationChart: calibrationChart, captured: captured,
-                           holdout: holdout, shadow: shadow, predicted: predicted, evaluatedICC: profile)
+                           holdout: holdout, shadow: shadow, evaluatedHoldout: evaluatedHoldout,
+                           predicted: predicted, evaluatedICC: profile)
         return (report, profileData, table)
     }
 
     private func score(plan: MonitorCalibrationPlan?, target: MonitorCalibrationTarget?, unavailable: String?,
                        characterization: MonitorCharacterization, calibrationChart: [MonitorPatchReading],
                        captured: [MonitorPatchReading], holdout: [MonitorPatchReading],
-                       shadow: MonitorShadowCalibration.Report?, predicted: [SIMD3<Double>],
+                       shadow: MonitorShadowCalibration.Report?, evaluatedHoldout: [SIMD3<Double>],
+                       predicted: [SIMD3<Double>],
                        evaluatedICC: Bool) -> NativeMonitorReport {
         let whiteError = plan.flatMap { monitorChromaticityError(characterization.white, $0.white) }
         let toneError = plan.flatMap { plan in
-            holdout.filter { $0.rgb.x == $0.rgb.y && $0.rgb.y == $0.rgb.z && $0.xyz.y >= lowLightLimit }
+            holdout.filter { $0.rgb.x == $0.rgb.y && $0.rgb.y == $0.rgb.z && $0.photometricY >= lowLightLimit }
                 .map { abs($0.xyz.y - plan.targetY(at: $0.rgb.x, black: characterization.black.y)) / plan.white.y }.max()
         }
         let targetsMet = plan.map {
@@ -235,8 +256,10 @@ final class NativeMonitorWorkflow {
             return (whiteError ?? .infinity) <= 0.003 && yError <= 0.03 && (toneError ?? .infinity) <= 0.025
                 && ($0.desiredLuminance.map { abs($0 - characterization.white.y) / $0 <= 0.03 } ?? true)
         }
-        let predictions = Array(zip(holdout.map(\.xyz), predicted))
-        let errors = predictions.filter { $0.0.y >= lowLightLimit }.compactMap { monitorChromaticityError($0.0, $0.1) }
+        let predictions = Array(zip(evaluatedHoldout, predicted))
+        let errors = zip(holdout, predictions).compactMap { patch, pair in
+            patch.photometricY >= lowLightLimit ? monitorChromaticityError(pair.0, pair.1) : nil
+        }
         return NativeMonitorReport(displayName: displayName, displayUUID: uuid, startingProfileHash: startingProfileHash,
                                    meter: meter, correction: correction,
                                    requested: target, calibrationUnavailable: unavailable, calibrated: plan != nil,
@@ -248,7 +271,8 @@ final class NativeMonitorWorkflow {
                                    startingPresetID: startingSetup.preset, evaluatedICC: evaluatedICC, spectralGrid: spectralGrid,
                                    correctionReferenceSpectralGrid: correctionReferenceSpectralGrid,
                                    verificationSlitFunctionID: verificationSlitFunctionID,
-                                   patchProtocolID: NativePatchProtocol.identifier)
+                                   patchProtocolID: NativePatchProtocol.identifier,
+                                   observer: observer.identity, observerFile: observer.file)
     }
 
     private func checkGamma(_ original: MonitorGammaTable) async throws -> String? {
@@ -315,13 +339,14 @@ final class NativeMonitorWorkflow {
     private func measure(_ rgb: SIMD3<Double>) async throws -> MonitorPatchReading {
         try Task.checkCancellation()
         try verifyMeasurementSetup()
-        let xyz = try await patch.measure(rgb: rgb) {
+        let reading = try await patch.measure(rgb: rgb) {
             try verifyMeasurementSetup()
             return try await read()
         }
         try verifyMeasurementSetup()
         try Task.checkCancellation()
-        guard (0..<3).allSatisfy({ xyz[$0].isFinite }) else { throw ArgumentError.invalid("The meter returned invalid XYZ.") }
-        return MonitorPatchReading(rgb: rgb, xyz: xyz)
+        guard (0..<3).allSatisfy({ reading.xyz[$0].isFinite }) else { throw ArgumentError.invalid("The meter returned invalid XYZ.") }
+        return MonitorPatchReading(rgb: rgb, xyz: reading.xyz, standardXYZ: reading.standardXYZ,
+                                   photometricY: reading.observer == nil ? nil : reading.photometricY)
     }
 }

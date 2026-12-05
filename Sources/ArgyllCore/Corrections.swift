@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 public enum CorrectionKind: String, CaseIterable, Codable, Identifiable {
     case ccss = "CCSS", ccmx = "CCMX"
@@ -147,9 +148,11 @@ public struct CorrectionDocument {
         case standard, other, unspecified
     }
 
+    static let photometricYKeyword = "ARGYLLSTUDIO_PHOTOMETRIC_Y_MATRIX"
     public let kind: CorrectionKind
     public let metadata: [String: String]
     public let matrix: [[Double]]?
+    private let photometricYRow: SIMD3<Double>?
     public let sampleCount: Int
     public let spectralBands: Int?
     public var referenceSpectralGrid: NativeSpectralGrid? {
@@ -157,6 +160,12 @@ public struct CorrectionDocument {
     }
     public var referenceSlitFunctionID: String? { metadata[SlitFunction.keyword] }
     public var referencePatchProtocolID: String? { metadata[NativePatchProtocol.chartKeyword] }
+    public var referenceObserverSHA256: String? { metadata[NativeObserver.hashKeyword] }
+
+    public func matchesNativeObserver(_ observer: NativeObserver.Identity) -> Bool {
+        if observer.isStandard { return nativeObserverCompatibility != .other }
+        return requiresDirectUSB && metadata["OBSERVER"] == observer.id && referenceObserverSHA256 == observer.sha256
+    }
     public let wavelengthRange: String?
     public let text: String
     public var title: String { metadata["DESCRIPTOR"] ?? kind.rawValue + " correction" }
@@ -199,19 +208,32 @@ public struct CorrectionDocument {
         }
     }
 
-    public func correctedReading(_ reading: NativeMeterReading) throws -> NativeMeterReading {
+    public func validateNativeObserver(_ observer: NativeObserver.Identity) throws {
+        guard matchesNativeObserver(observer) else {
+            throw ArgumentError.invalid("The CCMX was fitted for a different observer or sensitivity table.")
+        }
+        guard observer.isStandard || photometricYRow != nil else {
+            throw ArgumentError.invalid("This alternate-observer CCMX lacks a photometric luminance fit. Refit it in Corrections using the original paired .ti3 charts.")
+        }
+    }
+
+    public func correctedReading(_ reading: NativeMeterReading, observer: NativeObserver = .standard) throws -> NativeMeterReading {
         guard let matrix, reading.spectrum.isEmpty else {
             throw ArgumentError.invalid("Native CCMX correction requires a colorimeter reading.")
         }
+        try validateNativeObserver(observer.identity)
         let xyz = matrix.map { $0[0] * reading.x + $0[1] * reading.y + $0[2] * reading.z }
-        guard xyz.allSatisfy(\.isFinite) else {
+        let photometricY = observer.identity.isStandard ? nil : photometricYRow.map { dot($0, reading.xyz) }
+        guard xyz.allSatisfy(\.isFinite), photometricY?.isFinite != false else {
             throw ArgumentError.invalid("The CCMX produced a nonfinite measurement.")
         }
         let reference = metadata["REFERENCE"]?.lowercased().filter(\.isLetter)
         let minimum = reference?.contains("ipro") == true ? max(0.2, reading.minimumChromaticityLuminance)
             : reading.minimumChromaticityLuminance
         return NativeMeterReading(x: xyz[0], y: xyz[1], z: xyz[2], spectrum: [],
-                                 minimumChromaticityLuminance: minimum)
+                                 minimumChromaticityLuminance: minimum,
+                                 observer: observer.identity.isStandard ? nil : observer.identity,
+                                 referencePhotometricY: photometricY)
     }
 
     public init(url: URL) throws {
@@ -230,7 +252,7 @@ public struct CorrectionDocument {
             throw ArgumentError.invalid("Correction file fields or sample counts are inconsistent.")
         }
         let kind = CorrectionKind(rawValue: table.signature)!
-        var matrix: [[Double]]?, bands: Int?, range: String?
+        var matrix: [[Double]]?, photometricYRow: SIMD3<Double>?, bands: Int?, range: String?
         func numbers(at indices: [Int], row: Int) throws -> [Double] {
             try indices.map { column in
                 guard let number = Double(table.samples[row * fields + column]), number.isFinite else { throw ArgumentError.invalid("Correction data must contain finite numbers.") }
@@ -242,6 +264,15 @@ public struct CorrectionDocument {
             let indices = ["XYZ_X", "XYZ_Y", "XYZ_Z"].compactMap { table.fields.firstIndex(of: $0) }
             guard indices.count == 3 else { throw ArgumentError.invalid("A CCMX needs XYZ_X, XYZ_Y and XYZ_Z matrix columns.") }
             matrix = try (0..<3).map { try numbers(at: indices, row: $0) }
+            if let raw = table.metadata[Self.photometricYKeyword] {
+                let fields = raw.split(whereSeparator: \.isWhitespace)
+                let values = fields.compactMap { Double($0) }
+                guard fields.count == 3, values.count == 3,
+                      values.allSatisfy(\.isFinite), values.contains(where: { $0 != 0 }) else {
+                    throw ArgumentError.invalid("The CCMX photometric luminance fit is invalid. It needs three finite coefficients with at least one nonzero value.")
+                }
+                photometricYRow = SIMD3(values[0], values[1], values[2])
+            }
         } else {
             if let raw = table.metadata["SPECTRAL_NORM"] {
                 guard let norm = Double(raw), norm.isFinite, norm > 0 else { throw ArgumentError.invalid("CCSS spectral normalization must be positive and finite.") }
@@ -257,6 +288,7 @@ public struct CorrectionDocument {
             bands = count; range = "\(Int(start))–\(Int(end)) nm"
         }
         self.kind = kind; self.metadata = table.metadata; self.matrix = matrix; self.sampleCount = sets
+        self.photometricYRow = photometricYRow
         self.spectralBands = bands; self.wavelengthRange = range; self.text = text
     }
 }

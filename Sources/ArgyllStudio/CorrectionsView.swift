@@ -71,9 +71,9 @@ struct CorrectionsView: View {
             case .instrument: measurementControls
             }
             if model.correctionSettings.source == .direct {
-                Text(CIEObserver.cie1931.title).font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                CIEObserverPicker(model: model, native: true)
             } else if model.usesNativeCorrelation {
-                FormField(label: "Reference observer", hint: "Use recorded CIE 1931 2° XYZ from both meters.") {
+                FormField(label: "Reference observer", hint: "Tagged Direct USB charts use their recorded reference observer.") {
                     CIEObserverPicker(model: model)
                 }
             } else if model.correctionSettings.kind == .ccmx {
@@ -95,9 +95,8 @@ struct CorrectionsView: View {
             Panel(title: "Monitor correlation", icon: "chart.xyaxis.line") {
                 if let error = model.correctionPreviewError { Hint(text: error) }
                 if let white = model.correlationWhiteCheck {
-                    LabeledContent("White chromaticity error (Δu′v′) · \(white.sampleCount) readings",
-                                   value: String(format: "%.5f → %.5f", white.rawError, white.correctedError))
-                        .font(.system(size: 12))
+                    chromaticityErrors("White Δu′v′ · \(white.sampleCount) readings", raw: white.rawError,
+                                       corrected: white.correctedError, fit: model.correlationResult)
                 }
                 if let spot = model.correlationSpotWhite, let chart = spot.chartCCT, let reference = spot.spotCCT {
                     LabeledContent("Independent white check",
@@ -120,16 +119,11 @@ struct CorrectionsView: View {
                     } else {
                         Hint(text: "Near-black accuracy is unverified. Include neutral patches at 0–10% drive above the reference meter’s low-light limit.")
                     }
-                    if let error = result.nearBlackChromaticityError {
-                        LabeledContent("Mean chromaticity error (Δu′v′)",
-                                       value: String(format: "%.5f → %.5f", error.raw, error.corrected))
-                            .font(.system(size: 12))
-                    }
-                    if let patch = result.validation.first(where: { $0.rgb == SIMD3(repeating: 6) }),
-                       let raw = patch.rawChromaticityError, let corrected = patch.correctedChromaticityError {
-                        LabeledContent("6% gray chromaticity error (Δu′v′)",
-                                       value: String(format: "%.5f → %.5f", raw, corrected))
-                            .font(.system(size: 12))
+                    let chromaticity = result.nearBlackChromaticityError
+                    chromaticityErrors("Mean near-black Δu′v′", raw: chromaticity.raw, corrected: chromaticity.corrected, fit: result)
+                    if let patch = result.validation.first(where: { $0.rgb == SIMD3(repeating: 6) }) {
+                        chromaticityErrors("6% gray Δu′v′", raw: patch.rawChromaticityError,
+                                           corrected: patch.correctedChromaticityError, fit: result)
                     }
                 }
                 HStack {
@@ -307,6 +301,23 @@ struct CorrectionsView: View {
                 }.padding(.top, 12)
             }
         }.font(.system(size: 12)).toggleStyle(.checkbox)
+    }
+
+    @ViewBuilder
+    private func chromaticityErrors(_ label: String, raw: Double?, corrected: Double?, fit: MonitorCorrelation?) -> some View {
+        if let raw, let corrected, fit?.referenceObserverID == nil {
+            LabeledContent(label, value: String(format: "%.5f → %.5f", raw, corrected))
+                .font(.system(size: 12))
+        } else if let fit {
+            if let raw {
+                LabeledContent(label + " · raw CIE 1931", value: String(format: "%.5f", raw))
+                    .font(.system(size: 12))
+            }
+            if let corrected {
+                LabeledContent(label + " · corrected " + fit.referenceObserverName, value: String(format: "%.5f", corrected))
+                    .font(.system(size: 12))
+            }
+        }
     }
 
     private var createButton: some View {

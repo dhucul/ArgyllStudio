@@ -14,13 +14,16 @@ struct NativeInstalledProfileReport: Codable {
 @MainActor
 enum NativeInstalledProfileVerification {
     static func run(source: URL, session: NativeMonitorReport, patch: NativeDisplayPatch,
-                    directory: URL, meter: NativeI1Pro3Plus, slitFunction: SlitFunction?,
+                    directory: URL, meter: NativeI1Pro3Plus, slitFunction: SlitFunction?, observer: NativeObserver,
                     progress: (String) -> Void) async throws -> NativeInstalledProfileReport {
         guard session.verificationSlitFunctionID == slitFunction?.identifier else {
             throw ArgumentError.invalid("ICC verification requires the slit profile recorded by the original session.")
         }
         guard session.canVerifyWithCurrentPatchProtocol else {
             throw ArgumentError.invalid("Optical verification requires a calibration measured with the current L10 patch setup.")
+        }
+        guard observer.matches(session.observer ?? NativeObserver.standard.identity) else {
+            throw ArgumentError.invalid("Optical verification needs the observer recorded by the original calibration.")
         }
         let display = try NativeProfileAssignment.display(for: session.displayUUID)
         guard let target = session.requested, target.whitePoint == .d65, session.calibrated else {
@@ -32,8 +35,10 @@ enum NativeInstalledProfileVerification {
                                                       allowedProfileHash: NativeProfileAssignment.fingerprint(baseProfile))
         let control = try NativeColorSyncCalibration(display: display, original: NativeDisplayGamma.read(display), directory: directory)
         let minimumY = 0.2
-        let black = session.black.y >= minimumY ? session.black.y : 0
+        let black = session.black.y
         let targetY = black + (session.white.y - black) * target.tone.fraction(0.06, black: black, white: session.white.y)
+        let d65White = target.unitWhiteXYZ(measured: session.white)
+        let observerFloor = observer.identity.isStandard ? minimumY : 0
         defer { patch.close() }
 
         func read(_ rgb: SIMD3<Double>) async throws -> SIMD3<Double> {
@@ -44,10 +49,10 @@ enum NativeInstalledProfileVerification {
             try control.verifyCurrentAssignment()
             let sample = try await patch.measure(rgb: rgb) {
                 try control.verifyCurrentAssignment()
-                return try await meter.measure(grid: session.verificationSpectralGrid, slitFunction: slitFunction)
+                return try await meter.measure(grid: session.verificationSpectralGrid, slitFunction: slitFunction, observer: observer)
             }
             try control.verifyCurrentAssignment()
-            return SIMD3(sample.x, sample.y, sample.z)
+            return sample.photometricY >= minimumY ? sample.xyz : .zero
         }
 
         let reportURL = directory.appendingPathComponent("post-activation-shadow.json")
@@ -57,8 +62,8 @@ enum NativeInstalledProfileVerification {
             progress("Temporarily assign the ICC for optical verification")
             try await control.applyBase(profile: baseProfile, table: base)
             try patch.refreshColorSpace()
-            let trial = try await MonitorShadowCalibration.refine(base: base, targetY: targetY, minimumY: minimumY,
-                                                                 phase: .installedD65, read: read, apply: control.apply,
+            let trial = try await MonitorShadowCalibration.refine(base: base, targetY: targetY, minimumY: observerFloor,
+                                                                 phase: .installedD65, d65White: d65White, read: read, apply: control.apply,
                                                                  progress: progress)
             guard trial.table != nil || trial.report.outcome == .alreadyNeutral else {
                 try await control.restore()
@@ -74,7 +79,7 @@ enum NativeInstalledProfileVerification {
             try patch.refreshColorSpace()
             progress("Remeasure 6% gray and D65 white with the final ICC active")
             let verification = try await MonitorShadowCalibration.verifyInstalledD65(trial.report, targetY: targetY,
-                                                                                       minimumY: minimumY, expectedWhiteY: session.white.y,
+                                                                                       minimumY: observerFloor, expectedWhiteY: session.white.y, d65White: d65White,
                                                                                        read: read)
             let report = NativeInstalledProfileReport(displayName: session.displayName, trial: trial.report, verification: verification, measuredSession: session)
             try Task.checkCancellation()

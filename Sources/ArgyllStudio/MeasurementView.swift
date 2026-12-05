@@ -18,7 +18,7 @@ struct MeasurementView: View {
         }
         Panel(title: model.measurementMode == .direct ? "Patch measurement" : "White point & brightness", subtitle: model.latestReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
             HStack(alignment: .top, spacing: 30) {
-                Metric(label: luminanceLabel, value: model.latestReading.map { displayLuminance($0, digits: 1) } ?? "—", unit: model.latestReading?.luminanceUnit ?? (model.measurementMode == .direct || model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
+                Metric(label: luminanceLabel, value: model.latestReading.map { displayLuminance($0, digits: 1) } ?? "—", unit: model.latestReading?.luminanceUnit ?? (model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
                 Metric(label: "Colour temperature", value: model.latestReading?.cct.map { String(format: "%.0f", $0) } ?? "—", unit: "K · CCT")
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
@@ -35,10 +35,24 @@ struct MeasurementView: View {
             } else {
                 Text(model.latestReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
             }
-            Text(model.latestReading?.observerDescription ?? (model.measurementMode == .direct ? CIEObserver.cie1931.title : model.settings.observerLabel))
+            Text(model.latestReading?.observerDescription ?? model.settings.observerLabel)
                 .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 .help(model.latestReading?.observerSHA256.map { "Observer data SHA-256: " + $0 } ?? "Compare measurements made with the same observer and display preset.")
             if let reading = model.latestReading {
+                if let uv = reading.uvPrime {
+                    Text("u′ \(uv.x, specifier: "%.6f") · v′ \(uv.y, specifier: "%.6f")")
+                        .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                }
+                if let uv = reading.uv1960 {
+                    Text("1960 u \(uv.x, specifier: "%.6f") · v \(uv.y, specifier: "%.6f")")
+                        .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                }
+                if let temperature = reading.mcCamyCCT, reading.cct != nil {
+                    Text("McCamy estimate \(temperature, specifier: "%.2f") K").font(.system(size: 11))
+                }
+                if let delta = reading.d65DeltaUVPrime {
+                    Text("D65 Δu′v′ \(delta, specifier: "%.6f")").font(.system(size: 11))
+                }
                 Text([reading.instrumentName, reading.correctionDescription].compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary).textSelection(.enabled)
             }
@@ -49,9 +63,11 @@ struct MeasurementView: View {
                         Text("Below meter range · baseline retained")
                     } else if pair.baseline.chromaticityX != nil,
                        let x = reading.chromaticityX, let y = reading.chromaticityY {
-                        Text("Y \(reading.y, specifier: "%.4f") cd/m² · x \(x, specifier: "%.5f") · y \(y, specifier: "%.5f")")
+                        let unit = reading.observer?.isStandard == false ? "Y · selected CMF" : "cd/m²"
+                        Text("Y \(reading.y, specifier: "%.4f") \(unit) · x \(x, specifier: "%.5f") · y \(y, specifier: "%.5f")")
                     } else {
-                        Text("Y \(reading.y, specifier: "%.4f") cd/m² · chromaticity unavailable")
+                        let unit = reading.observer?.isStandard == false ? "Y · selected CMF" : "cd/m²"
+                        Text("Y \(reading.y, specifier: "%.4f") \(unit) · chromaticity unavailable")
                     }
                 }.font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                 if let url = model.slitComparisonResults {
@@ -150,6 +166,7 @@ struct MeasurementView: View {
             Picker("Meter", selection: $model.directInstrument) {
                 ForEach(DirectInstrument.allCases, id: \.self) { meter in Text(meter.rawValue).tag(meter) }
             }.disabled(model.directStage != nil)
+            CIEObserverPicker(model: model, native: true).disabled(model.running)
             Picker("Display", selection: $model.directDisplayID) {
                 Text("Main display").tag(UInt32(0))
                 ForEach(NSScreen.screens, id: \.self) { screen in
@@ -158,7 +175,7 @@ struct MeasurementView: View {
             }.disabled(model.directStage != nil)
             if model.directInstrument == .spectrometer {
                 if model.slitFunctionProfileName != nil {
-                    Text("Each exposure saves a paired baseline and corrected reading on the 3.33 nm grid using CIE 1931 2°.")
+                    Text("Each exposure saves a paired baseline and corrected reading on the 3.33 nm grid using the selected observer.")
                         .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                     Picker("Patch colour", selection: $model.slitComparisonPatch) {
                         ForEach(SlitComparisonPatch.allCases, id: \.self) { patch in

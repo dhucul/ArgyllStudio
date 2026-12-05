@@ -75,7 +75,7 @@ public struct CMFDocument {
     }
 }
 
-public struct ObserverFile: Codable, Equatable {
+public struct ObserverFile: Codable, Equatable, Sendable {
     public static let appleSelection = "apple_cmf_2026"
     public static let customSelection = "custom_cmf"
     public let path: String
@@ -87,11 +87,12 @@ public struct ObserverFile: Codable, Equatable {
     public let startNM: Double
     public let endNM: Double
 
-    public static func importFile(_ source: URL, directory: URL) throws -> ObserverFile {
+    public static func importFile(_ source: URL, directory: URL, directUSB: Bool = false) throws -> ObserverFile {
         let data = try read(source)
         guard let text = String(data: data, encoding: .utf8) else { throw ArgumentError.invalid("Observer files must be UTF-8 text.") }
         guard ["cmf", "csv"].contains(source.pathExtension.lowercased()) else { throw ArgumentError.invalid("Choose a .cmf file or a wavelength/X/Y/Z .csv file.") }
         let document = try CMFDocument(text: text, csv: source.pathExtension.lowercased() == "csv")
+        if directUSB { try NativeObserver.validateImportedCoverage(document) }
         let normalized = Data(document.argyllText.utf8)
         let hash = digest(normalized)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -103,10 +104,14 @@ public struct ObserverFile: Codable, Equatable {
     }
 
     public func validate() throws {
+        _ = try document()
+    }
+
+    public func document() throws -> CMFDocument {
         let data = try Self.read(URL(fileURLWithPath: path))
         guard Self.digest(data) == sha256 else { throw ArgumentError.invalid("The imported observer file has changed. Import the original data again before measuring.") }
         guard let text = String(data: data, encoding: .utf8) else { throw ArgumentError.invalid("The observer file is not UTF-8 text.") }
-        _ = try CMFDocument(text: text)
+        return try CMFDocument(text: text)
     }
 
     private static func read(_ url: URL) throws -> Data {

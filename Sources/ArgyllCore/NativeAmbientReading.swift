@@ -13,27 +13,28 @@ public struct NativeAmbientReading: Encodable, Identifiable, Sendable {
     public let spectralIrradiance: [Double]
     public let slitFunctionID: String?
     public let slitCorrectionApplied: Bool?
+    public let observer: NativeObserver.Identity
     public var isBelowColourReportingFloor: Bool { illuminanceLux < Self.minimumColourIlluminanceLux }
 
-    init(spectrum: [Double], slitFunction: SlitFunction? = nil) throws {
+    init(spectrum: [Double], slitFunction: SlitFunction? = nil, observer: NativeObserver = .standard) throws {
         try slitFunction?.validate(mode: .ambient)
         let grid = slitFunction?.mode.grid ?? .standard
         let baseline = try CIE1931.tristimulus(spectrum: spectrum, grid: grid)
-        let xyz: SIMD3<Double>
+        let photometric: SIMD3<Double>
         if let slitFunction, baseline.y >= Self.minimumColourIlluminanceLux {
             spectralIrradiance = try slitFunction.corrected(spectrum)
-            xyz = try CIE1931.tristimulus(spectrum: spectralIrradiance, grid: grid)
+            photometric = try CIE1931.tristimulus(spectrum: spectralIrradiance, grid: grid)
         } else {
             spectralIrradiance = spectrum
-            xyz = baseline
+            photometric = baseline
         }
-        let total = xyz.x + xyz.y + xyz.z
-        let xy = xyz.y >= Self.minimumColourIlluminanceLux && xyz.x >= 0 && xyz.z >= 0 && total.isFinite
-            ? SIMD2(xyz.x, xyz.y) / total : nil
-        illuminanceLux = max(0, xyz.y)
+        let xyz = observer.identity.isStandard ? photometric : try observer.tristimulus(spectrum: spectralIrradiance, grid: grid)
+        let xy = photometric.y >= Self.minimumColourIlluminanceLux ? Chromaticity.xy(xyz) : nil
+        illuminanceLux = max(0, photometric.y)
         chromaticityX = xy?.x
         chromaticityY = xy?.y
-        colourTemperatureKelvin = xy.flatMap { CorrelatedColorTemperature.kelvin(for: $0) }
+        colourTemperatureKelvin = xy.flatMap(observer.temperature)
+        self.observer = observer.identity
         slitFunctionID = slitFunction?.identifier
         slitCorrectionApplied = slitFunction.map { _ in baseline.y >= Self.minimumColourIlluminanceLux }
     }

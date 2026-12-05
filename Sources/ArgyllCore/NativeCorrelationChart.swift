@@ -3,6 +3,14 @@ import Foundation
 public enum NativeCorrelationChart {
     static let referenceGridKeyword = "REFERENCE_SPECTRAL_GRID"
 
+    static func spectralFields(for grid: NativeSpectralGrid) -> [String] {
+        // CGATS names bands by the nearest whole nanometer. The count and range define the exact grid.
+        (0..<grid.sampleCount).map { band in
+            let wavelength = grid.startNanometers + Double(band) * grid.spacingNanometers
+            return String(format: "SPEC_%03d", Int(wavelength.rounded()))
+        }
+    }
+
     private typealias Patch = (rgb: SIMD3<Double>, role: MonitorMeasurements.PatchRole)
 
     private static let chart: [Patch] = {
@@ -35,7 +43,7 @@ public enum NativeCorrelationChart {
     }
 
     public static func compareWhite(chart readings: [NativeMeterReading], spot: [NativeMeterReading],
-                                    using fit: MonitorCorrelation? = nil) throws -> WhiteComparison {
+                                    using fit: MonitorCorrelation? = nil, observer: NativeObserver = .standard) throws -> WhiteComparison {
         guard readings.count == chart.count, spot.count >= 3 else {
             throw ArgumentError.invalid("Finish the chart and three independent white readings before comparing them.")
         }
@@ -56,7 +64,7 @@ public enum NativeCorrelationChart {
         }
         func cct(_ xyz: SIMD3<Double>) -> Double? {
             let total = xyz.x + xyz.y + xyz.z
-            return CorrelatedColorTemperature.kelvin(for: SIMD2(xyz.x / total, xyz.y / total))
+            return observer.temperature(for: SIMD2(xyz.x / total, xyz.y / total))
         }
         return WhiteComparison(chartCCT: cct(chartXYZ), spotCCT: cct(spotXYZ), chromaticityDifference: difference)
     }
@@ -71,10 +79,12 @@ public enum NativeCorrelationChart {
                            displayUUID: String, presetID: String, spectral: Bool) throws -> String {
         let grid = spectral ? readings.first?.spectralGrid : nil
         let slitFunctionID = readings.first?.slitFunctionID
+        let observer = readings.first?.observer ?? NativeObserver.standard.identity
         guard readings.count == chart.count, !spectral || grid != nil,
               slitFunctionID.map({ grid == .fine && SlitFunction.isIdentifier($0) }) ?? true,
               readings.allSatisfy({ reading in
-                  guard reading.slitFunctionID == slitFunctionID, [reading.x, reading.y, reading.z].allSatisfy(\.isFinite) else {
+                  guard (reading.observer ?? NativeObserver.standard.identity) == observer,
+                        reading.slitFunctionID == slitFunctionID, reading.xyz.allFinite, reading.photometricY.isFinite else {
                       return false
                   }
                   guard let grid else { return reading.spectrum.isEmpty }
@@ -95,21 +105,22 @@ public enum NativeCorrelationChart {
                      "KEYWORD \"DISPLAY_UUID\"", "DISPLAY_UUID \"\(value(displayUUID))\"",
                      "KEYWORD \"DISPLAY_PRESET_ID\"", "DISPLAY_PRESET_ID \"\(value(presetID))\"",
                      "KEYWORD \"\(patchKeyword)\"", "\(patchKeyword) \"\(NativePatchProtocol.identifier)\"",
-                     "TARGET_INSTRUMENT \"\(value(meter))\"", "KEYWORD \"OBSERVER\"", "OBSERVER \"1931_2\"",
+                     "TARGET_INSTRUMENT \"\(value(meter))\"", "KEYWORD \"OBSERVER\"", "OBSERVER \"\(observer.id)\"",
                      "INSTRUMENT_TYPE_SPECTRAL \"\(spectral ? "YES" : "NO")\"", "NORMALIZED_TO_Y_100 \"NO\"",
                      "DISPLAY_TYPE_BASE_ID \"1\"", "DISPLAY_TYPE_REFRESH \"NO\""]
         if let serial { lines += ["KEYWORD \"TARGET_INSTRUMENT_SERIAL\"", "TARGET_INSTRUMENT_SERIAL \"\(value(serial))\""] }
+        if !observer.isStandard {
+            let key = NativeObserver.hashKeyword
+            lines += ["KEYWORD \"\(key)\"", "\(key) \"\(observer.sha256)\"", "KEYWORD \"PHOTOMETRIC_Y\""]
+            fields.append("PHOTOMETRIC_Y")
+        }
         if let slitFunctionID {
             let key = SlitFunction.keyword
             lines += ["KEYWORD \"\(key)\"", "\(key) \"\(slitFunctionID)\"", "KEYWORD \"\(correctionStatus)\""]
             fields.append(correctionStatus)
         }
         if let grid {
-            // CGATS names bands by the nearest whole nanometer. The count and range define the exact grid.
-            fields += (0..<grid.sampleCount).map { band in
-                let wavelength = grid.startNanometers + Double(band) * grid.spacingNanometers
-                return String(format: "SPEC_%03d", Int(wavelength.rounded()))
-            }
+            fields += spectralFields(for: grid)
             lines += ["SPECTRAL_BANDS \"\(grid.sampleCount)\"", "SPECTRAL_START_NM \"\(Int(grid.startNanometers))\"",
                       "SPECTRAL_END_NM \"\(Int(grid.endNanometers))\"", "SPECTRAL_NORM \"1\"",
                       "KEYWORD \"\(referenceGridKeyword)\"", "\(referenceGridKeyword) \"\(grid.rawValue)\""]
@@ -124,6 +135,7 @@ public enum NativeCorrelationChart {
             let rgb = (0..<3).map { patch.rgb[$0] * 100 }
             let values = (rgb + [reading.x, reading.y, reading.z]).map { String($0) }
             var row = [String(index + 1)] + values + [patch.role.rawValue]
+            if !observer.isStandard { row.append(String(reading.photometricY)) }
             if slitFunctionID != nil { row.append(reading.slitCorrectionApplied.map { $0 ? "YES" : "NO" } ?? "UNKNOWN") }
             row += reading.spectrum.map { String($0) }
             lines.append(row.joined(separator: " "))
@@ -136,20 +148,22 @@ public enum NativeCorrelationChart {
         guard reference.count == chart.count, colorimeter.count == chart.count else {
             throw ArgumentError.invalid("Both meters must finish the same native chart before validating the matrix.")
         }
-        let header = "R %,G %,B %,Reference Y,Raw Y,Corrected Y,Raw delta u'v',Corrected delta u'v'"
+        let header = "R %,G %,B %,Reference Y (cd/m²),Raw Y (cd/m²),Corrected Y (cd/m²)," + fit.chromaticityCSVHeaders
         var lines = [header]
         var whiteErrors: [SIMD2<Double>] = []
         for (index, patch) in chart.enumerated() where patch.role != .fit {
             let r = reference[index], c = colorimeter[index]
             let ref = SIMD3(r.x, r.y, r.z), raw = SIMD3(c.x, c.y, c.z)
             let corrected = fit.corrected(raw)
-            let inRange = ref.y >= r.minimumChromaticityLuminance
-            let rawError = inRange ? monitorChromaticityError(raw, ref) : nil
+            let inRange = r.photometricY >= r.minimumChromaticityLuminance
+            let standardRef = fit.referenceObserverID == nil ? ref : r.standardXYZ
+            let rawError = inRange ? standardRef.flatMap { monitorChromaticityError(raw, $0) } : nil
             let correctedError = inRange ? monitorChromaticityError(corrected, ref) : nil
             if patch.rgb == SIMD3(repeating: 1), let rawError, let correctedError {
                 whiteErrors.append(SIMD2(rawError, correctedError))
             }
-            let values = (0..<3).map { patch.rgb[$0] * 100 } + [ref.y, raw.y, corrected.y]
+            let correctedY = fit.correctedPhotometricY(raw, correctedY: corrected.y)
+            let values = (0..<3).map { patch.rgb[$0] * 100 } + [r.photometricY, raw.y, correctedY]
             lines.append((values.map { String($0) } + [rawError, correctedError].map { $0.map { String($0) } ?? "" })
                 .joined(separator: ","))
         }

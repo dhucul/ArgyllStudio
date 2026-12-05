@@ -4,10 +4,15 @@ import simd
 public struct MonitorPatchReading: Codable, Sendable {
     public let rgb: SIMD3<Double>
     public let xyz: SIMD3<Double>
+    public let standardXYZ: SIMD3<Double>?
+    public let measuredPhotometricY: Double?
+    public var photometricY: Double { measuredPhotometricY ?? xyz.y }
 
-    public init(rgb: SIMD3<Double>, xyz: SIMD3<Double>) {
+    public init(rgb: SIMD3<Double>, xyz: SIMD3<Double>, standardXYZ: SIMD3<Double>? = nil, photometricY: Double? = nil) {
         self.rgb = rgb
         self.xyz = xyz
+        self.standardXYZ = standardXYZ
+        self.measuredPhotometricY = photometricY
     }
 }
 
@@ -56,11 +61,20 @@ public struct MonitorCalibrationTarget: Codable, Sendable {
     public var luminance: Double?
     public var whitePoint: MonitorWhitePoint
     public var tone: MonitorToneCurve
+    public var whiteChromaticity: SIMD2<Double>?
 
-    public init(luminance: Double?, whitePoint: MonitorWhitePoint, tone: MonitorToneCurve) {
+    public init(luminance: Double?, whitePoint: MonitorWhitePoint, tone: MonitorToneCurve, whiteChromaticity: SIMD2<Double>? = nil) {
         self.luminance = luminance
         self.whitePoint = whitePoint
         self.tone = tone
+        self.whiteChromaticity = whiteChromaticity
+    }
+
+    public func unitWhiteXYZ(measured: SIMD3<Double>) -> SIMD3<Double> {
+        if let xy = whiteChromaticity {
+            return SIMD3(xy.x / xy.y, 1, (1 - xy.x - xy.y) / xy.y)
+        }
+        return whitePoint.unitXYZ(measured: measured)
     }
 }
 
@@ -145,13 +159,13 @@ public struct MonitorCharacterization {
             guard !values.isEmpty else { throw ArgumentError.invalid("A required monitor patch is missing.") }
             return values.reduce(.zero, +) / Double(values.count)
         }
-        let dark = readings.filter { $0.rgb == .zero }.map(\.xyz)
+        let dark = readings.filter { $0.rgb == .zero }
         guard !dark.isEmpty else { throw ArgumentError.invalid("A required monitor patch is missing.") }
         let white = try average(SIMD3(repeating: 1))
         // The original signed measurements are kept in the chart. Only use a
         // nonnegative black point when the repeated measurements are in range.
-        let black = dark.allSatisfy { $0.y >= minimumBlackLuminance && $0.min() >= 0 }
-            ? dark.reduce(.zero, +) / Double(dark.count) : .zero
+        let black = dark.allSatisfy { $0.photometricY >= minimumBlackLuminance && $0.xyz.min() >= 0 }
+            ? dark.map(\.xyz).reduce(.zero, +) / Double(dark.count) : .zero
         let span = white - black
         guard span.y > 1, white.x > 0, white.z > 0 else {
             throw ArgumentError.invalid("The chart has no usable measured white. Check the meter’s position.")
@@ -196,7 +210,7 @@ public struct MonitorCharacterization {
               target.luminance.map({ $0.isFinite && (1...10_000).contains($0) }) ?? true else {
             throw ArgumentError.invalid("Set a valid target luminance for the calibration.")
         }
-        let direction = target.whitePoint.unitXYZ(measured: white)
+        let direction = target.unitWhiteXYZ(measured: white)
         let blackDrive = fittedBasis.inverse * black
         let unitDrive = fittedBasis.inverse * direction
         guard unitDrive.min() > 0 else { throw ArgumentError.invalid("The requested white point is outside this display’s measured gamut.") }
@@ -298,11 +312,6 @@ struct MonitorRamp {
 }
 
 public func monitorChromaticityError(_ measured: SIMD3<Double>, _ reference: SIMD3<Double>) -> Double? {
-    func uv(_ xyz: SIMD3<Double>) -> SIMD2<Double>? {
-        let denominator = xyz.x + 15 * xyz.y + 3 * xyz.z
-        guard xyz.y > 0, denominator > 0 else { return nil }
-        return SIMD2(4 * xyz.x, 9 * xyz.y) / denominator
-    }
-    guard let first = uv(measured), let second = uv(reference) else { return nil }
+    guard let first = Chromaticity.uvPrime(measured), let second = Chromaticity.uvPrime(reference) else { return nil }
     return distance(first, second)
 }

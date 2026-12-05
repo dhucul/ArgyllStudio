@@ -9,6 +9,16 @@ public struct MonitorMeasurements {
 
     public let instrument: String
     let metadata: [String: String]
+    public var nativeReferenceObserverID: String? {
+        guard let id = metadata["OBSERVER"], let hash = metadata[NativeObserver.hashKeyword],
+              [CIEObserver.cie2015Two.rawValue, CIEObserver.cie2015Ten.rawValue,
+               ObserverFile.appleSelection, ObserverFile.customSelection].contains(id),
+              hash.count == 64, hash.allSatisfy({ "0123456789abcdef".contains($0) }) else { return nil }
+        return id
+    }
+    let photometricReadings: [SIMD3<Double>: [Double]]
+    private let spectra: [SIMD3<Double>: [[Double]]]
+    private let spectralGrid: NativeSpectralGrid?
     let readings: [SIMD3<Double>: [SIMD3<Double>]]
     let roles: [SIMD3<Double>: PatchRole]?
 
@@ -44,6 +54,24 @@ public struct MonitorMeasurements {
         default: throw ArgumentError.invalid("The .ti3 file has an invalid NORMALIZED_TO_Y_100 value.")
         }
         let roleColumn = table.fields.firstIndex(of: PatchRole.field)
+        let photometricColumn = table.fields.firstIndex(of: "PHOTOMETRIC_Y")
+        let grid = photometricColumn.flatMap { _ in
+            table.metadata[NativeCorrelationChart.referenceGridKeyword].flatMap(NativeSpectralGrid.init(rawValue:))
+        }
+        let spectralColumns = grid.map { grid in
+            NativeCorrelationChart.spectralFields(for: grid).compactMap { table.fields.firstIndex(of: $0) }
+        } ?? []
+        if let grid {
+            guard spectralColumns.count == grid.sampleCount,
+                  table.metadata["SPECTRAL_BANDS"].flatMap(Int.init) == grid.sampleCount,
+                  table.metadata["SPECTRAL_START_NM"].flatMap(Double.init) == grid.startNanometers,
+                  table.metadata["SPECTRAL_END_NM"].flatMap(Double.init) == grid.endNanometers,
+                  table.metadata["SPECTRAL_NORM"].flatMap(Double.init) == 1 else {
+                throw ArgumentError.invalid("The native reference chart is missing its declared spectral data.")
+            }
+        }
+        var photometric: [SIMD3<Double>: [Double]] = [:]
+        var spectra: [SIMD3<Double>: [[Double]]] = [:]
         var patches: [SIMD3<Double>: [SIMD3<Double>]] = [:]
         var roles: [SIMD3<Double>: PatchRole] = [:]
         for row in 0..<rows {
@@ -57,6 +85,19 @@ public struct MonitorMeasurements {
                 throw ArgumentError.invalid("XYZ is outside the supported range at .ti3 row \(row + 1).")
             }
             let rgb = SIMD3(values[0], values[1], values[2])
+            if let photometricColumn {
+                guard let y = Double(table.samples[row * fields + photometricColumn]), y.isFinite else {
+                    throw ArgumentError.invalid("Invalid photometric Y at .ti3 row \(row + 1).")
+                }
+                photometric[rgb, default: []].append(y)
+            }
+            if let grid {
+                let spectrum = spectralColumns.compactMap { Double(table.samples[row * fields + $0]) }
+                guard spectrum.count == grid.sampleCount, spectrum.allSatisfy(\.isFinite) else {
+                    throw ArgumentError.invalid("Invalid spectrum at .ti3 row \(row + 1).")
+                }
+                spectra[rgb, default: []].append(spectrum)
+            }
             if let roleColumn {
                 guard let role = PatchRole(rawValue: table.samples[row * fields + roleColumn]),
                       roles[rgb] == nil || roles[rgb] == role else {
@@ -68,8 +109,16 @@ public struct MonitorMeasurements {
         }
         self.instrument = instrument
         self.metadata = table.metadata
+        self.photometricReadings = photometric
+        self.spectra = spectra
+        self.spectralGrid = grid
         self.readings = patches
         self.roles = roleColumn == nil ? nil : roles
+    }
+
+    fileprivate func standardReadings(at rgb: SIMD3<Double>) throws -> [SIMD3<Double>]? {
+        guard let spectralGrid, let readings = spectra[rgb] else { return nil }
+        return try readings.map { try CIE1931.tristimulus(spectrum: $0, grid: spectralGrid) }
     }
 }
 
@@ -79,6 +128,8 @@ public struct MonitorCorrelation {
         public let reference: SIMD3<Double>
         public let raw: SIMD3<Double>
         public let corrected: SIMD3<Double>
+        public let referencePhotometricY: Double
+        public let correctedPhotometricY: Double
         public let referenceCount: Int
         public let colorimeterCount: Int
         public let referenceYDeviation: Double?
@@ -90,6 +141,16 @@ public struct MonitorCorrelation {
     }
 
     public let matrix: [SIMD3<Double>]
+    private let photometricYRow: SIMD3<Double>?
+    public let referenceObserverID: String?
+    public var referenceObserverName: String {
+        switch referenceObserverID {
+        case ObserverFile.appleSelection: return "Apple CMF 2026"
+        case ObserverFile.customSelection: return "Custom CMF"
+        case let id?: return CIEObserver(rawValue: id)?.title ?? id
+        case nil: return CIEObserver.cie1931.title
+        }
+    }
     public let patches: [PatchResult]
     public let referenceMinimumY: Double?
     public let fitPatchCount: Int
@@ -99,18 +160,19 @@ public struct MonitorCorrelation {
         let eligible = validation.filter { !$0.isBelowReferenceRange }
         guard !eligible.isEmpty else { return nil }
         let totals = eligible.reduce(SIMD2<Double>.zero) { sum, patch in
-            sum + SIMD2(abs(patch.raw.y - patch.reference.y), abs(patch.corrected.y - patch.reference.y))
+            sum + SIMD2(abs(patch.raw.y - patch.referencePhotometricY),
+                        abs(patch.correctedPhotometricY - patch.referencePhotometricY))
         } / Double(eligible.count)
         return (totals.x, totals.y)
     }
-    public var nearBlackChromaticityError: (raw: Double, corrected: Double)? {
-        let errors = validation.compactMap { patch -> SIMD2<Double>? in
-            guard let raw = patch.rawChromaticityError, let corrected = patch.correctedChromaticityError else { return nil }
-            return SIMD2(raw, corrected)
-        }
-        guard !errors.isEmpty else { return nil }
-        let means = errors.reduce(.zero, +) / Double(errors.count)
-        return (means.x, means.y)
+    public var nearBlackChromaticityError: (raw: Double?, corrected: Double?) {
+        let samples = validation
+        return (Self.meanError(samples.compactMap(\.rawChromaticityError)),
+                Self.meanError(samples.compactMap(\.correctedChromaticityError)))
+    }
+
+    static func meanError(_ values: [Double]) -> Double? {
+        values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
     }
 
     public init(reference: MonitorMeasurements, colorimeter: MonitorMeasurements) throws {
@@ -123,10 +185,14 @@ public struct MonitorCorrelation {
         guard reference.metadata[patchKeyword] == colorimeter.metadata[patchKeyword] else {
             throw ArgumentError.invalid("Both charts must use the same patch size, surround, and settling protocol. Capture a matched pair of charts.")
         }
-        let observers = CorrectionDocument.declaredObservers(in: reference.metadata)
-            + CorrectionDocument.declaredObservers(in: colorimeter.metadata)
-        guard observers.allSatisfy(CorrectionDocument.isStandardObserver) else {
-            throw ArgumentError.invalid("Native correlation needs CIE 1931 2° XYZ from both meters.")
+        let referenceObservers = CorrectionDocument.declaredObservers(in: reference.metadata)
+        let targetObservers = CorrectionDocument.declaredObservers(in: colorimeter.metadata)
+        let referenceObserverID = reference.nativeReferenceObserverID
+        let validReference = referenceObserverID.map { id in
+            referenceObservers.allSatisfy { $0 == id } && reference.photometricReadings.count == reference.readings.count
+        } ?? referenceObservers.allSatisfy(CorrectionDocument.isStandardObserver)
+        guard validReference, targetObservers.allSatisfy(CorrectionDocument.isStandardObserver) else {
+            throw ArgumentError.invalid("Use a tagged Direct USB reference for an alternate observer and CIE 1931 XYZ from the uncorrected colorimeter.")
         }
         guard reference.metadata["INSTRUMENT_TYPE_SPECTRAL"] != "NO",
               colorimeter.metadata["INSTRUMENT_TYPE_SPECTRAL"] != "YES", reference.instrument != colorimeter.instrument else {
@@ -149,10 +215,13 @@ public struct MonitorCorrelation {
             try Task.checkCancellation()
             let referenceValues = reference.readings[rgb]!
             let rawValues = colorimeter.readings[rgb]!
+            let standardXYZ = try referenceObserverID == nil ? referenceValues : reference.standardReadings(at: rgb)
+            let referenceYs = referenceObserverID == nil ? referenceValues.map(\.y) : reference.photometricReadings[rgb]!
             return (rgb: rgb, reference: Self.average(referenceValues), raw: Self.average(rawValues),
-                    refValues: referenceValues, rawValues: rawValues,
+                    standardXYZ: standardXYZ.map(Self.average), referenceYs: referenceYs,
+                    referenceY: referenceYs.reduce(0, +) / Double(referenceYs.count), rawValues: rawValues,
                     holdout: rgb.x == rgb.y && rgb.y == rgb.z && rgb.x <= 10,
-                    belowRange: referenceValues.contains { $0.y < (minimumY ?? 0) })
+                    belowRange: referenceYs.contains { $0 < (minimumY ?? 0) })
         }
         let fit = pairs.filter {
             (reference.roles?[$0.rgb] ?? .fit) == .fit && !$0.holdout && !$0.belowRange && $0.reference.y > 0
@@ -162,24 +231,43 @@ public struct MonitorCorrelation {
         }
         // Balance dim and bright patches without allowing a noisy near-zero reading to dominate.
         let weights = fit.map { sqrt(maxY / max($0.reference.y, 0.05 * maxY)) }
-        let matrix = try Self.solve(target: zip(fit.map(\.raw), weights).map(*),
-                                    reference: zip(fit.map(\.reference), weights).map(*))
+        let target = zip(fit.map(\.raw), weights).map(*)
+        let matrix = try Self.solve(target: target, reference: zip(fit.map(\.reference), weights).map(*))
+        let photometricYRow: SIMD3<Double>?
+        if referenceObserverID == nil {
+            photometricYRow = nil
+        } else {
+            let physical = zip(fit, weights).map { patch, weight in SIMD3(0, weight * patch.referenceY, 0) }
+            photometricYRow = try Self.solve(target: target, reference: physical)[1]
+        }
         self.matrix = matrix
+        self.photometricYRow = photometricYRow
+        self.referenceObserverID = referenceObserverID
         self.referenceMinimumY = minimumY
         self.fitPatchCount = fit.count
         self.patches = pairs.map { pair in
             let corrected = Self.apply(matrix, to: pair.raw)
+            let correctedY = photometricYRow.map { dot($0, pair.raw) } ?? corrected.y
             return PatchResult(rgb: pair.rgb, reference: pair.reference, raw: pair.raw, corrected: corrected,
-                               referenceCount: pair.refValues.count, colorimeterCount: pair.rawValues.count,
-                               referenceYDeviation: Self.deviation(pair.refValues, mean: pair.reference.y),
-                               colorimeterYDeviation: Self.deviation(pair.rawValues, mean: pair.raw.y),
+                               referencePhotometricY: pair.referenceY, correctedPhotometricY: correctedY,
+                               referenceCount: pair.referenceYs.count, colorimeterCount: pair.rawValues.count,
+                               referenceYDeviation: Self.deviation(pair.referenceYs, mean: pair.referenceY),
+                               colorimeterYDeviation: Self.deviation(pair.rawValues.map(\.y), mean: pair.raw.y),
                                isNearBlackValidation: pair.holdout, isBelowReferenceRange: pair.belowRange,
-                               rawChromaticityError: pair.belowRange ? nil : Self.chromaticityError(pair.raw, pair.reference),
-                               correctedChromaticityError: pair.belowRange ? nil : Self.chromaticityError(corrected, pair.reference))
+                               rawChromaticityError: pair.belowRange ? nil : pair.standardXYZ.flatMap { monitorChromaticityError(pair.raw, $0) },
+                               correctedChromaticityError: pair.belowRange ? nil : monitorChromaticityError(corrected, pair.reference))
         }
     }
 
     public func corrected(_ xyz: SIMD3<Double>) -> SIMD3<Double> { Self.apply(matrix, to: xyz) }
+
+    func correctedPhotometricY(_ xyz: SIMD3<Double>, correctedY: Double) -> Double {
+        photometricYRow.map { dot($0, xyz) } ?? correctedY
+    }
+
+    var chromaticityCSVHeaders: String {
+        "Raw delta u'v' (CIE 1931),Corrected delta u'v' (\(referenceObserverName))"
+    }
 
     public func ccmx(name: String, display: String, technology: String, refresh: String,
                      reference: MonitorMeasurements, colorimeter: MonitorMeasurements) throws -> String {
@@ -193,7 +281,15 @@ public struct MonitorCorrelation {
         var lines = ["CCMX", "DESCRIPTOR \"\(value(name))\"", "ORIGINATOR \"ArgyllStudio native correlation\"",
                      "INSTRUMENT \"\(value(colorimeter.instrument))\"", "REFERENCE \"\(value(reference.instrument))\"",
                      "DISPLAY \"\(value(display))\"", "DISPLAY_TYPE_BASE_ID \"\(baseID)\"",
-                     "KEYWORD \"OBSERVER\"", "OBSERVER \"1931_2\"", "COLOR_REP \"XYZ\""]
+                     "KEYWORD \"OBSERVER\"", "OBSERVER \"\(reference.nativeReferenceObserverID ?? "1931_2")\"", "COLOR_REP \"XYZ\""]
+        if reference.nativeReferenceObserverID != nil, let hash = reference.metadata[NativeObserver.hashKeyword] {
+            let key = NativeObserver.hashKeyword
+            lines += ["KEYWORD \"\(key)\"", "\(key) \"\(hash)\""]
+        }
+        if let row = photometricYRow {
+            let key = CorrectionDocument.photometricYKeyword
+            lines += ["KEYWORD \"\(key)\"", "\(key) \"\(row.x) \(row.y) \(row.z)\""]
+        }
         let key = ColorimeterMeasurementEngine.keyword
         let engine = ColorimeterMeasurementEngine.recorded(in: colorimeter.metadata)
         lines += ["KEYWORD \"\(key)\"", "\(key) \"\(engine.rawValue)\""]
@@ -226,10 +322,13 @@ public struct MonitorCorrelation {
     }
 
     public var validationCSV: String {
-        let header = "R %,G %,B %,Reference status,Reference repeats,Colorimeter repeats,Reference Y,Reference Y SD,Raw Y,Raw Y SD,Corrected Y,Raw Y minus reference,Corrected Y minus reference,Raw delta u'v',Corrected delta u'v'"
+        let header = "R %,G %,B %,Reference status,Reference repeats,Colorimeter repeats,"
+            + "Reference Y (cd/m²),Reference Y SD (cd/m²),Raw Y (cd/m²),Raw Y SD (cd/m²),Corrected Y (cd/m²),"
+            + "Raw Y minus reference (cd/m²),Corrected Y minus reference (cd/m²)," + chromaticityCSVHeaders
         let rows = validation.map { patch in
-            let values: [Double?] = [patch.reference.y, patch.referenceYDeviation, patch.raw.y, patch.colorimeterYDeviation,
-                                     patch.corrected.y, patch.raw.y - patch.reference.y, patch.corrected.y - patch.reference.y,
+            let values: [Double?] = [patch.referencePhotometricY, patch.referenceYDeviation, patch.raw.y, patch.colorimeterYDeviation,
+                                     patch.correctedPhotometricY, patch.raw.y - patch.referencePhotometricY,
+                                     patch.correctedPhotometricY - patch.referencePhotometricY,
                                      patch.rawChromaticityError, patch.correctedChromaticityError]
             let stats = values.map { $0.map { String($0) } ?? "" }
             let rgb = [patch.rgb.x, patch.rgb.y, patch.rgb.z].map { String($0) }
@@ -250,19 +349,9 @@ public struct MonitorCorrelation {
         values.reduce(.zero, +) / Double(values.count)
     }
 
-    private static func deviation(_ values: [SIMD3<Double>], mean: Double) -> Double? {
+    private static func deviation(_ values: [Double], mean: Double) -> Double? {
         guard values.count > 1 else { return nil }
-        return sqrt(values.reduce(0) { $0 + pow($1.y - mean, 2) } / Double(values.count - 1))
-    }
-
-    private static func chromaticityError(_ a: SIMD3<Double>, _ b: SIMD3<Double>) -> Double? {
-        func uv(_ xyz: SIMD3<Double>) -> SIMD2<Double>? {
-            let denominator = xyz.x + 15 * xyz.y + 3 * xyz.z
-            guard xyz.y > 0, denominator > 0 else { return nil }
-            return SIMD2(4 * xyz.x, 9 * xyz.y) / denominator
-        }
-        guard let a = uv(a), let b = uv(b) else { return nil }
-        return distance(a, b)
+        return sqrt(values.reduce(0) { $0 + pow($1 - mean, 2) } / Double(values.count - 1))
     }
 
     /// Solve the weighted least-squares problem with Householder QR, without squaring its condition number.

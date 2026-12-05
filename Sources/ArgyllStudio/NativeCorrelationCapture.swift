@@ -17,6 +17,7 @@ final class NativeCorrelationCapture {
     private let startingProfile: String
     private let reference: NativeI1Pro3Plus
     private let referenceGrid: NativeSpectralGrid
+    private let observer: NativeObserver
     private let slitFunction: SlitFunction?
     private let colorimeter: NativeI1DisplayPro
     private let settings: CorrectionSettings
@@ -34,7 +35,7 @@ final class NativeCorrelationCapture {
     }
 
     init(screen: NSScreen, directory: URL, colorimeterName: String, settings: CorrectionSettings,
-         reference: NativeI1Pro3Plus, referenceGrid: NativeSpectralGrid, slitFunction: SlitFunction?,
+         reference: NativeI1Pro3Plus, referenceGrid: NativeSpectralGrid, slitFunction: SlitFunction?, observer: NativeObserver,
          colorimeter: NativeI1DisplayPro, onCancel: @escaping () -> Void) throws {
         let display = NativeDisplayPatch.id(of: screen)
         guard let startingProfile = NativeProfileAssignment.fingerprint(display: display) else {
@@ -48,6 +49,7 @@ final class NativeCorrelationCapture {
         self.startingProfile = startingProfile
         self.reference = reference
         self.referenceGrid = referenceGrid
+        self.observer = observer
         self.slitFunction = slitFunction
         self.colorimeter = colorimeter
         self.settings = settings
@@ -107,7 +109,7 @@ final class NativeCorrelationCapture {
     }
 
     private func readReference() async throws -> NativeMeterReading {
-        try await reference.measure(grid: referenceGrid, slitFunction: slitFunction)
+        try await reference.measure(grid: referenceGrid, slitFunction: slitFunction, observer: observer)
     }
 
     func measureColorimeter(progress: (Int, Int) -> Void) async throws {
@@ -129,7 +131,7 @@ final class NativeCorrelationCapture {
         let target = try MonitorMeasurements(url: directory.appendingPathComponent("colorimeter.ti3"))
         let baseline = try MonitorMeasurements(url: directory.appendingPathComponent("reference.ti3"))
         let fit = try MonitorCorrelation(reference: baseline, colorimeter: target)
-        let spot = try NativeCorrelationChart.compareWhite(chart: colorimeterReadings, spot: whiteVerification, using: fit)
+        let spot = try NativeCorrelationChart.compareWhite(chart: colorimeterReadings, spot: whiteVerification, using: fit, observer: observer)
         _ = try writeWhiteReport(correctedCheck: spot)
         guard spot.agrees else {
             throw ArgumentError.invalid(String(format: "The fitted colorimeter white differs from the independent spectrometer reading (Δu′v′ %.5f). Check meter placement and repeat the capture.", spot.chromaticityDifference))
@@ -147,7 +149,7 @@ final class NativeCorrelationCapture {
     }
 
     private func writeWhiteReport(correctedCheck: NativeCorrelationChart.WhiteComparison? = nil) throws -> WhiteReport {
-        let referenceCheck = try NativeCorrelationChart.compareWhite(chart: referenceReadings, spot: whiteVerification)
+        let referenceCheck = try NativeCorrelationChart.compareWhite(chart: referenceReadings, spot: whiteVerification, observer: observer)
         let report = WhiteReport(readings: whiteVerification, referenceCheck: referenceCheck, correctedCheck: correctedCheck)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

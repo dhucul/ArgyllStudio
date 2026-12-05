@@ -17,6 +17,9 @@ struct NativeCalibrationView: View {
                 LabeledContent("Display", value: display)
                 LabeledContent("Reference meter", value: DirectInstrument.spectrometer.rawValue)
                 LabeledContent("Spectrum grid", value: grid.menuLabel)
+                if let observer = model.installedProfileCheckObserver {
+                    LabeledContent("Observer / CMF", value: observer)
+                }
                 if let identifier = model.installedProfileCheckSlitFunctionID {
                     LabeledContent("Slit correction", value: "Recorded profile").help(identifier)
                 }
@@ -42,6 +45,7 @@ struct NativeCalibrationView: View {
                 } else {
                     MeasurementCorrectionStatus(model: model)
                 }
+                CIEObserverPicker(model: model, native: true)
             }
             Text("Keep the display preset, brightness, and ambient-light settings fixed throughout the run.")
                 .font(.system(size: 12)).foregroundStyle(Palette.secondary)
@@ -59,7 +63,7 @@ struct NativeCalibrationView: View {
                             ForEach(MonitorWhitePoint.allCases) { option in Text(option.rawValue).tag(option) }
                         }.labelsHidden()
                     }
-                    FormField(label: "Luminance", hint: "cd/m² · blank uses the maximum at the selected white point") {
+                    FormField(label: "Target Y", hint: model.settings.observer == "1931_2" ? "cd/m² · blank uses the maximum" : "Selected CMF · blank uses the maximum") {
                         TextField("Maximum", text: $model.settings.luminance).textFieldStyle(.roundedBorder)
                     }
                     FormField(label: "Tone response", hint: "Shape of the grayscale response.") {
@@ -155,7 +159,8 @@ struct NativeCalibrationView: View {
                     if let d65 = result.d65Error {
                         LabeledContent("Active white error from D65 (Δu′v′)", value: String(format: "%.5f", d65))
                     }
-                    LabeledContent("Measured white", value: String(format: "%.2f cd/m²", result.white.y))
+                    LabeledContent("Measured white", value: String(format: "%.2f %@", result.white.y,
+                                    report.measuredSession?.measurementYUnit ?? "cd/m²"))
                     Hint(text: report.keptCorrection ? "The verified shadow correction is active and saved with the session."
                               : "The ICC passed the optical checks and is active.")
                 } else {
@@ -172,6 +177,9 @@ struct NativeCalibrationView: View {
 
     private func results(_ report: NativeMonitorReport, folder: URL) -> some View {
         Panel(title: "Measured results", subtitle: report.displayName, icon: "checkmark.circle") {
+            if let observer = report.observer {
+                LabeledContent("Observer / CMF", value: observer.name).help(observer.sha256)
+            }
             if let grid = report.spectralGrid {
                 LabeledContent("Spectrum grid", value: grid.menuLabel)
             }
@@ -192,16 +200,16 @@ struct NativeCalibrationView: View {
                 Text(met ? "Calibration passed the measured target checks." : "Calibration missed one or more measured targets.")
                     .font(.system(size: 12))
             }
-            LabeledContent("Measured white", value: String(format: "%.2f cd/m²", report.white.y))
+            LabeledContent("Measured white", value: String(format: "%.2f %@", report.white.y, report.measurementYUnit))
             if let profile = model.lastProfile, profile.deletingLastPathComponent() == folder {
                 if report.black.y > 0 {
-                    LabeledContent("ICC black luminance", value: String(format: "%.4f cd/m²", report.black.y))
+                    LabeledContent("Measured black", value: String(format: "%.4f %@", report.black.y, report.measurementYUnit))
                 } else {
                     Hint(text: "The black patch was below the meter’s usable range. The ICC uses a zero black point.")
                 }
             }
             if let feasible = report.targetY, let requested = report.requested?.luminance, feasible < requested - 0.05 {
-                Hint(text: String(format: "At this white point the fitted display response is limited to %.2f cd/m².", feasible))
+                Hint(text: String(format: "At this white point the fitted display response is limited to %.2f %@.", feasible, report.measurementYUnit))
             }
             if let error = report.whiteError {
                 LabeledContent("White chromaticity error (Δu′v′)", value: String(format: "%.5f", error))
@@ -217,7 +225,8 @@ struct NativeCalibrationView: View {
                                value: String(format: "%.5f", error))
             }
             LabeledContent(report.evaluatedICC == true ? "Maximum ICC holdout luminance error" : "Maximum response-model holdout luminance error",
-                           value: String(format: "%.3f cd/m²", report.maximumProfileYError))
+                           value: String(format: "%.3f %@", report.maximumProfileYError,
+                                         report.evaluatedICC == true ? "cd/m²" : report.measurementYUnit))
             HStack {
                 Button("Reveal session") { model.reveal(folder) }.buttonStyle(SmallButton())
                 if let profile = model.lastProfile, profile.deletingLastPathComponent() == folder {

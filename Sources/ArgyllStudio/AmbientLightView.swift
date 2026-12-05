@@ -10,6 +10,7 @@ struct AmbientLightView: View {
     var body: some View {
         PageIntro(eyebrow: "Direct USB", title: "Ambient light", detail: "Measure illuminance and the colour of the light at your workspace.")
         Panel(title: "i1Pro 3 Plus", icon: "sun.max") {
+            CIEObserverPicker(model: model, native: true).disabled(model.running)
             SlitFunctionControls(model: model, mode: .ambient)
             Text(instruction).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -22,7 +23,7 @@ struct AmbientLightView: View {
                 }
             }
         }
-        Panel(title: "Latest reading", subtitle: "CIE 1931 2°", icon: "scope") {
+        Panel(title: "Latest reading", subtitle: latest?.observer.name ?? model.settings.observerLabel, icon: "scope") {
             if let identifier = latest?.slitFunctionID {
                 Text(latest?.slitCorrectionApplied == true ? "Slit correction applied" : "Slit correction skipped")
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary).help(identifier)
@@ -39,6 +40,10 @@ struct AmbientLightView: View {
             if let x = latest?.chromaticityX, let y = latest?.chromaticityY {
                 Text("Chromaticity  x \(number(x, digits: 5))  y \(number(y, digits: 5))")
                     .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                if let uv = Chromaticity.uvPrime(x: x, y: y) {
+                    Text("u′ \(number(uv.x, digits: 6)) · v′ \(number(uv.y, digits: 6))")
+                        .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                }
             }
             if !model.ambientReadings.isEmpty, let directory = model.ambientDirectory {
                 Button("Show saved readings") { model.reveal(directory.appendingPathComponent("ambient.json")) }

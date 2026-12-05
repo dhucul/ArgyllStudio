@@ -6,12 +6,14 @@ public struct SlitFunctionComparison: Encodable, Sendable {
     public let corrected: NativeMeterReading
     public let profileSHA256: String
     public let algorithmVersion = SlitFunction.algorithmVersion
-    public let observer = "CIE 1931 2°"
+    public let observer: String
 
-    init(spectrum: [Double], slit: SlitFunction) throws {
-        baseline = try CIE1931.reading(spectrum: spectrum, grid: .fine)
-        corrected = try slit.emissiveReading(baseline: baseline)
+    init(spectrum: [Double], slit: SlitFunction, observer: NativeObserver = .standard) throws {
+        let standard = try CIE1931.reading(spectrum: spectrum, grid: .fine)
+        baseline = try observer.reweight(standard)
+        corrected = try observer.reweight(slit.emissiveReading(baseline: standard))
         profileSHA256 = slit.sha256
+        self.observer = observer.identity.name
     }
 }
 

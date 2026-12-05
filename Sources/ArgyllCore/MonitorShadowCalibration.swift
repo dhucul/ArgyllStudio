@@ -53,6 +53,7 @@ public enum MonitorShadowCalibration {
     @MainActor
     public static func refine(
         base: MonitorGammaTable, targetY: Double, minimumY: Double, phase: Phase = .calibration,
+        d65White: SIMD3<Double>? = nil,
         read: (SIMD3<Double>) async throws -> SIMD3<Double>,
         apply: (MonitorGammaTable) async throws -> Void,
         progress: (String) -> Void
@@ -86,7 +87,7 @@ public enum MonitorShadowCalibration {
         }
 
         guard white.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
-              phase != .installedD65 || closeToD65(reference) else { return result(.whiteCheckFailed) }
+              phase != .installedD65 || closeToD65(reference, target: d65White) else { return result(.whiteCheckFailed) }
         guard let baselineError, targetY >= minimumY, targetY > 0 else { return result(.belowMeterRange) }
         guard baselineError > neutralTolerance else {
             return result(abs(initial.y - targetY) <= toneTolerance(at: targetY) ? .alreadyNeutral : .shadowCheckFailed)
@@ -164,7 +165,7 @@ public enum MonitorShadowCalibration {
                 whiteShift = monitorChromaticityError(verifiedWhite, reference)
                 if newWhite.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
                    stableWhite(verifiedWhite, from: reference),
-                   phase != .installedD65 || closeToD65(verifiedWhite) {
+                   phase != .installedD65 || closeToD65(verifiedWhite, target: d65White) {
                     for (index, pair) in zip(nearby, verifiedNeighbors).enumerated() {
                         if !checksNeighbor(before: pair.0, after: pair.1, white: reference, minimumY: minimumY) {
                             failedNeighbor = neighbors[index]
@@ -191,7 +192,7 @@ public enum MonitorShadowCalibration {
     /// Remeasures the production ICC after the shadow table has been assigned in its durable location.
     @MainActor
     public static func verifyInstalledD65(
-        _ trial: Report, targetY: Double, minimumY: Double, expectedWhiteY: Double? = nil,
+        _ trial: Report, targetY: Double, minimumY: Double, expectedWhiteY: Double? = nil, d65White: SIMD3<Double>? = nil,
         read: (SIMD3<Double>) async throws -> SIMD3<Double>
     ) async throws -> InstalledCheck {
         let whiteDrive = SIMD3<Double>(repeating: 1)
@@ -204,7 +205,7 @@ public enum MonitorShadowCalibration {
         let reliableShadow = shadowReadings.allSatisfy { usable($0.xyz, minimumY: minimumY) }
         let shadowError = reliableShadow ? monitorChromaticityError(shadowXYZ, white) : nil
         let whiteShift = oldWhite.flatMap { monitorChromaticityError(white, $0) }
-        let d65Error = monitorChromaticityError(white, MonitorWhitePoint.d65.unitXYZ(measured: white))
+        let d65Error = monitorChromaticityError(white, d65White ?? MonitorWhitePoint.d65.unitXYZ(measured: white))
         let toneTolerance = toneTolerance(at: targetY)
         let repeatCount = Double(shadowReadings.count)
         let squaredDeviations = shadowReadings.reduce(0.0) { sum, reading in
@@ -220,7 +221,7 @@ public enum MonitorShadowCalibration {
             return trial.baselineError.map { improves(error, from: $0, factor: 0.85) } ?? false
         } ?? false
         let passed = whiteReadings.allSatisfy { usable($0.xyz, minimumY: minimumY) }
-            && closeToD65(white) && (oldWhite.map { stableWhite(white, from: $0) } ?? false)
+            && closeToD65(white, target: d65White) && (oldWhite.map { stableWhite(white, from: $0) } ?? false)
             && (expectedWhiteY.map { abs(white.y - $0) <= 0.03 * $0 } ?? true)
             && abs(shadowXYZ.y - targetY) <= toneTolerance + luminanceAllowance
             && acceptableGray
@@ -236,8 +237,8 @@ public enum MonitorShadowCalibration {
         error <= factor * baseline && baseline - error >= 0.001
     }
 
-    private static func closeToD65(_ white: SIMD3<Double>) -> Bool {
-        (monitorChromaticityError(white, MonitorWhitePoint.d65.unitXYZ(measured: white)) ?? .infinity) <= 0.00075
+    private static func closeToD65(_ white: SIMD3<Double>, target: SIMD3<Double>?) -> Bool {
+        (monitorChromaticityError(white, target ?? MonitorWhitePoint.d65.unitXYZ(measured: white)) ?? .infinity) <= 0.00075
     }
 
     private static func stableWhite(_ white: SIMD3<Double>, from reference: SIMD3<Double>) -> Bool {

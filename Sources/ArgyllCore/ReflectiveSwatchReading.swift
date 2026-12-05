@@ -63,6 +63,7 @@ public struct ReflectiveSwatchReading: Encodable, Identifiable, Sendable {
     public let lab: SIMD3<Double>
     public let reflectance: [Double]
     public let slitFunctionID: String?
+    public let observer: NativeObserver.Identity
 
     static func normalize(swatch: [Double], white: [Double], tile: [Double]) throws -> [Double] {
         let count = bandCount
@@ -74,11 +75,12 @@ public struct ReflectiveSwatchReading: Encodable, Identifiable, Sendable {
         return swatch.indices.map { max(0, swatch[$0] / white[$0] * tile[$0]) }
     }
 
-    init(spectrum: [Double], condition: ReflectiveCondition, slitFunctionID: String? = nil) throws {
+    init(spectrum: [Double], condition: ReflectiveCondition, slitFunctionID: String? = nil,
+         observer: NativeObserver = .standard) throws {
         guard spectrum.count == Self.bandCount, spectrum.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
             throw ArgumentError.invalid("The swatch reflectance spectrum is invalid.")
         }
-        let (weights, white) = try Self.d50Observer.get()
+        let (weights, white) = try observer.identity.isStandard ? Self.d50Observer.get() : Self.makeD50Observer(observer)
         var xyz = SIMD3<Double>.zero
         for (wavelength, weight) in weights {
             // At the ends of the measured spectrum use the nearest measured band.
@@ -94,6 +96,7 @@ public struct ReflectiveSwatchReading: Encodable, Identifiable, Sendable {
         self.reflectance = spectrum
         self.condition = condition
         self.slitFunctionID = slitFunctionID
+        self.observer = observer.identity
     }
 
     private static func labCurve(_ value: Double) -> Double {
@@ -102,26 +105,18 @@ public struct ReflectiveSwatchReading: Encodable, Identifiable, Sendable {
     }
 
     // CIE DS etgmuqt5, CC BY-SA 4.0. The resource is the unmodified 1 nm illuminant table.
-    private static let d50Observer: Result<([(Double, SIMD3<Double>)], SIMD3<Double>), Error> = Result {
-        guard let url = Bundle.module.url(forResource: "CIE_std_illum_D50", withExtension: "csv") else {
-            throw ArgumentError.invalid("The CIE D50 illuminant dataset is missing.")
-        }
-        var illuminant: [Double: Double] = [:]
-        for line in try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline) {
-            let row = line.split(separator: ",").compactMap { Double($0) }
-            guard row.count == 2, row.allSatisfy(\.isFinite), row[1] >= 0,
-                  illuminant.updateValue(row[1], forKey: row[0]) == nil else {
-                throw ArgumentError.invalid("The CIE D50 illuminant dataset is invalid.")
-            }
-        }
-        let weights = try CIE1931.curves.get().map { row in
-            guard let intensity = illuminant[row[0]] else {
-                throw ArgumentError.invalid("The CIE D50 illuminant dataset has a missing wavelength.")
-            }
+    private static let d50Observer = Result { try makeD50Observer(.standard) }
+
+    private static func makeD50Observer(_ observer: NativeObserver) throws -> ([(Double, SIMD3<Double>)], SIMD3<Double>) {
+        let illuminant = Dictionary(uniqueKeysWithValues: try NativeObserver.daylight(.d50))
+        let weights = try observer.samples().compactMap { row -> (Double, SIMD3<Double>)? in
+            let lower = row[0].rounded(.down), fraction = row[0] - lower
+            guard let start = illuminant[lower], let end = illuminant[row[0].rounded(.up)] else { return nil }
+            let intensity = start + fraction * (end - start)
             return (row[0], intensity * SIMD3(row[1], row[2], row[3]))
         }
         let white = weights.reduce(SIMD3<Double>.zero) { $0 + $1.1 }
-        guard white.x > 0, white.y > 0, white.z > 0 else {
+        guard white.allFinite, white.x > 0, white.y > 0, white.z > 0 else {
             throw ArgumentError.invalid("The CIE D50 reference white is invalid.")
         }
         return (weights, white)

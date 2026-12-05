@@ -10,6 +10,7 @@ struct ReflectiveSwatchView: View {
         PageIntro(eyebrow: "Reflective measurement", title: "Printed swatches",
                   detail: "Measure individual printed colours with the X-Rite i1Pro 3 Plus over Direct USB.")
         Panel(title: "Swatch measurement", icon: "swatchpalette") {
+            CIEObserverPicker(model: model, native: true).disabled(model.running)
             Picker("Measurement condition", selection: $model.reflectiveCondition) {
                 ForEach(ReflectiveCondition.allCases) { condition in Text(condition.title).tag(condition) }
             }.disabled(stage != nil && stage != .tile && stage != .ready)
@@ -28,7 +29,7 @@ struct ReflectiveSwatchView: View {
                 }
             }
         }
-        Panel(title: "Latest swatch", subtitle: "\(model.reflectiveReadings.last?.condition.rawValue ?? model.reflectiveCondition.rawValue) · CIELAB · D50 · CIE 1931 2°", icon: "scope") {
+        Panel(title: "Latest swatch", subtitle: "\(model.reflectiveReadings.last?.condition.rawValue ?? model.reflectiveCondition.rawValue) · Lab · D50 · \(model.reflectiveReadings.last?.observer.name ?? model.settings.observerLabel)", icon: "scope") {
             if let identifier = model.reflectiveReadings.last?.slitFunctionID {
                 Text("Slit correction applied").font(.system(size: 11)).foregroundStyle(Palette.secondary).help(identifier)
             }
