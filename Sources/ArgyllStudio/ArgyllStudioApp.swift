@@ -36,6 +36,9 @@ struct ArgyllStudioApp: App {
                     if !native, model.discovery.displays.isEmpty { model.refresh() }
                 }
                 .alert("Session needs attention", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+                    if model.hasPendingReadingArchives {
+                        Button("Retry saving readings") { model.retryReadingArchives() }
+                    }
                     Button("OK") { model.error = nil }
                 } message: { Text(model.error ?? "") }
         }

@@ -300,16 +300,16 @@ public struct CorrectionProgress: Equatable {
     public let selectedInstrument: DeviceChoice?
     public let instrumentChoices: [DeviceChoice]
 
-    public init(output: String = "") {
-        referenceMeasured = output.contains("[Got spectrometer readings]")
-        colorimeterMeasured = output.contains("[Got colorimeter readings]")
+    public init(output: String = "", previous: CorrectionProgress? = nil) {
+        referenceMeasured = previous?.referenceMeasured == true || output.contains("[Got spectrometer readings]")
+        colorimeterMeasured = previous?.colorimeterMeasured == true || output.contains("[Got colorimeter readings]")
         let lines = output.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         selectedInstrument = lines.reversed().compactMap { line -> DeviceChoice? in
             guard let match = TextMatch.groups(#"^1\) Select an instrument, Currently (\d+) \(\s*'(.+)'\s*\)$"#, in: line),
                   let id = Int(match[0]) else { return nil }
             return DeviceChoice(id: id, name: match[1])
-        }.first
+        }.first ?? previous?.selectedInstrument
         var choices: [DeviceChoice] = []
         if let last = lines.last, TextMatch.first(#"^Select device 1 - (\d+):$"#, in: last) != nil {
             for line in lines.dropLast().reversed() {

@@ -207,7 +207,7 @@ public struct MonitorCharacterization {
 
     public func calibration(to target: MonitorCalibrationTarget, count: Int) throws -> MonitorCalibrationPlan {
         guard (2...65_535).contains(count),
-              target.luminance.map({ $0.isFinite && (1...10_000).contains($0) }) ?? true else {
+              target.luminance.map({ $0 > 1 && $0 <= 10_000 }) ?? true else {
             throw ArgumentError.invalid("Set a valid target luminance for the calibration.")
         }
         let direction = target.unitWhiteXYZ(measured: white)

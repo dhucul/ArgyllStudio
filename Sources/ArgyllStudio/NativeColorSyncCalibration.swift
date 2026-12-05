@@ -236,7 +236,7 @@ final class NativeColorSyncCalibration {
         return "active-profile:" + profile
     }
 
-    private static func assignment(for uuid: CFUUID) throws -> (slot: String, url: URL?, factoryURL: URL?) {
+    static func assignment(for uuid: CFUUID) throws -> (slot: String, url: URL?, factoryURL: URL?) {
         guard let info = ColorSyncDeviceCopyDeviceInfo(deviceClass, uuid)?.takeRetainedValue() as? [String: Any] else {
             throw ArgumentError.invalid("ColorSync could not read the display assignment.")
         }

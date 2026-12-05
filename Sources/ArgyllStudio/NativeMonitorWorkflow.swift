@@ -48,6 +48,17 @@ struct NativeMonitorReport: Codable {
     let profileChart: [MonitorPatchReading]
     let holdout: [MonitorPatchReading]
     let shadow: MonitorShadowCalibration.Report?
+    var profileSHA256: String? = nil
+
+    @MainActor func validateProfileData(_ data: Data) throws {
+        guard let profileSHA256 else {
+            throw ArgumentError.invalid("This session predates ICC fingerprinting. Remeasure to use automatic display selection.")
+        }
+        guard NativeProfileAssignment.fingerprint(data) == profileSHA256 else {
+            throw ArgumentError.invalid("The ICC file does not match its measurement report.")
+        }
+    }
+
     var startingPresetID: String? = nil
     var evaluatedICC: Bool? = nil
     var spectralGrid: NativeSpectralGrid? = nil
@@ -116,13 +127,15 @@ final class NativeMonitorWorkflow {
     func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, directory: URL,
              progress: (String, Double?) -> Void) async throws -> (NativeMonitorReport, URL?) {
         do {
-            let (report, profileData, table) = try await measure(name: name, target: target, profile: profile,
+            let (measured, profileData, table) = try await measure(name: name, target: target, profile: profile,
                                                                  directory: directory, progress: progress)
             try await restore()
             try Task.checkCancellation()
             if let table {
                 try JSONEncoder().encode(table).write(to: directory.appendingPathComponent("calibrated-gamma.json"), options: .atomic)
             }
+            var report = measured
+            report.profileSHA256 = profileData.map(NativeProfileAssignment.fingerprint)
             let reportURL = directory.appendingPathComponent("monitor-report.json")
             try JSONEncoder().encode(report).write(to: reportURL, options: .atomic)
             guard let profileData else { return (report, nil) }

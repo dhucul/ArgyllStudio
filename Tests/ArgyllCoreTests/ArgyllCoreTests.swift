@@ -101,6 +101,24 @@ final class ArgyllCoreTests: XCTestCase {
     }
 
     @MainActor
+    func testStopReapsTerminalWithBackpressuredInput() async throws {
+        let runner = TerminalRunner()
+        let finished = expectation(description: "Stopped while the child was ignoring terminal input")
+        let script = "import time,tty; tty.setraw(0); print('READY',flush=True); time.sleep(4)"
+        try runner.start(executable: URL(fileURLWithPath: "/usr/bin/python3"), arguments: ["-c", script],
+                         directory: FileManager.default.temporaryDirectory, output: { value in
+            if value.contains("READY") {
+                runner.send(String(repeating: "x", count: 1_048_576))
+                runner.cancel()
+            }
+        }, completion: { status in
+            XCTAssertNotEqual(status, 0)
+            finished.fulfill()
+        })
+        await fulfillment(of: [finished], timeout: 3)
+    }
+
+    @MainActor
     func testCancellationReapsChild() async throws {
         let runner = TerminalRunner(), finished = expectation(description: "Stopped child reaped")
         var exitCode: Int32?

@@ -175,7 +175,7 @@ final class StudioModelTests: XCTestCase {
         let fixture = try fixture(); defer { fixture.cleanup() }
         let profile = fixture.root.appendingPathComponent("monitor.icc")
         try Data().write(to: profile)
-        let report = NativeMonitorReport(
+        var report = NativeMonitorReport(
             displayName: "Offline review display", displayUUID: "fixture-offline-display",
             startingProfileHash: nil, meter: "i1Pro3 Plus", correction: nil,
             requested: MonitorCalibrationTarget(luminance: 120, whitePoint: .d65, tone: .gamma22),
@@ -184,6 +184,7 @@ final class StudioModelTests: XCTestCase {
             maximumProfileYError: 0, meanProfileChromaticityError: nil,
             calibrationChart: [], profileChart: [], holdout: [], shadow: nil
         )
+        report.profileSHA256 = NativeProfileAssignment.fingerprint(Data())
         try JSONEncoder().encode(report).write(to: fixture.root.appendingPathComponent("monitor-report.json"))
         try fixture.executable("dispwin", "print('Legacy assignment', flush=True)")
         fixture.model.useNativeCalibration = false
@@ -204,6 +205,10 @@ final class StudioModelTests: XCTestCase {
             try await waitUntil { !fixture.model.running }
             XCTAssertEqual(fixture.model.error, "The profiled display is disconnected.")
             XCTAssertFalse(fixture.model.log.contains("Legacy assignment"))
+            try Data("different profile".utf8).write(to: file)
+            fixture.model.runProfile(file, action: "install")
+            XCTAssertFalse(fixture.model.running)
+            XCTAssertTrue(fixture.model.error?.contains("does not match") == true)
         }
     }
 
@@ -1247,4 +1252,99 @@ private final class InMemoryPreferences: StudioPreferences {
     func stringArray(forKey defaultName: String) -> [String]? { values[defaultName] as? [String] }
     func set(_ value: Any?, forKey defaultName: String) { values[defaultName] = value }
     func removeObject(forKey defaultName: String) { values.removeValue(forKey: defaultName) }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testReportFailsWhenArchiveCannotBeSavedAndRetainsReadingForRetry() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        fixture.model.measurementMode = .calibrated
+        try fixture.executable("dispcal", "import os\nos.mkdir('readings.json')\nprint(" + String(reflecting: displayReport) + ")")
+        fixture.model.startWhiteMeasurement()
+        try await waitUntil { !fixture.model.running }
+        XCTAssertEqual(fixture.model.status, "Failed")
+        XCTAssertNotNil(fixture.model.error)
+        XCTAssertEqual(fixture.model.readings.count, 1)
+        let archive = try XCTUnwrap(fixture.model.currentDirectory).appendingPathComponent("readings.json")
+        try FileManager.default.removeItem(at: archive)
+        fixture.model.retryReadingArchives()
+        XCTAssertFalse(fixture.model.hasPendingReadingArchives)
+        XCTAssertEqual(try JSONDecoder().decode([WhiteReading].self, from: Data(contentsOf: archive)).map(\.luminance), [123.45])
+    }
+    @MainActor
+    func testSpotReadingRejectsMalformedNumericSuffix() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        fixture.model.showWhitePatch = false
+        try fixture.executable("spotread", "print('Result is Yxy: 100 0.31 0.32oops')")
+        fixture.model.startWhiteMeasurement()
+        try await waitUntil { !fixture.model.running }
+        XCTAssertNil(fixture.model.latestReading)
+        XCTAssertTrue(fixture.model.readings.isEmpty)
+    }
+    @MainActor
+    func testQuickCalibrationRejectsEmptyOutput() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        fixture.model.available = [.dispcal]
+        fixture.model.settings.workflow = .quick
+        let calibration = """
+        CAL
+        NUMBER_OF_FIELDS 4
+        BEGIN_DATA_FORMAT
+        RGB_I RGB_R RGB_G RGB_B
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 2
+        BEGIN_DATA
+        0 0 0 0
+        1 1 1 1
+        END_DATA
+        """
+        for (curves, profile) in [("", ""), (calibration, ""), (calibration, "invalid ICC")] {
+            try fixture.executable("dispcal", """
+            from pathlib import Path
+            Path('monitor.cal').write_text(\(String(reflecting: curves)))
+            Path('monitor.icc').write_text(\(String(reflecting: profile)))
+            """)
+            fixture.model.startCalibration()
+            try await waitUntil { !fixture.model.running }
+            XCTAssertEqual(fixture.model.status, "Failed")
+            XCTAssertNil(fixture.model.lastProfile)
+            if profile.isEmpty {
+                XCTAssertTrue(fixture.model.error?.contains(curves.isEmpty ? "monitor.cal" : "monitor.icc") == true)
+            }
+        }
+    }
+
+    @MainActor
+    func testMalformedUTF8DoesNotHideInteractivePrompt() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        fixture.model.showWhitePatch = false
+        try fixture.executable("spotread", "import os,pathlib,sys\nos.write(1,b'\\xffPress any key')\npathlib.Path('emitted').touch()\nsys.stdin.readline()")
+        fixture.model.startWhiteMeasurement()
+        try await waitUntil { fixture.model.currentDirectory.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("emitted").path) } == true }
+        try await waitUntil { fixture.model.waitingForInput }
+        XCTAssertTrue(fixture.model.running)
+        XCTAssertTrue(fixture.model.log.contains("�Press any key"))
+        fixture.model.send("\n")
+        try await waitUntil { !fixture.model.running }
+        XCTAssertTrue(fixture.model.log.contains("Press any key"))
+    }
+
+    @MainActor
+    func testRelaunchRecoversValidReadingsFromMixedHistory() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let old = try XCTUnwrap(WhiteReading(output: "Yxy: 90 0.31 0.32"))
+        let valid = try JSONSerialization.jsonObject(with: JSONEncoder().encode(old))
+        fixture.defaults.set(try JSONSerialization.data(withJSONObject: [valid, ["luminance": "unavailable"]]), forKey: "whiteReadings")
+        let restarted = StudioModel(defaults: fixture.defaults)
+        XCTAssertEqual(restarted.readings.map(\.luminance), [90])
+        XCTAssertNotNil(fixture.defaults.data(forKey: "whiteReadingsBeforeRecovery"))
+        restarted.binaryPath = fixture.model.binaryPath
+        restarted.measurementMode = .spot
+        restarted.showWhitePatch = false
+        try fixture.executable("spotread", "print('Result is Yxy: 100 0.31 0.32')")
+        restarted.startWhiteMeasurement()
+        try await waitUntil { !restarted.running }
+        let stored = try JSONDecoder().decode([WhiteReading].self, from: XCTUnwrap(fixture.defaults.data(forKey: "whiteReadings")))
+        XCTAssertEqual(stored.map(\.luminance), [90, 100])
+    }
 }

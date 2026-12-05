@@ -132,7 +132,7 @@ struct ConsoleView: View {
                     .padding(.horizontal, 18).padding(.bottom, 10)
             }
             TerminalOutputView(text: model.log, follow: follow, running: model.running, waitingForInput: model.waitingForInput,
-                               focusRequest: model.inputFocusRequest, onInput: model.send)
+                               focusRequest: model.inputFocusRequest, onInput: { model.send($0) })
             if model.running {
                 HStack(spacing: 8) {
                     if model.waitingForInput { Image(systemName: "hand.tap").foregroundStyle(Palette.accent).help("Argyll is waiting. Press a key or use Continue. Esc or Q may abort as described in the prompt.") }
@@ -142,7 +142,7 @@ struct ConsoleView: View {
                     Button("Return") { model.send("\n") }.buttonStyle(SmallButton()).help("Send a newline, like pressing Return in Terminal.")
                     Button("Esc") { model.send("\u{1b}") }.buttonStyle(SmallButton()).help("Send Escape. Follow the current Argyll prompt for its effect.")
                     TextField("Text or menu choice", text: $model.input).textFieldStyle(.roundedBorder).font(.system(size: 11, design: .monospaced)).onSubmit { model.sendInput() }
-                    Button("Send keys") { model.send(model.input); model.input = "" }.buttonStyle(SmallButton()).help("Send the entered characters exactly, without Return; use for a single menu choice.")
+                    Button("Send keys") { model.sendInput(newline: false) }.buttonStyle(SmallButton()).help("Send the entered characters exactly, without Return; use for a single menu choice.")
                     Button("Send line") { model.sendInput() }.buttonStyle(SmallButton()).help("Send the entered text followed by Return; use for a line of values or a filename.")
                     Menu {
                         Button("Interrupt · Ctrl+C") { model.send("\u{3}") }

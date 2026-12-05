@@ -4,6 +4,11 @@ import ArgyllCore
 import CryptoKit
 import UniformTypeIdentifiers
 
+private struct RecoverableReading: Decodable {
+    let reading: WhiteReading?
+    init(from decoder: Decoder) { reading = try? WhiteReading(from: decoder) }
+}
+
 enum Page: String, CaseIterable, Identifiable {
     case calibration = "Calibration", measure = "White point", swatches = "Printed swatches", ambient = "Ambient light", corrections = "Corrections", profiles = "Profiles", advanced = "Command lab", settings = "Settings"
     var id: String { rawValue }
@@ -283,6 +288,18 @@ final class StudioModel: ObservableObject {
     private var logHandle: FileHandle?
     private var probeID = UUID()
     private var sessionArchive = SessionReadingArchive()
+    private var pendingArchives: [URL: SessionReadingArchive] = [:]
+    var hasPendingReadingArchives: Bool { !pendingArchives.isEmpty }
+
+    func retryReadingArchives() {
+        do {
+            for (url, var archive) in pendingArchives {
+                try archive.save(to: url)
+                pendingArchives.removeValue(forKey: url)
+            }
+            notice = "Session readings saved"
+        } catch { self.error = "Could not save the readings. " + error.localizedDescription }
+    }
     private var sessionFailure: String?
     private var importedProfileURLs: [URL] = []
     private var pendingCorrectionURL: URL?
@@ -382,7 +399,17 @@ final class StudioModel: ObservableObject {
         binaryPath = ToolLocator.directory(preferred: savedBinaryPath)?.path ?? (savedBinaryPath.isEmpty ? "/opt/homebrew/bin" : savedBinaryPath)
         outputPath = defaults.string(forKey: "outputPath") ?? outputPath
         expertDirectory = FileManager.default.fileExists(atPath: outputPath) ? outputPath : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents").path
-        if let data = defaults.data(forKey: "whiteReadings"), let saved = try? JSONDecoder().decode([WhiteReading].self, from: data) { readings = saved; latestReading = saved.last }
+        if let data = defaults.data(forKey: "whiteReadings") {
+            let decoder = JSONDecoder()
+            if let saved = try? decoder.decode([WhiteReading].self, from: data) {
+                readings = saved
+            } else {
+                defaults.set(data, forKey: "whiteReadingsBeforeRecovery")
+                let records = try? decoder.decode([RecoverableReading].self, from: data)
+                readings = records?.compactMap(\.reading) ?? []
+            }
+            latestReading = readings.last
+        }
         importedProfileURLs = (defaults.stringArray(forKey: "importedProfiles") ?? []).map { URL(fileURLWithPath: $0).standardizedFileURL }
         ready = true
         // Restore a valid saved copy before loading the independently inspected file.
@@ -966,8 +993,8 @@ final class StudioModel: ObservableObject {
         guard !name.isEmpty, name.utf16.count <= 160 else { error = "Enter a profile name of up to 160 characters."; return }
         let brightness = settings.luminance.trimmingCharacters(in: .whitespacesAndNewlines)
         let y = Double(brightness)
-        if nativeWorkflowKind.includesCalibration, !brightness.isEmpty, y.map({ (1...10_000).contains($0) }) != true {
-            error = "Enter a target between 1 and 10,000 cd/m² or leave it blank for the maximum at this white point."
+        if nativeWorkflowKind.includesCalibration, !brightness.isEmpty, y.map({ $0 > 1 && $0 <= 10_000 }) != true {
+            error = "Enter a target Y greater than 1 and at most 10,000 or leave it blank for the maximum at this white point."
             return
         }
         do {
@@ -1022,7 +1049,10 @@ final class StudioModel: ObservableObject {
                         self.failSession("The white patch closed (exit \(code)). Measurement has been stopped. Check the selected display and start a new session to reopen the patch.")
                     })
                 // dispwin -m waits for an initial Return before showing its first patch.
-                patchRunner.send("\n")
+                patchRunner.send("\n") { [weak self] success in
+                    guard let self, !success, self.currentDirectory == directory, !self.cancelled else { return }
+                    self.failSession("The white patch could not accept its start command.")
+                }
             }
         } catch {
             if running { failSession(error.localizedDescription) } else { self.error = error.localizedDescription }
@@ -1340,7 +1370,7 @@ final class StudioModel: ObservableObject {
             let results = directory.appendingPathComponent("spectra.json")
             try JSONEncoder().encode(samples).write(to: results, options: .atomic)
             self.directReadings = samples
-            self.saveReading(record)
+            try self.saveReading(record)
             self.latestSlitComparison = comparison
             if comparison != nil { self.slitComparisonResults = results }
             self.whiteReadoutNotice = self.directInstrument.whiteReadoutNotice(photometricY: reading.photometricY,
@@ -1618,7 +1648,7 @@ final class StudioModel: ObservableObject {
                 let opticallyVerifiable = report?.calibrated == true && report?.requested?.whitePoint == .d65
                     && NativeProfileAssignment.usesColorSyncGamma(display)
                 if let report, opticallyVerifiable, report.canVerifyWithCurrentPatchProtocol {
-                    _ = try NativeProfileAssignment.validatedProfile(at: url, calibrated: true)
+                    _ = try NativeProfileAssignment.validatedProfile(at: url, calibrated: true, report: report)
                     try self.beginInstalledProfileCheck(source: url, report: report)
                 } else {
                     try await NativeProfileAssignment.install(url, display: display, report: report)
@@ -1764,15 +1794,11 @@ final class StudioModel: ObservableObject {
                 if let report { display = try NativeProfileAssignment.display(for: report.displayUUID) }
                 else { display = try NativeDisplayPatch.id(of: selectedNativeDisplay()) }
                 if action == "verify" {
-                    try NativeProfileAssignment.verifyInstalled(url, display: display)
+                    try NativeProfileAssignment.verifyInstalled(url, display: display, report: report)
                     notice = "The ICC profile and any embedded gamma curves match the active display."
                 } else {
                     performDisplayOperation("Load ICC calibration curves") { [self] in
-                        if let report {
-                            let hash = NativeProfileAssignment.fingerprint(try Data(contentsOf: url))
-                            try NativeProfileAssignment.verifyDisplayPreset(report, display: display, allowedProfileHash: hash)
-                        }
-                        try await NativeProfileAssignment.loadCurves(from: url, display: display)
+                        try await NativeProfileAssignment.loadCurves(from: url, display: display, report: report)
                         notice = "ICC calibration curves loaded"
                     }
                 }
@@ -1805,17 +1831,21 @@ final class StudioModel: ObservableObject {
                   verification.keptCorrection, let measured = verification.measuredSession else {
                 throw ArgumentError.invalid("This refined ICC has no verified display identity. Repeat verification with the original monitor.icc.")
             }
+            try measured.validateProfileData(Data(contentsOf: url))
             return measured
         }
         guard url.lastPathComponent == "monitor.icc" else { return nil }
         let reportURL = url.deletingLastPathComponent().appendingPathComponent("monitor-report.json")
+        let report: NativeMonitorReport
         do {
-            return try JSONDecoder().decode(NativeMonitorReport.self, from: Data(contentsOf: reportURL))
+            report = try JSONDecoder().decode(NativeMonitorReport.self, from: Data(contentsOf: reportURL))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         } catch {
             throw ArgumentError.invalid("Could not read the ICC’s session report. Restore monitor-report.json to use the measured display and verification settings.")
         }
+        try report.validateProfileData(Data(contentsOf: url))
+        return report
     }
 
     func restoreInstalled() {
@@ -1903,7 +1933,12 @@ final class StudioModel: ObservableObject {
                         }
                         reading.date = Date()
                         self.recordMeasurementSettings(on: &reading)
-                        self.saveReading(reading)
+                        do { try self.saveReading(reading) }
+                        catch {
+                            self.failSession(error.localizedDescription)
+                            self.finish(success: false)
+                            return
+                        }
                         self.notice = self.whiteReadoutNotice != nil ? "Display report complete · see native-response warning" : self.activeMeasurementMode == .native ? "Native display report complete · dispcal -R -v" : "Current calibration report complete · dispcal -r -v"
                     }
                     let missing = command.expectedFiles.filter { !FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }
@@ -1917,6 +1952,16 @@ final class StudioModel: ObservableObject {
                         }
                         self.queue = []; self.finish(success: false)
                         self.error = message
+                        return
+                    }
+                    do {
+                        for filename in command.expectedFiles {
+                            try CommandResults.validateOutput(directory.appendingPathComponent(filename))
+                        }
+                    } catch {
+                        self.queue = []
+                        self.finish(success: false)
+                        self.error = error.localizedDescription
                         return
                     }
                     if command.expectedFiles.contains("monitor.icc") { self.lastProfile = directory.appendingPathComponent("monitor.icc") }
@@ -1942,17 +1987,18 @@ final class StudioModel: ObservableObject {
             instrumentOutputTail = String(recent.suffix(160))
         }
         let spot = whiteSession && activeMeasurementMode == .spot
-        if spot {
+        if spot || correctionSession {
             commandOutput = String((commandOutput + text).suffix(4000))
         } else {
             commandOutput += text
         }
         let wasWaiting = waitingForInput
         if correctionSession {
-            correctionOutputSinceInput = String((correctionOutputSinceInput + text).suffix(4000))
+            let correctionWindow = correctionOutputSinceInput + text
+            correctionOutputSinceInput = String(correctionWindow.suffix(4000))
             correctionMenuReady = !cancelled && CorrectionMenu.isReady(in: correctionOutputSinceInput)
             correctionCanSave = correctionMenuReady && CorrectionMenu.canSave(in: correctionOutputSinceInput)
-            correctionProgress = CorrectionProgress(output: commandOutput)
+            correctionProgress = CorrectionProgress(output: correctionWindow, previous: correctionProgress)
             correctionInstrumentChoices = correctionProgress.instrumentChoices
             updateCorrectionAlignment()
             if correctionMenuReady, correctionMeasuring { revealCorrectionMenu() }
@@ -1996,7 +2042,10 @@ final class StudioModel: ObservableObject {
             spotLine = ""
             skippingSpotLine = false
         }
-        if changed { persistReadings() }
+        if changed {
+            do { try persistReadings() }
+            catch { failSession(error.localizedDescription) }
+        }
     }
 
     private func processSpotLine(_ line: String) -> Bool {
@@ -2072,9 +2121,9 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func saveReading(_ reading: WhiteReading) {
+    private func saveReading(_ reading: WhiteReading) throws {
         appendReading(reading)
-        persistReadings()
+        try persistReadings()
     }
 
     private func appendReading(_ reading: WhiteReading) {
@@ -2084,14 +2133,16 @@ final class StudioModel: ObservableObject {
         latestReading = reading
     }
 
-    private func persistReadings() {
+    private func persistReadings() throws {
         do {
             try persistReadingHistory(readings)
             if let directory = currentDirectory {
-                try sessionArchive.save(to: directory.appendingPathComponent("readings.json"))
+                let url = directory.appendingPathComponent("readings.json")
+                do { try sessionArchive.save(to: url) }
+                catch { pendingArchives[url] = sessionArchive; throw error }
             }
         } catch {
-            self.error = "Could not save the readings. " + error.localizedDescription
+            throw ArgumentError.invalid("Could not save the readings. " + error.localizedDescription)
         }
     }
 
@@ -2159,7 +2210,7 @@ final class StudioModel: ObservableObject {
         runner.cancel(); patchRunner.cancel()
     }
 
-    func send(_ value: String) {
+    func send(_ value: String, completion: @escaping () -> Void = {}) {
         guard !value.isEmpty, !cancelled, sessionFailure == nil, correctionAlignmentRelease == nil else { return }
         if correctionSession, correctionMenuReady {
             // Send line/Return appends line endings; preserve the terminal bytes
@@ -2172,6 +2223,12 @@ final class StudioModel: ObservableObject {
                 if let app = correctionApplication, app.isHidden { app.unhide() }
             }
         }
+        let session = sessionLogURL
+        let delivered: (Bool) -> Void = { [weak self] success in
+            guard let self, self.sessionLogURL == session else { return }
+            if success { completion() }
+            else if !self.cancelled { self.failSession("The terminal could not accept the input.") }
+        }
         correctionOutputSinceInput = ""
         if let patch = correctionAlignmentPatch {
             patch.close()
@@ -2182,15 +2239,20 @@ final class StudioModel: ObservableObject {
                 guard let self else { return }
                 self.correctionAlignmentRelease = nil
                 guard !self.cancelled, self.sessionFailure == nil else { return }
-                self.runner.send(value)
+                self.runner.send(value, completion: delivered)
             }
         } else {
-            runner.send(value)
+            runner.send(value, completion: delivered)
         }
         waitingForInput = false; correctionMenuReady = false; correctionCanSave = false
         correctionInstrumentChoices = []
     }
-    func sendInput() { send(input + "\n"); input = "" }
+    func sendInput(newline: Bool = true) {
+        let original = input
+        send(original + (newline ? "\n" : "")) { [weak self] in
+            if self?.input == original { self?.input = "" }
+        }
+    }
     func clearOutput() { log = "" }
     var completeSessionLog: String {
         if let url = sessionLogURL, let saved = try? String(contentsOf: url, encoding: .utf8) { return saved }

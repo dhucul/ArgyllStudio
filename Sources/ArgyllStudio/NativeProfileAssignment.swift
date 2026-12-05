@@ -19,7 +19,7 @@ enum NativeProfileAssignment {
     }
 
     static func install(_ source: URL, display: CGDirectDisplayID, report: NativeMonitorReport?) async throws {
-        let (data, gamma) = try validatedProfile(at: source, calibrated: report?.calibrated == true)
+        let (data, gamma) = try validatedProfile(at: source, calibrated: report?.calibrated == true, report: report)
         let useColorSyncGamma = usesColorSyncGamma(display)
         if let report { try verifyDisplayPreset(report, display: display, allowedProfileHash: fingerprint(data)) }
         if activeProfile(display) == data {
@@ -39,8 +39,9 @@ enum NativeProfileAssignment {
         try await installWithCoreGraphics(data, gamma: gamma, display: display)
     }
 
-    static func validatedProfile(at source: URL, calibrated: Bool) throws -> (Data, MonitorGammaTable?) {
+    static func validatedProfile(at source: URL, calibrated: Bool, report: NativeMonitorReport? = nil) throws -> (Data, MonitorGammaTable?) {
         let data = try Data(contentsOf: source)
+        try report?.validateProfileData(data)
         guard data.count >= 128, data[12..<20].elementsEqual("mntrRGB ".utf8) else {
             throw ArgumentError.invalid("Choose an RGB monitor ICC profile.")
         }
@@ -64,22 +65,18 @@ enum NativeProfileAssignment {
             throw ArgumentError.invalid("The display is unavailable in ColorSync.")
         }
         let displayClass = kColorSyncDisplayDeviceClass.takeUnretainedValue()
-        let defaultKey = kColorSyncDeviceDefaultProfileID.takeUnretainedValue() as String
-        let customsKey = kColorSyncCustomProfiles.takeUnretainedValue() as String
-        let factoriesKey = kColorSyncFactoryProfiles.takeUnretainedValue() as String
-        guard let device = ColorSyncDeviceCopyDeviceInfo(displayClass, uuid)?.takeRetainedValue() as? [String: Any] else {
-            throw ArgumentError.invalid("ColorSync has no profile record for this display.")
+        let initial = try NativeColorSyncCalibration.assignment(for: uuid)
+        let profileID = initial.slot
+        let previous = initial.url
+        guard let previousProfile = activeProfile(display) else {
+            throw ArgumentError.invalid("ColorSync could not read the starting profile for rollback.")
         }
-        let profiles = device[factoriesKey] as? [String: Any]
-        let profileID = profiles?[defaultKey] as? String ?? defaultKey
-        let custom = device[customsKey] as? [String: Any]
-        let previousValue = custom?[profileID]
-        let profileURLKey = kColorSyncDeviceProfileURL.takeUnretainedValue() as String
-        let previous = previousValue as? URL ?? (previousValue as? [String: Any])?[profileURLKey] as? URL
-        guard previousValue == nil || previousValue is NSNull || previous != nil else {
-            throw ArgumentError.invalid("ColorSync’s prior profile assignment could not be read for rollback.")
+
+        func ownsAssignment(_ expected: URL?) throws -> Bool {
+            let current = try NativeColorSyncCalibration.assignment(for: uuid)
+            return current.slot == profileID && current.url?.standardizedFileURL == expected?.standardizedFileURL
         }
-        let previousProfile = activeProfile(display)
+
         let previousTable: MonitorGammaTable?
         if gamma != nil {
             let table = try NativeDisplayGamma.read(display)
@@ -91,19 +88,23 @@ enum NativeProfileAssignment {
         let destination = try libraryProfileURL(prefix: "Monitor")
         try data.write(to: destination, options: .atomic)
 
+        guard ColorSyncDeviceSetCustomProfiles(displayClass, uuid, [profileID: destination] as CFDictionary) else {
+            try? FileManager.default.removeItem(at: destination)
+            throw ArgumentError.invalid("ColorSync declined the profile assignment.")
+        }
         do {
-            guard ColorSyncDeviceSetCustomProfiles(displayClass, uuid, [profileID: destination] as CFDictionary) else {
-                throw ArgumentError.invalid("ColorSync declined the profile assignment.")
-            }
             for _ in 0..<12 {
                 try await Task.sleep(for: .milliseconds(250))
                 if activeProfile(display) == data { break }
             }
-            guard activeProfile(display) == data else {
+            guard try ownsAssignment(destination), activeProfile(display) == data else {
                 throw ArgumentError.invalid("ColorSync did not activate the profile for this display preset.")
             }
             if let gamma { try NativeDisplayGamma.apply(gamma, display: display) }
         } catch let failure {
+            guard try ownsAssignment(destination) else {
+                throw ArgumentError.invalid("The display assignment changed during installation. The current selection was preserved.")
+            }
             let restored = ColorSyncDeviceSetCustomProfiles(displayClass, uuid, [profileID: previous as Any? ?? NSNull()] as CFDictionary)
             if restored {
                 // Finish rollback even when the installation task was cancelled.
@@ -112,7 +113,7 @@ enum NativeProfileAssignment {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { continuation.resume() }
                     }
                 }
-                guard activeProfile(display) == previousProfile else {
+                guard try ownsAssignment(previous), activeProfile(display) == previousProfile else {
                     throw NativeDisplayRestoreError(message: "ColorSync did not reactivate the previous profile after rollback.")
                 }
                 do {
@@ -153,8 +154,9 @@ enum NativeProfileAssignment {
         throw ArgumentError.invalid("macOS did not load the assigned ICC’s calibration curves.")
     }
 
-    static func verifyInstalled(_ source: URL, display: CGDirectDisplayID) throws {
+    static func verifyInstalled(_ source: URL, display: CGDirectDisplayID, report: NativeMonitorReport? = nil) throws {
         let data = try Data(contentsOf: source)
+        try report?.validateProfileData(data)
         guard activeProfile(display) == data else {
             throw ArgumentError.invalid("This ICC profile is not active on the selected display.")
         }
@@ -185,8 +187,12 @@ enum NativeProfileAssignment {
         }
     }
 
-    static func loadCurves(from source: URL, display: CGDirectDisplayID) async throws {
+    static func loadCurves(from source: URL, display: CGDirectDisplayID, report: NativeMonitorReport?) async throws {
         let data = try Data(contentsOf: source)
+        if let report {
+            try report.validateProfileData(data)
+            try verifyDisplayPreset(report, display: display, allowedProfileHash: fingerprint(data))
+        }
         guard let table = try transferTable(in: data) else {
             throw ArgumentError.invalid("This profile does not contain calibration curves.")
         }

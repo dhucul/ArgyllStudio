@@ -29,7 +29,7 @@ enum NativeInstalledProfileVerification {
         guard let target = session.requested, target.whitePoint == .d65, session.calibrated else {
             throw ArgumentError.invalid("Choose a calibrated native D65 profile for the post-activation check.")
         }
-        let (baseProfile, embedded) = try NativeProfileAssignment.validatedProfile(at: source, calibrated: true)
+        let (baseProfile, embedded) = try NativeProfileAssignment.validatedProfile(at: source, calibrated: true, report: session)
         guard let base = embedded else { throw ArgumentError.invalid("The calibrated ICC has no gamma table.") }
         try NativeProfileAssignment.verifyDisplayPreset(session, display: display,
                                                       allowedProfileHash: NativeProfileAssignment.fingerprint(baseProfile))
@@ -81,7 +81,9 @@ enum NativeInstalledProfileVerification {
             let verification = try await MonitorShadowCalibration.verifyInstalledD65(trial.report, targetY: targetY,
                                                                                        minimumY: observerFloor, expectedWhiteY: session.white.y, d65White: d65White,
                                                                                        read: read)
-            let report = NativeInstalledProfileReport(displayName: session.displayName, trial: trial.report, verification: verification, measuredSession: session)
+            var verifiedSession = session
+            verifiedSession.profileSHA256 = NativeProfileAssignment.fingerprint(data)
+            let report = NativeInstalledProfileReport(displayName: session.displayName, trial: trial.report, verification: verification, measuredSession: verifiedSession)
             try Task.checkCancellation()
             if report.passed {
                 if report.keptCorrection { try data.write(to: refinedURL, options: .atomic) }

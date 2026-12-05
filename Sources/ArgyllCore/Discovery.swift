@@ -153,7 +153,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         correctionPath = ""
     }
     public static func temperature(in output: String) -> Double? {
-        let pattern = #"(?:\bCCT|Correlated\s+color\s+temperature)\s*[:=]\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
+        let pattern = #"(?:\bCCT|Correlated\s+color\s+temperature)\s*[:=]\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)(?=K?($|[\s,]))"#
         guard let value = TextMatch.first(pattern, in: output).flatMap(Double.init), value.isFinite else { return nil }
         return value
     }
@@ -161,7 +161,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public init?(output: String) {
         let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
         // spotread -e -x prints absolute Y followed by chromaticity x and y.
-        guard let values = TextMatch.groups("Yxy\\s*[:=]?\\s*" + number + "\\s+" + number + "\\s+" + number, in: output),
+        guard let values = TextMatch.groups("Yxy\\s*[:=]?\\s*" + number + "\\s+" + number + "\\s+" + number + #"(?=$|[\s,])"#, in: output),
               let luminance = Double(values[0]), let x = Double(values[1]), let y = Double(values[2]),
               luminance.isFinite, x.isFinite, y.isFinite else { return nil }
         self.luminance = luminance; self.x = x; self.y = y
@@ -170,12 +170,12 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     }
     public init?(reportOutput: String, method: String) {
         let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
-        guard let white = TextMatch.first(#"White\s+level\s*=\s*"# + number, in: reportOutput).flatMap(Double.init),
-              let xy = TextMatch.groups(#"White\s+chromaticity\s+coordinates\s+"# + number + #"\s*,\s*"# + number, in: reportOutput),
+        guard let white = TextMatch.first(#"White\s+level\s*=\s*"# + number + #"(?=$|[\s,])"#, in: reportOutput).flatMap(Double.init),
+              let xy = TextMatch.groups(#"White\s+chromaticity\s+coordinates\s+"# + number + #"\s*,\s*"# + number + #"(?=$|[\s,])"#, in: reportOutput),
               let x = Double(xy[0]), let y = Double(xy[1]),
               white.isFinite, x.isFinite, y.isFinite else { return nil }
         self.luminance = white; self.x = x; self.y = y
-        self.cct = TextMatch.first(#"White\s+Correlated\s+Color\s+Temperature\s*=\s*"# + number, in: reportOutput)
+        self.cct = TextMatch.first(#"White\s+Correlated\s+Color\s+Temperature\s*=\s*"# + number + #"(?=K?($|[\s,]))"#, in: reportOutput)
             .flatMap(Double.init).flatMap { $0.isFinite ? $0 : nil }
         self.source = reportOutput; self.method = method
     }

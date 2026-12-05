@@ -51,6 +51,39 @@ public enum CalibrationVerification: Equatable {
 }
 
 public enum CommandResults {
+    public static func validateOutput(_ url: URL) throws {
+        let properties = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard properties.isRegularFile == true, (properties.fileSize ?? 0) > 0 else {
+            throw ArgumentError.invalid("The command produced an empty or invalid " + url.lastPathComponent)
+        }
+        switch url.pathExtension.lowercased() {
+        case "icc", "icm":
+            try NativeMonitorProfile.verify(Data(contentsOf: url))
+        case "cal":
+            let text = try String(contentsOf: url, encoding: .utf8)
+            // dispcal can append a second CGATS table with characterization data.
+            guard let end = text.range(of: #"(?m)^END_DATA[ \t]*(?=\r?$)"#, options: .regularExpression) else {
+                throw ArgumentError.invalid("The calibration curve table is incomplete.")
+            }
+            let table = try CGATSTable(text: String(text[..<end.upperBound]), signatures: ["CAL"], context: "Calibration curves")
+            let required = ["RGB_I", "RGB_R", "RGB_G", "RGB_B"]
+            let columns = required.compactMap { table.fields.firstIndex(of: $0) }
+            guard columns.count == required.count, table.metadata["NUMBER_OF_FIELDS"].flatMap(Int.init) == table.fields.count,
+                  let rows = table.metadata["NUMBER_OF_SETS"].flatMap(Int.init), rows >= 2,
+                  rows == table.samples.count / table.fields.count, table.samples.count % table.fields.count == 0 else {
+                throw ArgumentError.invalid("The calibration file has incomplete RGB curves.")
+            }
+            for row in 0..<rows {
+                for column in columns {
+                    guard let value = Double(table.samples[row * table.fields.count + column]), (0...1).contains(value) else {
+                        throw ArgumentError.invalid("The calibration file has invalid RGB curve values.")
+                    }
+                }
+            }
+        default: break
+        }
+    }
+
     public static func calibrationVerification(in output: String) -> CalibrationVerification {
         // A mismatch is printed with exit status 0 by dispwin 3.5.0.
         let lines = output.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
