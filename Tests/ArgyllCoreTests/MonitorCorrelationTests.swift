@@ -363,3 +363,77 @@ final class MonitorCorrelationTests: XCTestCase {
         """
     }
 }
+
+extension MonitorCorrelationTests {
+    func testAbsoluteWhiteValidationHonorsTheSelectedObserver() {
+        for invalid in ["-1 .3 .3", "1 -.1 .2", "1 .8 .7", "1 .3 0"] {
+            XCTAssertNil(WhiteReading(output: "Result is Yxy: " + invalid), invalid)
+        }
+        XCTAssertNotNil(WhiteReading(output: "Result is Yxy: 0 0 0"))
+        XCTAssertNotNil(WhiteReading(output: "Result is Yxy: 1 -.1 .2", observer: "custom.cmf"))
+    }
+
+    func testMonitorImportAcceptsOneTrailingCalibrationTable() throws {
+        let rows = [(100.0, 0.0, 0.0, SIMD3<Double>(10, 2, 1)),
+                    (0.0, 100.0, 0.0, SIMD3<Double>(1, 15, 2)),
+                    (0.0, 0.0, 100.0, SIMD3<Double>(1, 2, 20))]
+        let primary = table(rows, reference: true, whiteY: nil)
+        XCTAssertNoThrow(try MonitorMeasurements(text: primary))
+        let tail = """
+        CAL
+        NUMBER_OF_FIELDS 4
+        BEGIN_DATA_FORMAT
+        RGB_I RGB_R RGB_G RGB_B
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 2
+        BEGIN_DATA
+        0 0 0 0
+        1 1 1 1
+        END_DATA
+        """
+        XCTAssertNoThrow(try MonitorMeasurements(text: primary + "\n" + tail))
+        XCTAssertThrowsError(try MonitorMeasurements(text: primary + "\n" + tail + "\n" + tail))
+        for invalid in ["0.5 1 1 1", "0 1 1 1", "1 1 inf 1"] {
+            XCTAssertThrowsError(try MonitorMeasurements(text: primary + "\n" + tail.replacingOccurrences(of: "1 1 1 1", with: invalid)))
+        }
+    }
+
+    func testStripMeasurementsRequireUniqueIDsAndFiniteXYZ() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".ti3")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let content = """
+        CTI3
+        NUMBER_OF_FIELDS 4
+        BEGIN_DATA_FORMAT
+        SAMPLE_ID XYZ_X XYZ_Y XYZ_Z
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 2
+        BEGIN_DATA
+        1 0 1 2
+        2 0 2 3
+        END_DATA
+        """
+        for invalid in ["1 0 2 3", "0 0 2 3", "2 missing 2 3", "2 0 NaN 3", "2 0 2 inf"] {
+            try content.replacingOccurrences(of: "2 0 2 3", with: invalid).write(to: file, atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try PrintedStripChart.measuredPatchCount(at: file), invalid)
+        }
+    }
+
+    func testIndependentWhiteCheckRejectsBrightnessChangeAtTheSameChromaticity() throws {
+        let first = NativeMeterReading(x: 95, y: 100, z: 109, spectrum: [], minimumChromaticityLuminance: 0.2)
+        let later = NativeMeterReading(x: 47.5, y: 50, z: 54.5, spectrum: [], minimumChromaticityLuminance: 0.2)
+        let chart = Array(repeating: first, count: NativeCorrelationChart.patches.count)
+        let check = try NativeCorrelationChart.compareWhite(chart: chart, spot: Array(repeating: later, count: 3))
+        for (scale, agrees) in [(1.029, true), (1.031, false)] {
+            let spot = NativeMeterReading(x: 95 / scale, y: 100 / scale, z: 109 / scale, spectrum: [], minimumChromaticityLuminance: 0.2)
+            XCTAssertEqual(try NativeCorrelationChart.compareWhite(chart: chart, spot: Array(repeating: spot, count: 3)).agrees, agrees)
+        }
+        let legacy = try JSONDecoder().decode(NativeCorrelationChart.WhiteComparison.self,
+                                               from: Data(#"{"chromaticityDifference":0}"#.utf8))
+        XCTAssertNil(legacy.relativeLuminanceDifference)
+        XCTAssertFalse(legacy.agrees)
+        XCTAssertFalse(check.agrees)
+        XCTAssertEqual(check.relativeLuminanceDifference, 1)
+        XCTAssertEqual(check.chromaticityDifference, 0, accuracy: 1e-12)
+    }
+}

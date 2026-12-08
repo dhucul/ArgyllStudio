@@ -1164,6 +1164,7 @@ final class StudioModelTests: XCTestCase {
         fixture.model.showWhitePatch = false
         fixture.model.startWhiteMeasurement()
         try await waitUntil { !fixture.model.running }
+        XCTAssertEqual(fixture.model.status, "Failed")
         let recent = StudioModel(defaults: fixture.defaults).readings
         XCTAssertEqual(recent.map(\.luminance), (3...102).map(Double.init))
         XCTAssertNil(recent.last?.cct)
@@ -1485,5 +1486,134 @@ extension StudioModelTests {
         try await waitUntil { !restarted.running }
         let stored = try JSONDecoder().decode([WhiteReading].self, from: XCTUnwrap(fixture.defaults.data(forKey: "whiteReadings")))
         XCTAssertEqual(stored.map(\.luminance), [90, 100])
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testConsoleIgnoresInputDuringNativeDisplayOperation() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.performDisplayOperation("Native display operation") {
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        f.model.send(" ")
+        XCTAssertFalse(f.model.acceptsTerminalInput)
+        XCTAssertNil(f.model.error)
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.status, "Complete")
+        XCTAssertNil(f.model.error)
+    }
+
+    @MainActor
+    func testNonphysicalReportDoesNotPublishOrArchiveAReading() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.measurementMode = .calibrated
+        try f.executable("dispcal", "print('White level = -12\\nWhite chromaticity coordinates 0.8, 0.7')")
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.status, "Failed")
+        XCTAssertNil(f.model.latestReading)
+        let archive = try XCTUnwrap(f.model.currentDirectory).appendingPathComponent("readings.json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+    }
+
+    @MainActor
+    func testCalibrationRejectsRepeatedInputKnots() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.available = [.dispcal]
+        f.model.settings.workflow = .calibration
+        let cal = """
+        CAL
+        NUMBER_OF_FIELDS 4
+        BEGIN_DATA_FORMAT
+        RGB_I RGB_R RGB_G RGB_B
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 2
+        BEGIN_DATA
+        0.5 0 0 0
+        0.5 1 1 1
+        END_DATA
+        """
+        try f.executable("dispcal", "from pathlib import Path\nPath('monitor.cal').write_text(" + String(reflecting: cal) + ")")
+        f.model.startCalibration()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.status, "Failed")
+        XCTAssertTrue(f.model.error?.contains("increase strictly") == true)
+    }
+
+    @MainActor
+    func testSpotSessionReportsAnUnparseableResult() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.showWhitePatch = false
+        try f.executable("spotread", "print('Result is Yxy: unavailable')")
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.status, "Failed")
+        XCTAssertTrue(f.model.readings.isEmpty)
+        XCTAssertTrue(f.model.error?.contains("Yxy") == true)
+    }
+
+    @MainActor
+    func testWhitePointFinishDoesNotEndNativeCalibration() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.useNativeCalibration = true
+        f.model.startNativeCalibration()
+        XCTAssertTrue(f.model.nativeWorkflowActive)
+        f.model.page = .measure
+        f.model.finishDirectMeasurement()
+        XCTAssertEqual(f.model.directStage, .opening)
+        XCTAssertTrue(f.model.running)
+        f.model.patchProgress = 0.5
+        f.model.stop()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.status, "Stopped")
+        XCTAssertNil(f.model.patchProgress)
+    }
+
+    @MainActor
+    func testStopForQuitWaitsForRollbackAndRejectsAnUnrestoredDisplay() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        for failRestore in [true, false] {
+            let before = f.model.lastDisplayRestoreFailure
+            var started = false
+            f.model.performDisplayOperation("Profile assignment") {
+                started = true
+                do { try await Task.sleep(for: .seconds(5)) }
+                catch {
+                    if failRestore { throw NativeDisplayRestoreError(message: "Rollback failed") }
+                    throw error
+                }
+            }
+            try await waitUntil { started }
+            let canQuit = await f.model.stopForQuit(since: before)
+            XCTAssertEqual(canQuit, !failRestore)
+            XCTAssertEqual(f.model.status, failRestore ? "Failed" : "Stopped")
+            XCTAssertEqual(f.model.error, failRestore ? "Rollback failed" : nil)
+        }
+    }
+
+    @MainActor
+    func testNativeChartProgressCountsOnlySuccessfulReadings() async throws {
+        let patches = [SIMD3<Double>(repeating: 0), SIMD3<Double>(repeating: 1)]
+        for failLast in [false, true] {
+            var fractions: [Double] = []
+            do {
+                let readings = try await NativeMonitorWorkflow.chart(patches, label: "Fixture") { patch in
+                    if failLast && patch == patches[1] { throw CancellationError() }
+                    return MonitorPatchReading(rgb: patch, xyz: patch)
+                } progress: { _, value in
+                    if let value { fractions.append(value) }
+                }
+                XCTAssertFalse(failLast)
+                XCTAssertEqual(readings.count, 2)
+            } catch is CancellationError { XCTAssertTrue(failLast) }
+            XCTAssertEqual(fractions, failLast ? [0, 0.5, 0.5] : [0, 0.5, 0.5, 1])
+        }
     }
 }

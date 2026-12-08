@@ -105,10 +105,11 @@ struct CorrectionsView: View {
                     chromaticityErrors("White Δu′v′ · \(white.sampleCount) readings", raw: white.rawError,
                                        corrected: white.correctedError, fit: model.correlationResult)
                 }
-                if let spot = model.correlationSpotWhite, let chart = spot.chartCCT, let reference = spot.spotCCT {
+                if let spot = model.correlationSpotWhite {
+                    let temperatures = [spot.chartCCT.map { String(format: "%.0f K corrected", $0) },
+                                        spot.spotCCT.map { String(format: "%.0f K reference", $0) }].compactMap { $0 }
                     LabeledContent("Independent white check",
-                                   value: String(format: "%.0f K corrected · %.0f K reference · Δu′v′ %.5f",
-                                                 chart, reference, spot.chromaticityDifference))
+                                   value: (temperatures + [spot.differenceDescription]).joined(separator: " · "))
                         .font(.system(size: 12))
                 }
                 if let result = model.correlationResult {

@@ -21,6 +21,11 @@ class InstallerTests(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory(prefix="ArgyllStudio-installer-tests-")
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name)
+        self.project = self.root / "project"
+        contents = self.project / "dist/Argyll Studio.app/Contents"
+        contents.mkdir(parents=True)
+        shutil.copy2(PROJECT / "Resources/Info.plist", contents / "Info.plist")
+        (self.project / "installer").symlink_to(PROJECT / "installer", target_is_directory=True)
         self.bin = self.root / "Homebrew bin"
         self.bin.mkdir()
         self.config = dict(REQUIREMENTS, directories=[str(self.bin)])
@@ -30,7 +35,7 @@ class InstallerTests(unittest.TestCase):
         path = self.root / (name + ".json")
         path.write_text(json.dumps(config))
         output = self.root / name
-        PREPARE.prepare(PROJECT, output, "arm64", path)
+        PREPARE.prepare(self.project, output, "arm64", path)
         return output
 
     def complete_installation(self):

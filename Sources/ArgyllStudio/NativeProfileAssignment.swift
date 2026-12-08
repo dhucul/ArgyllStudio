@@ -102,7 +102,10 @@ enum NativeProfileAssignment {
             }
             if let gamma { try NativeDisplayGamma.apply(gamma, display: display) }
         } catch let failure {
-            guard try ownsAssignment(destination) else {
+            let stillOwned: Bool
+            do { stillOwned = try ownsAssignment(destination) }
+            catch { throw NativeDisplayRestoreError(message: "Could not verify the assignment for rollback. \(error.localizedDescription)") }
+            guard stillOwned else {
                 throw ArgumentError.invalid("The display assignment changed during installation. The current selection was preserved.")
             }
             let restored = ColorSyncDeviceSetCustomProfiles(displayClass, uuid, [profileID: previous as Any? ?? NSNull()] as CFDictionary)
@@ -113,7 +116,7 @@ enum NativeProfileAssignment {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { continuation.resume() }
                     }
                 }
-                guard try ownsAssignment(previous), activeProfile(display) == previousProfile else {
+                guard (try? ownsAssignment(previous)) == true, activeProfile(display) == previousProfile else {
                     throw NativeDisplayRestoreError(message: "ColorSync did not reactivate the previous profile after rollback.")
                 }
                 do {
@@ -222,7 +225,8 @@ enum NativeProfileAssignment {
         try NativeDisplayGamma.validateForWriting(previous)
         do { try NativeDisplayGamma.apply(table, display: display) }
         catch let failure {
-            try NativeDisplayGamma.apply(previous, display: display)
+            do { try NativeDisplayGamma.apply(previous, display: display) }
+            catch { throw NativeDisplayRestoreError(message: "Could not restore the previous gamma table. \(error.localizedDescription)") }
             throw failure
         }
     }

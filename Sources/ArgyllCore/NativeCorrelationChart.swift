@@ -73,8 +73,19 @@ public enum NativeCorrelationChart {
         public let spotCCT: Double?
         public let chromaticityDifference: Double
 
-        // Use chromaticity in both axes. A CCT-only limit can miss a green or magenta shift.
-        public var agrees: Bool { chromaticityDifference <= 0.0008 }
+        // Older saved reports did not record the luminance difference.
+        public let relativeLuminanceDifference: Double?
+
+        public var agrees: Bool {
+            guard let relativeLuminanceDifference else { return false }
+            return chromaticityDifference <= 0.0008 && relativeLuminanceDifference <= 0.03
+        }
+
+        public var differenceDescription: String {
+            let chromaticity = String(format: "Δu′v′ %.5f", chromaticityDifference)
+            guard let relativeLuminanceDifference else { return chromaticity }
+            return chromaticity + String(format: " · luminance difference %.2f%%", relativeLuminanceDifference * 100)
+        }
     }
 
     public static func compareWhite(chart readings: [NativeMeterReading], spot: [NativeMeterReading],
@@ -105,7 +116,19 @@ public enum NativeCorrelationChart {
             }
             return observer.temperature(for: xy)
         }
-        return WhiteComparison(chartCCT: cct(chartXYZ), spotCCT: cct(spotXYZ), chromaticityDifference: difference)
+        let modeled = (fit?.referenceColorimetry ?? referenceColorimetry) == .i1ProfilerModel
+        func luminance(_ samples: [NativeMeterReading]) -> Double {
+            samples.reduce(0) { $0 + (modeled ? $1.y : $1.photometricY) } / Double(samples.count)
+        }
+        let chartY = modeled ? chartXYZ.y : fit.map { $0.correctedPhotometricY(chartMean, correctedY: chartXYZ.y) } ?? luminance(chartWhite)
+        let spotY = luminance(spot)
+        guard chartY.isFinite, chartY > 0, spotY.isFinite, spotY > 0 else {
+            throw ArgumentError.invalid("The white readings need positive, finite luminance.")
+        }
+        let relativeDifference = abs(chartY - spotY) / spotY
+        guard relativeDifference.isFinite else { throw ArgumentError.invalid("The white luminance difference is out of range.") }
+        return WhiteComparison(chartCCT: cct(chartXYZ), spotCCT: cct(spotXYZ), chromaticityDifference: difference,
+                               relativeLuminanceDifference: relativeDifference)
     }
 
     public struct WhiteCheck {

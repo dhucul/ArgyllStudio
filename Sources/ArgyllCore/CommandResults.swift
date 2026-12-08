@@ -66,21 +66,32 @@ public enum CommandResults {
                 throw ArgumentError.invalid("The calibration curve table is incomplete.")
             }
             let table = try CGATSTable(text: String(text[..<end.upperBound]), signatures: ["CAL"], context: "Calibration curves")
-            let required = ["RGB_I", "RGB_R", "RGB_G", "RGB_B"]
-            let columns = required.compactMap { table.fields.firstIndex(of: $0) }
-            guard columns.count == required.count, table.metadata["NUMBER_OF_FIELDS"].flatMap(Int.init) == table.fields.count,
-                  let rows = table.metadata["NUMBER_OF_SETS"].flatMap(Int.init), rows >= 2,
-                  rows == table.samples.count / table.fields.count, table.samples.count % table.fields.count == 0 else {
-                throw ArgumentError.invalid("The calibration file has incomplete RGB curves.")
+            try validateCalibration(table)
+        default: break
+        }
+    }
+
+    static func validateCalibration(_ table: CGATSTable) throws {
+        let required = ["RGB_I", "RGB_R", "RGB_G", "RGB_B"]
+        let columns = required.compactMap { table.fields.firstIndex(of: $0) }
+        guard Set(table.fields).count == table.fields.count, columns.count == required.count,
+              table.metadata["NUMBER_OF_FIELDS"].flatMap(Int.init) == table.fields.count,
+              let rows = table.metadata["NUMBER_OF_SETS"].flatMap(Int.init), rows >= 2,
+              rows == table.samples.count / table.fields.count, table.samples.count % table.fields.count == 0 else {
+            throw ArgumentError.invalid("The calibration file has incomplete RGB curves.")
+        }
+        var previousInput = -1.0
+        for row in 0..<rows {
+            guard let input = Double(table.samples[row * table.fields.count + columns[0]]),
+                  input > previousInput, row != 0 || input == 0, row != rows - 1 || input == 1 else {
+                throw ArgumentError.invalid("The RGB curve inputs must increase strictly from 0 to 1.")
             }
-            for row in 0..<rows {
-                for column in columns {
-                    guard let value = Double(table.samples[row * table.fields.count + column]), (0...1).contains(value) else {
-                        throw ArgumentError.invalid("The calibration file has invalid RGB curve values.")
-                    }
+            previousInput = input
+            for column in columns.dropFirst() {
+                guard let value = Double(table.samples[row * table.fields.count + column]), (0...1).contains(value) else {
+                    throw ArgumentError.invalid("The calibration file has invalid RGB curve values.")
                 }
             }
-        default: break
         }
     }
 

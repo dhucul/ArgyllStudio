@@ -131,28 +131,32 @@ struct ConsoleView: View {
                 SavedCorrectionLocationView(model: model, compact: true)
                     .padding(.horizontal, 18).padding(.bottom, 10)
             }
-            TerminalOutputView(text: model.log, follow: follow, running: model.running, waitingForInput: model.waitingForInput,
+            TerminalOutputView(text: model.log, follow: follow, running: model.acceptsTerminalInput, waitingForInput: model.waitingForInput,
                                focusRequest: model.inputFocusRequest, onInput: { model.send($0) })
             if model.running {
                 HStack(spacing: 8) {
-                    if model.waitingForInput { Image(systemName: "hand.tap").foregroundStyle(Palette.accent).help("Argyll is waiting. Press a key or use Continue. Esc or Q may abort as described in the prompt.") }
-                    Button("Continue (Space)") { model.send(" ") }.buttonStyle(SmallButton())
-                        .disabled(model.correctionMenuReady || !model.correctionInstrumentChoices.isEmpty)
-                        .help("Answer calibration and placement prompts. At the correction menu, choose an action or a meter above.")
-                    Button("Return") { model.send("\n") }.buttonStyle(SmallButton()).help("Send a newline, like pressing Return in Terminal.")
-                    Button("Esc") { model.send("\u{1b}") }.buttonStyle(SmallButton()).help("Send Escape. Follow the current Argyll prompt for its effect.")
-                    TextField("Text or menu choice", text: $model.input).textFieldStyle(.roundedBorder).font(.system(size: 11, design: .monospaced)).onSubmit { model.sendInput() }
-                    Button("Send keys") { model.sendInput(newline: false) }.buttonStyle(SmallButton()).help("Send the entered characters exactly, without Return; use for a single menu choice.")
-                    Button("Send line") { model.sendInput() }.buttonStyle(SmallButton()).help("Send the entered text followed by Return; use for a line of values or a filename.")
-                    Menu {
-                        Button("Interrupt · Ctrl+C") { model.send("\u{3}") }
-                        Button("End input · Ctrl+D") { model.send("\u{4}") }
-                        Button("Tab") { model.send("\t") }
-                    } label: { Image(systemName: "keyboard") }.fixedSize().help("Additional terminal keys. Click the output area to send keys directly.")
+                    if model.acceptsTerminalInput {
+                        if model.waitingForInput { Image(systemName: "hand.tap").foregroundStyle(Palette.accent).help("Argyll is waiting. Press a key or use Continue. Esc or Q may abort as described in the prompt.") }
+                        Button("Continue (Space)") { model.send(" ") }.buttonStyle(SmallButton())
+                            .disabled(model.correctionMenuReady || !model.correctionInstrumentChoices.isEmpty)
+                            .help("Answer calibration and placement prompts. At the correction menu, choose an action or a meter above.")
+                        Button("Return") { model.send("\n") }.buttonStyle(SmallButton()).help("Send a newline, like pressing Return in Terminal.")
+                        Button("Esc") { model.send("\u{1b}") }.buttonStyle(SmallButton()).help("Send Escape. Follow the current Argyll prompt for its effect.")
+                        TextField("Text or menu choice", text: $model.input).textFieldStyle(.roundedBorder).font(.system(size: 11, design: .monospaced)).onSubmit { model.sendInput() }
+                        Button("Send keys") { model.sendInput(newline: false) }.buttonStyle(SmallButton()).help("Send the entered characters exactly, without Return; use for a single menu choice.")
+                        Button("Send line") { model.sendInput() }.buttonStyle(SmallButton()).help("Send the entered text followed by Return; use for a line of values or a filename.")
+                        Menu {
+                            Button("Interrupt · Ctrl+C") { model.send("\u{3}") }
+                            Button("End input · Ctrl+D") { model.send("\u{4}") }
+                            Button("Tab") { model.send("\t") }
+                        } label: { Image(systemName: "keyboard") }.fixedSize().help("Additional terminal keys. Click the output area to send keys directly.")
+                    }
                     Button("Stop") { model.stop() }.buttonStyle(SmallButton()).foregroundStyle(.red.opacity(0.9)).help("Stop the current process and cancel remaining workflow steps.")
                 }.padding(.horizontal, 15).padding(.vertical, 9)
-                Text(model.correctionMenuReady ? "Choose Select meter, Measure patches, Save correction or Finish / Exit above." : !model.correctionInstrumentChoices.isEmpty ? "Choose a meter above. The app sends its device number without Return." : model.waitingForInput ? "Waiting for input · press any key outside text fields, or click Continue. Read the prompt before using Esc or Q." : "Click the output area to send keyboard input directly. ⌘C copies selected output; text fields keep normal editing.")
-                    .font(.system(size: 10)).foregroundStyle(Palette.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.bottom, 8)
+                if model.acceptsTerminalInput {
+                    Text(model.correctionMenuReady ? "Choose Select meter, Measure patches, Save correction or Finish / Exit above." : !model.correctionInstrumentChoices.isEmpty ? "Choose a meter above. The app sends its device number without Return." : model.waitingForInput ? "Waiting for input · press any key outside text fields, or click Continue. Read the prompt before using Esc or Q." : "Click the output area to send keyboard input directly. ⌘C copies selected output; text fields keep normal editing.")
+                        .font(.system(size: 10)).foregroundStyle(Palette.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.bottom, 8)
+                }
             }
         }.background(Palette.sidebar).overlay(alignment: .top) { Rectangle().fill(Palette.line).frame(height: 1) }
     }

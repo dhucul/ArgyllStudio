@@ -200,6 +200,8 @@ struct MeasurementView: View {
                 Button("Go to ambient light") { model.page = .ambient }.buttonStyle(SmallButton())
             } else if model.reflectiveSession {
                 Button("Go to swatches") { model.page = .swatches }.buttonStyle(SmallButton())
+            } else if model.nativeWorkflowActive {
+                Button("Go to calibration") { model.page = .calibration }.buttonStyle(SmallButton())
             } else if model.measurementMode == .direct {
                 switch model.directStage {
                 case nil:
@@ -260,14 +262,14 @@ struct MeasurementView: View {
                 }
                 Text("\(model.directPatchLevel, specifier: "%.0f")%").monospacedDigit().frame(width: 42, alignment: .trailing)
             }.disabled(!model.canAdjustDirectSpotPatch)
-            if !model.reflectiveSession, !model.ambientSession, model.directStage == .tile {
+            if !model.nativeWorkflowActive, !model.reflectiveSession, !model.ambientSession, model.directStage == .tile {
                 Text("Seat the spectrometer on its matching white calibration tile and click Calibrate on tile.")
-            } else if !model.reflectiveSession, !model.ambientSession, model.directStage == .ready {
+            } else if !model.nativeWorkflowActive, !model.reflectiveSession, !model.ambientSession, model.directStage == .ready {
                 Text("Align the meter’s measuring aperture with the center crossbar. The crossbar clears before each reading.")
             }
             HStack {
                 actionButton
-                if model.directStage != nil && !model.reflectiveSession && !model.ambientSession {
+                if model.directStage != nil && !model.nativeWorkflowActive && !model.reflectiveSession && !model.ambientSession {
                     Button(model.directStage == .ready || model.directStage == .tile || model.directStage == .reviewing ? "Finish session" : "Stop session") {
                         model.finishDirectMeasurement()
                     }.buttonStyle(SmallButton())

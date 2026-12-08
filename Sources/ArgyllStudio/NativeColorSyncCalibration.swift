@@ -21,10 +21,10 @@ final class NativeColorSyncCalibration {
             return assignedTrials.contains { $0.standardizedFileURL == url.standardizedFileURL }
         }
 
-        func action(slot currentSlot: String, url: URL?, activeHash: String?) -> Action {
+        func action(slot currentSlot: String, url: URL?) -> Action {
             guard currentSlot == slot else { return .waitForPreset }
             if owns(url) { return .restore }
-            if url?.standardizedFileURL == originalURL?.standardizedFileURL, activeHash == originalHash {
+            if url?.standardizedFileURL == originalURL?.standardizedFileURL {
                 return .confirmRestored
             }
             return .discard
@@ -125,9 +125,8 @@ final class NativeColorSyncCalibration {
             }
             if recovery.owns(current.url) {
                 try await Self.restore(recovery, uuid: uuid, display: display)
-            } else if current.url == recovery.originalURL,
-                      NativeProfileAssignment.activeProfile(display) == originalProfile {
-                try await Self.confirmProfile(recovery.originalHash, table: recovery.originalTable, display: display)
+            } else if current.url?.standardizedFileURL == recovery.originalURL?.standardizedFileURL {
+                try await Self.confirmRestored(recovery, uuid: uuid, display: display)
             } else {
                 throw ArgumentError.invalid("The display profile was changed outside this session.")
             }
@@ -151,9 +150,9 @@ final class NativeColorSyncCalibration {
                 guard let display = try? NativeProfileAssignment.display(for: record.displayUUID),
                       let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else { continue }
                 let current = try assignment(for: uuid)
-                switch record.action(slot: current.slot, url: current.url, activeHash: NativeProfileAssignment.fingerprint(display: display)) {
+                switch record.action(slot: current.slot, url: current.url) {
                 case .restore: try await restore(record, uuid: uuid, display: display)
-                case .confirmRestored: try await confirmProfile(record.originalHash, table: record.originalTable, display: display)
+                case .confirmRestored: try await confirmRestored(record, uuid: uuid, display: display)
                 case .waitForPreset: continue
                 case .discard: break
                 }
@@ -257,7 +256,17 @@ final class NativeColorSyncCalibration {
 
     private static func restore(_ record: Recovery, uuid: CFUUID, display: CGDirectDisplayID) async throws {
         try setProfile(record.originalURL, slot: record.slot, uuid: uuid)
-        try await confirmProfile(record.originalHash, table: record.originalTable, display: display)
+        try await confirmRestored(record, uuid: uuid, display: display)
+    }
+
+    private static func confirmRestored(_ record: Recovery, uuid: CFUUID, display: CGDirectDisplayID) async throws {
+        func checkAssignment() throws {
+            let current = try assignment(for: uuid)
+            guard record.action(slot: current.slot, url: current.url) == .confirmRestored else {
+                throw ArgumentError.invalid("The display assignment changed while confirming restoration.")
+            }
+        }
+        try await confirmProfile(record.originalHash, table: record.originalTable, display: display, checkAssignment: checkAssignment)
     }
 
     private static func setProfile(_ url: URL?, slot: String, uuid: CFUUID) throws {
@@ -273,10 +282,13 @@ final class NativeColorSyncCalibration {
         }
     }
 
-    private static func confirmProfile(_ hash: String, table: MonitorGammaTable, display: CGDirectDisplayID) async throws {
+    private static func confirmProfile(_ hash: String, table: MonitorGammaTable, display: CGDirectDisplayID,
+                                       checkAssignment: () throws -> Void = {}) async throws {
         for _ in 0..<12 {
             if NativeProfileAssignment.fingerprint(display: display) == hash {
+                try checkAssignment()
                 try await NativeProfileAssignment.confirmColorSyncGamma(table, display: display)
+                try checkAssignment()
                 guard NativeProfileAssignment.fingerprint(display: display) == hash else {
                     throw ArgumentError.invalid("The display profile changed while confirming its gamma table.")
                 }

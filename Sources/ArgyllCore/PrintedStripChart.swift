@@ -3,6 +3,10 @@ import Foundation
 public enum PrintedStripChart {
     @discardableResult
     public static func validateLayout(at url: URL) throws -> Int {
+        try layoutIDs(at: url).count
+    }
+
+    private static func layoutIDs(at url: URL) throws -> Set<String> {
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard (1...8_388_608).contains(size) else {
             throw ArgumentError.invalid("Choose a nonempty chart layout (.ti2) up to 8 MB.")
@@ -23,20 +27,37 @@ public enum PrintedStripChart {
         }
         // printtarg pads incomplete strips with sample 0. chartread leaves
         // those positions out of the measured patch table.
-        let patchCount = stride(from: sampleIDs, to: table.samples.count, by: table.fields.count)
-            .filter { table.samples[$0] != "0" }.count
-        guard patchCount > 0 else {
+        let ids = stride(from: sampleIDs, to: table.samples.count, by: table.fields.count)
+            .map { table.samples[$0] }.filter { $0 != "0" }
+        guard !ids.isEmpty else {
             throw ArgumentError.invalid("The chart layout has no measurable patches.")
         }
-        return patchCount
+        let unique = Set(ids)
+        guard !unique.contains(""), unique.count == ids.count else {
+            throw ArgumentError.invalid("The chart layout has missing or duplicate sample IDs.")
+        }
+        return unique
     }
 
-    public static func measuredPatchCount(at url: URL) throws -> Int {
+    public static func measuredPatchCount(at url: URL, layout: URL? = nil) throws -> Int {
         let table = try readTable(at: url, signature: "CTI3", context: "Strip measurements")
         guard let count = table.metadata["NUMBER_OF_SETS"].flatMap(Int.init), count > 0,
-              ["SAMPLE_ID", "XYZ_X", "XYZ_Y", "XYZ_Z"].allSatisfy(table.fields.contains),
+              let idColumn = table.fields.firstIndex(of: "SAMPLE_ID"),
+              let x = table.fields.firstIndex(of: "XYZ_X"), let y = table.fields.firstIndex(of: "XYZ_Y"),
+              let z = table.fields.firstIndex(of: "XYZ_Z"),
               table.samples.count % table.fields.count == 0, count == table.samples.count / table.fields.count else {
             throw ArgumentError.invalid("The strip scan did not save any complete XYZ patches.")
+        }
+        let expected = try layout.map { try layoutIDs(at: $0) }
+        var seen = Set<String>()
+        for offset in stride(from: 0, to: table.samples.count, by: table.fields.count) {
+            let id = table.samples[offset + idColumn]
+            guard !id.isEmpty, id != "0", seen.insert(id).inserted, expected?.contains(id) != false else {
+                throw ArgumentError.invalid("The strip measurements contain a missing, duplicate or unexpected sample ID.")
+            }
+            guard [x, y, z].allSatisfy({ Double(table.samples[offset + $0])?.isFinite == true }) else {
+                throw ArgumentError.invalid("Strip sample \(id) has invalid XYZ measurements.")
+            }
         }
         return count
     }
@@ -47,7 +68,12 @@ public enum PrintedStripChart {
         guard let end = text.range(of: #"(?m)^END_DATA[ \t]*(?=\r?$)"#, options: .regularExpression) else {
             throw ArgumentError.invalid("\(context) has an incomplete data table.")
         }
-        return try CGATSTable(text: String(text[..<end.upperBound]), signatures: [signature], context: context)
+        let table = try CGATSTable(text: String(text[..<end.upperBound]), signatures: [signature], context: context)
+        guard table.metadata["NUMBER_OF_FIELDS"].map({ Int($0) == table.fields.count }) != false,
+              Set(table.fields).count == table.fields.count else {
+            throw ArgumentError.invalid("\(context) has an invalid data format.")
+        }
+        return table
     }
 
     public static func meterPort(in help: String) throws -> Int {

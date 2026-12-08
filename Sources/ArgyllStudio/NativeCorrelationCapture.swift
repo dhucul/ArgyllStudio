@@ -104,7 +104,7 @@ final class NativeCorrelationCapture {
         whiteVerification = readings
         let report = try writeWhiteReport()
         guard report.referenceCheck.agrees else {
-            throw ArgumentError.invalid(String(format: "The spectrometer’s chart and independent white readings disagree (Δu′v′ %.5f). Leave the display settings as they are, reseat the meter and start a fresh capture.", report.referenceCheck.chromaticityDifference))
+            throw ArgumentError.invalid("The spectrometer’s chart and independent white readings disagree (\(report.referenceCheck.differenceDescription)). Leave the display settings as they are, reseat the meter and start a fresh capture.")
         }
         return report.referenceCheck
     }
@@ -136,7 +136,7 @@ final class NativeCorrelationCapture {
         let spot = try NativeCorrelationChart.compareWhite(chart: colorimeterReadings, spot: whiteVerification, using: fit, observer: observer)
         _ = try writeWhiteReport(correctedCheck: spot)
         guard spot.agrees else {
-            throw ArgumentError.invalid(String(format: "The fitted colorimeter white differs from the independent spectrometer reading (Δu′v′ %.5f). Check meter placement and repeat the capture.", spot.chromaticityDifference))
+            throw ArgumentError.invalid("The fitted colorimeter white differs from the independent spectrometer reading (\(spot.differenceDescription)). Check meter placement and repeat the capture.")
         }
         let validation = try NativeCorrelationChart.validate(reference: referenceReadings, colorimeter: colorimeterReadings, using: fit)
         let technology = ["l": "LCD", "o": "OLED", "c": "CRT", "m": "Plasma"][settings.technology] ?? ""

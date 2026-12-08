@@ -6,8 +6,8 @@
     <key>CFBundleIdentifier</key><string>local.argyllstudio.app</string>
     <key>CFBundleExecutable</key><string>ArgyllStudio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.3.33</string>
-    <key>CFBundleVersion</key><string>39</string>
+    <key>CFBundleShortVersionString</key><string>1.3.34</string>
+    <key>CFBundleVersion</key><string>40</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>

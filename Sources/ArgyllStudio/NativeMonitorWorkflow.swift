@@ -203,7 +203,7 @@ final class NativeMonitorWorkflow {
                 if unavailable == nil { unavailable = try await checkGamma(originalGamma) }
                 if unavailable == nil {
                     try await setGamma(MonitorGammaTable.identity(count: originalGamma.count))
-                    calibrationChart = try await chart(MonitorCharacterization.chart, label: "Measure uncalibrated RGB ramps", progress: progress)
+                    calibrationChart = try await Self.chart(MonitorCharacterization.chart, label: "Measure uncalibrated RGB ramps", measure: measure, progress: progress)
                     let originalResponse = try MonitorCharacterization(readings: calibrationChart, minimumBlackLuminance: minimumBlackLuminance)
                     let candidate = try originalResponse.calibration(to: target, count: originalGamma.count)
                     try await setGamma(candidate.table)
@@ -215,7 +215,7 @@ final class NativeMonitorWorkflow {
             if let unavailable, !profile { throw ArgumentError.invalid(unavailable) }
         }
 
-        var captured = try await chart(MonitorCharacterization.chart, label: plan == nil ? "Measure current RGB ramps" : "Measure calibrated RGB ramps", progress: progress)
+        var captured = try await Self.chart(MonitorCharacterization.chart, label: plan == nil ? "Measure current RGB ramps" : "Measure calibrated RGB ramps", measure: measure, progress: progress)
         var characterization = try MonitorCharacterization(readings: captured, minimumBlackLuminance: minimumBlackLuminance)
         var table = plan?.table
         var shadow: MonitorShadowCalibration.Report?
@@ -232,11 +232,11 @@ final class NativeMonitorWorkflow {
             table = refinement.table ?? plan.table
             shadow = refinement.report
             if refinement.table != nil {
-                captured = try await chart(MonitorCharacterization.chart, label: "Measure final RGB ramps", progress: progress)
+                captured = try await Self.chart(MonitorCharacterization.chart, label: "Measure final RGB ramps", measure: measure, progress: progress)
                 characterization = try MonitorCharacterization(readings: captured, minimumBlackLuminance: minimumBlackLuminance)
             }
         }
-        let holdout = try await chart(MonitorCharacterization.holdout, label: "Measure independent verification patches", progress: progress)
+        let holdout = try await Self.chart(MonitorCharacterization.holdout, label: "Measure independent verification patches", measure: measure, progress: progress)
         try Task.checkCancellation()
         let profileData: Data?
         let predicted: [SIMD3<Double>]
@@ -354,11 +354,15 @@ final class NativeMonitorWorkflow {
         }
     }
 
-    private func chart(_ patches: [SIMD3<Double>], label: String, progress: (String, Double?) -> Void) async throws -> [MonitorPatchReading] {
+    static func chart(_ patches: [SIMD3<Double>], label: String,
+                      measure: (SIMD3<Double>) async throws -> MonitorPatchReading,
+                      progress: (String, Double?) -> Void) async throws -> [MonitorPatchReading] {
         var result: [MonitorPatchReading] = []
         for (index, point) in patches.enumerated() {
-            progress("\(label) · \(index + 1) of \(patches.count)", Double(index) / Double(patches.count))
+            let title = "\(label) · \(index + 1) of \(patches.count)"
+            progress(title, Double(index) / Double(patches.count))
             result.append(try await measure(point))
+            progress(title, Double(result.count) / Double(patches.count))
         }
         return result
     }

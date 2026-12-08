@@ -164,9 +164,14 @@ final class NativeProfileSafetyTests: XCTestCase {
         let record = NativeColorSyncCalibration.Recovery(displayUUID: "XDR", slot: "1", originalURL: original,
             originalHash: "before", originalTable: try .identity(count: 256), temporaryFolder: folder, assignedTrials: [trial])
         let decoded = try JSONDecoder().decode(NativeColorSyncCalibration.Recovery.self, from: JSONEncoder().encode(record))
-        XCTAssertEqual(decoded.action(slot: "1", url: trial, activeHash: "trial"), .restore)
-        XCTAssertEqual(decoded.action(slot: "2", url: trial, activeHash: "trial"), .waitForPreset)
-        XCTAssertEqual(decoded.action(slot: "1", url: original, activeHash: "before"), .confirmRestored)
-        XCTAssertEqual(decoded.action(slot: "1", url: URL(fileURLWithPath: "/other.icc"), activeHash: "other"), .discard)
+        XCTAssertEqual(decoded.action(slot: "1", url: trial), .restore)
+        XCTAssertEqual(decoded.action(slot: "2", url: trial), .waitForPreset)
+        // The assignment can already be original while the active profile still shows a trial.
+        XCTAssertEqual(decoded.action(slot: "1", url: original), .confirmRestored)
+        let factory = NativeColorSyncCalibration.Recovery(displayUUID: "XDR", slot: "1", originalURL: nil,
+            originalHash: "factory", originalTable: decoded.originalTable, temporaryFolder: folder, assignedTrials: [trial])
+        XCTAssertEqual(factory.action(slot: "1", url: nil), .confirmRestored)
+        XCTAssertEqual(factory.action(slot: "2", url: nil), .waitForPreset)
+        XCTAssertEqual(decoded.action(slot: "1", url: URL(fileURLWithPath: "/other.icc")), .discard)
     }
 }

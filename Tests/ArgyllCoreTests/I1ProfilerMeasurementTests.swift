@@ -83,6 +83,17 @@ final class I1ProfilerMeasurementTests: XCTestCase {
         """.write(to: layout, atomically: true, encoding: .utf8)
 
         XCTAssertEqual(try PrintedStripChart.validateLayout(at: layout), 2)
+        let result = layout.deletingPathExtension().appendingPathExtension("ti3")
+        defer { try? FileManager.default.removeItem(at: result) }
+        for id in ["2", "3"] {
+            let partial = "CTI3 BEGIN_DATA_FORMAT SAMPLE_ID XYZ_X XYZ_Y XYZ_Z END_DATA_FORMAT NUMBER_OF_SETS 1 BEGIN_DATA \(id) 1 2 3\nEND_DATA\n"
+            try partial.write(to: result, atomically: true, encoding: .utf8)
+            if id == "2" { XCTAssertEqual(try PrintedStripChart.measuredPatchCount(at: result, layout: layout), 1) }
+            else { XCTAssertThrowsError(try PrintedStripChart.measuredPatchCount(at: result, layout: layout)) }
+        }
+        let duplicate = try String(contentsOf: layout, encoding: .utf8).replacingOccurrences(of: "2 \"A3\"", with: "1 \"A3\"")
+        try duplicate.write(to: layout, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try PrintedStripChart.validateLayout(at: layout))
     }
 
     private func xml(_ objects: [String]) -> Data {

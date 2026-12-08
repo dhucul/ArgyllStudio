@@ -303,6 +303,8 @@ final class StudioModel: ObservableObject {
     private var cancelled = false
     private var commandOutput = ""
     private var spotLine = ""
+    private var awaitingSpotResult = false
+    private var missedSpotResult = false
     private var skippingSpotLine = false
     private var spotInstrument: String?
     private var whiteRecordID: UUID?
@@ -328,6 +330,19 @@ final class StudioModel: ObservableObject {
         } catch { self.error = "Could not save the readings. " + error.localizedDescription }
     }
     private var sessionFailure: String?
+    private(set) var lastDisplayRestoreFailure: UUID?
+
+    private func recordDisplayRestoreFailure(_ error: Error) {
+        guard error is NativeDisplayRestoreError else { return }
+        lastDisplayRestoreFailure = UUID()
+        sessionFailure = error.localizedDescription
+    }
+
+    func stopForQuit(since previousFailure: UUID?) async -> Bool {
+        if running { stop() }
+        while running { try? await Task.sleep(for: .milliseconds(100)) }
+        return lastDisplayRestoreFailure == previousFailure
+    }
     private var importedProfileURLs: [URL] = []
     private var pendingCorrectionURL: URL?
     private var pendingCorrectionObserver: String?
@@ -677,7 +692,7 @@ final class StudioModel: ObservableObject {
         currentTitle = "Measure three independent white readings"
         runNativeCorrelationCapture {
             let check = try await capture.verifyReferenceWhite()
-            self.appendLog(String(format: "Chart and independent reference white agree (Δu′v′ %.5f).\n", check.chromaticityDifference))
+            self.appendLog("Chart and independent reference white agree (\(check.differenceDescription)).\n")
             self.currentTitle = "Reference white verified. Remove the i1Pro3 Plus."
             self.nativeCorrelationStage = .betweenMeters
         }
@@ -720,8 +735,7 @@ final class StudioModel: ObservableObject {
             self.correlationResult = result.fit
             self.correlationWhiteCheck = result.white
             self.correlationSpotWhite = result.spot
-            self.appendLog(String(format: "Corrected colorimeter white agrees with the independent reference (Δu′v′ %.5f).\n",
-                                  result.spot.chromaticityDifference))
+            self.appendLog("Corrected colorimeter white agrees with the independent reference (\(result.spot.differenceDescription)).\n")
             self.correlationReportURL = result.validation
             self.pendingCorrectionURL = result.matrix
             await self.finishNativeCorrelationCapture()
@@ -1137,6 +1151,8 @@ final class StudioModel: ObservableObject {
             latestReading = nil
             spotLine = ""
             skippingSpotLine = false
+            awaitingSpotResult = false
+            missedSpotResult = false
             spotInstrument = nil
             whiteRecordID = nil
             whiteReadoutNotice = SpotreadReadoutPolicy(arguments: command.arguments).notice
@@ -1814,8 +1830,10 @@ final class StudioModel: ObservableObject {
             guard let self else { return }
             defer { self.directTask = nil }
             do {
+                try Task.checkCancellation()
                 try await operation()
             } catch {
+                self.recordDisplayRestoreFailure(error)
                 let message = self.cancelled && !(error is NativeDisplayRestoreError) ? nil : error.localizedDescription
                 if let message { self.appendLog("Native measurement stopped. \(message)\n") }
                 await self.endDirectMeasurement(error: message)
@@ -1883,6 +1901,7 @@ final class StudioModel: ObservableObject {
                     self.finish(success: true)
                 }
             } catch {
+                self.recordDisplayRestoreFailure(error)
                 if !self.cancelled || error is NativeDisplayRestoreError { self.error = error.localizedDescription }
                 self.finish(success: false)
             }
@@ -1925,6 +1944,7 @@ final class StudioModel: ObservableObject {
         guard !running, !detecting else { return }
         running = true
         cancelled = false
+        sessionFailure = nil
         error = nil
         notice = nil
         status = "Running"
@@ -1935,6 +1955,7 @@ final class StudioModel: ObservableObject {
                 try await operation()
                 status = cancelled ? "Stopped" : "Complete"
             } catch {
+                recordDisplayRestoreFailure(error)
                 if cancelled && !(error is NativeDisplayRestoreError) {
                     status = "Stopped"
                 } else {
@@ -1967,6 +1988,7 @@ final class StudioModel: ObservableObject {
     }
 
     func finishDirectMeasurement() {
+        guard directStage != nil, !nativeWorkflowActive else { return }
         guard directStage == .ready || directStage == .tile || directStage == .reviewing else { stop(); return }
         directStage = .stopping
         Task { await endDirectMeasurement() }
@@ -2158,11 +2180,17 @@ final class StudioModel: ObservableObject {
                     if let failure = CommandResults.failure(for: command, output: self.commandOutput) {
                         self.queue = []; self.finish(success: false); self.error = failure; return
                     }
+                    if self.whiteSession, self.activeMeasurementMode == .spot, self.whiteReadoutNotice == nil,
+                       self.awaitingSpotResult || self.missedSpotResult {
+                        self.failSession("Spotread announced a result without valid absolute Yxy values. See the session log.")
+                        self.finish(success: false)
+                        return
+                    }
                     if command.tool == .dispwin, command.arguments.contains("-V") {
                         self.notice = "Verification passed: the selected calibration curves match this display."
                     }
                     if self.whiteSession, self.activeMeasurementMode != .spot {
-                        guard var reading = WhiteReading(reportOutput: self.commandOutput, method: self.activeMeasurementMode.rawValue) else {
+                        guard var reading = WhiteReading(reportOutput: self.commandOutput, method: self.activeMeasurementMode.rawValue, observer: self.activeObserver) else {
                             self.queue = []; self.finish(success: false)
                             self.error = "Argyll did not return a complete monitor report with white level and chromaticity. See the session output for details."
                             return
@@ -2209,7 +2237,7 @@ final class StudioModel: ObservableObject {
                                 throw ArgumentError.invalid("The original meter disconnected before the strip scan completed.")
                             }
                             let url = directory.appendingPathComponent("strip.ti3")
-                            let measured = try PrintedStripChart.measuredPatchCount(at: url)
+                            let measured = try PrintedStripChart.measuredPatchCount(at: url, layout: directory.appendingPathComponent("strip.ti2"))
                             guard measured <= expected else { throw ArgumentError.invalid("The result has more patches than the chart layout.") }
                             self.printedStripResult = PrintedStripResult(url: url, measured: measured, total: expected,
                                                                         condition: condition, meterSerial: stripMeter.serial)
@@ -2288,6 +2316,10 @@ final class StudioModel: ObservableObject {
                 spotLine += piece
                 // A spotread record is a short text line. Retain the full raw output in the session log.
                 if spotLine.utf8.count > 65_536 {
+                    if awaitingSpotResult || spotLine.localizedCaseInsensitiveContains("Result is") {
+                        missedSpotResult = true
+                        awaitingSpotResult = false
+                    }
                     spotLine = ""
                     skippingSpotLine = true
                     whiteRecordID = nil
@@ -2310,8 +2342,13 @@ final class StudioModel: ObservableObject {
         if let instrument = TextMatch.first(#"(?:Instrument Type|Product Name):[ \t]*([^\r\n]+)"#, in: line) {
             spotInstrument = instrument.trimmingCharacters(in: .whitespaces)
         }
-        if line.localizedCaseInsensitiveContains("Result is") { whiteRecordID = nil }
-        if var reading = WhiteReading(output: line) {
+        if line.localizedCaseInsensitiveContains("Result is") {
+            if awaitingSpotResult { missedSpotResult = true }
+            awaitingSpotResult = true
+            whiteRecordID = nil
+        }
+        if var reading = WhiteReading(output: line, observer: activeObserver) {
+            awaitingSpotResult = false
             reading.method = DisplayMeasurementMode.spot.rawValue
             recordMeasurementSettings(on: &reading)
             appendReading(reading)
@@ -2409,6 +2446,7 @@ final class StudioModel: ObservableObject {
     }
 
     private func finish(success: Bool) {
+        patchProgress = nil
         defer { pendingCorrectionObserver = nil }
         clearCorrectionAlignment()
         correctionDisplayID = nil
@@ -2482,8 +2520,12 @@ final class StudioModel: ObservableObject {
         runner.cancel(); patchRunner.cancel()
     }
 
+    var acceptsTerminalInput: Bool {
+        running && runner.isRunning && !cancelled && sessionFailure == nil
+    }
+
     func send(_ value: String, completion: @escaping () -> Void = {}) {
-        guard !value.isEmpty, !cancelled, sessionFailure == nil, correctionAlignmentRelease == nil else { return }
+        guard !value.isEmpty, acceptsTerminalInput, correctionAlignmentRelease == nil else { return }
         if correctionSession, correctionMenuReady {
             // Send line/Return appends line endings; preserve the terminal bytes
             // while tracking the same single menu action as the named buttons.
@@ -2496,10 +2538,11 @@ final class StudioModel: ObservableObject {
             }
         }
         let session = sessionLogURL
+        let commandStage = stageIndex
         let delivered: (Bool) -> Void = { [weak self] success in
-            guard let self, self.sessionLogURL == session else { return }
+            guard let self, self.sessionLogURL == session, self.stageIndex == commandStage else { return }
             if success { completion() }
-            else if !self.cancelled { self.failSession("The terminal could not accept the input.") }
+            else if self.acceptsTerminalInput { self.failSession("The terminal could not accept the input.") }
         }
         correctionOutputSinceInput = ""
         if let patch = correctionAlignmentPatch {
@@ -2510,7 +2553,7 @@ final class StudioModel: ObservableObject {
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
                 guard let self else { return }
                 self.correctionAlignmentRelease = nil
-                guard !self.cancelled, self.sessionFailure == nil else { return }
+                guard self.acceptsTerminalInput, self.sessionLogURL == session, self.stageIndex == commandStage else { return }
                 self.runner.send(value, completion: delivered)
             }
         } else {

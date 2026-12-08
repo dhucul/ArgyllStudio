@@ -81,14 +81,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model, model.running else { return .terminateNow }
+        let previousFailure = model.lastDisplayRestoreFailure
         let alert = NSAlert(); alert.messageText = "Stop the active measurement session?"
         alert.informativeText = "Quitting will stop the session and any remaining profiling steps."
         alert.addButton(withTitle: "Keep working"); alert.addButton(withTitle: "Stop and quit")
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
-        model.stop()
         Task {
-            while model.running { try? await Task.sleep(for: .milliseconds(100)) }
-            NSApp.reply(toApplicationShouldTerminate: true)
+            let restored = await model.stopForQuit(since: previousFailure)
+            sender.reply(toApplicationShouldTerminate: restored)
+            if !restored, !sender.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) {
+                let alert = NSAlert()
+                alert.messageText = "Display restoration needs attention"
+                alert.informativeText = model.error ?? "The previous display calibration could not be confirmed."
+                sender.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
         }
         return .terminateLater
     }

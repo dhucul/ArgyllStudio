@@ -32,7 +32,7 @@ public struct MonitorMeasurements {
     }
 
     public init(text: String) throws {
-        let table = try CGATSTable(text: text, signatures: ["CTI3"], context: "Monitor measurements")
+        let table = try CGATSTable(text: text, signatures: ["CTI3"], context: "Monitor measurements", allowsCalibration: true)
         let fields = table.fields.count
         let columns = ["RGB_R", "RGB_G", "RGB_B", "XYZ_X", "XYZ_Y", "XYZ_Z"].compactMap { table.fields.firstIndex(of: $0) }
         guard table.metadata["DEVICE_CLASS"] == "DISPLAY", table.metadata["COLOR_REP"] == "RGB_XYZ",
