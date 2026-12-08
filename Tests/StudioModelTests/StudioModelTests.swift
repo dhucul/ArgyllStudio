@@ -1,6 +1,6 @@
 import XCTest
 import Foundation
-import ArgyllCore
+@testable import ArgyllCore
 @testable import ArgyllStudio
 
 final class StudioModelTests: XCTestCase {
@@ -462,6 +462,55 @@ final class StudioModelTests: XCTestCase {
         fixture.model.startCorrection()
         try await waitUntil { !fixture.model.running }
         XCTAssertTrue(fixture.model.error?.contains("CIE 1931") == true)
+    }
+
+    @MainActor
+    func testI1ProfilerChartImportRequiresClearingArgyllFlags() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        let mode = NativeCorrelationReferenceColorimetry.i1ProfilerModel
+        let measured = try NativeCorrelationChart.patches.map { rgb in
+            var spectrum = Array(repeating: 0.0, count: NativeSpectralGrid.standard.sampleCount)
+            spectrum[23] = 10 * rgb.x
+            spectrum[15] = 10 * rgb.y
+            spectrum[7] = 10 * rgb.z
+            return try CIE1931.reading(spectrum: spectrum)
+        }
+        let modeled = try measured.map(mode.referenceReading)
+        let raw = measured.map {
+            NativeMeterReading(x: $0.x, y: $0.y, z: $0.z, spectrum: [], minimumChromaticityLuminance: 0)
+        }
+        let referenceURL = fixture.root.appendingPathComponent("reference.ti3")
+        let targetURL = fixture.root.appendingPathComponent("target.ti3")
+        let reference = try NativeCorrelationChart.ti3(
+            readings: modeled, meter: "X-Rite i1Pro3 Plus", serial: nil, display: "Fixture",
+            displayUUID: "display", presetID: "preset", spectral: true, referenceColorimetry: mode)
+        let target = try NativeCorrelationChart.ti3(
+            readings: raw, meter: "i1Display Pro", serial: "123", display: "Fixture",
+            displayUUID: "display", presetID: "preset", spectral: false)
+        try reference.write(to: referenceURL, atomically: true, encoding: .utf8)
+        try target.write(to: targetURL, atomically: true, encoding: .utf8)
+        model.settings.observer = CIEObserver.cie2015Two.rawValue
+        model.correctionSettings.kind = .ccmx
+        model.correctionSettings.source = .files
+        model.correctionSettings.extra = "-D 1"
+        model.correctionSettings.referenceFile = referenceURL.path
+        model.correctionSettings.colorimeterFile = targetURL.path
+
+        XCTAssertTrue(model.usesNativeCorrelation)
+        XCTAssertTrue(model.hasAdditionalCorrectionFlags)
+        XCTAssertFalse(model.canStartCorrection)
+        XCTAssertTrue(model.correctionPreviewError?.contains("Clear Additional ccxxmake flags") == true)
+        model.startCorrection()
+        XCTAssertNil(model.currentDirectory)
+        XCTAssertEqual(model.correctionSettings.extra, "-D 1")
+
+        model.correctionSettings.extra = ""
+        XCTAssertTrue(model.canStartCorrection)
+        model.startCorrection()
+        try await waitUntil { !model.running }
+        XCTAssertEqual(model.status, "Complete")
+        XCTAssertEqual(model.correctionDocument?.referenceColorimetry, mode)
     }
 
     @MainActor

@@ -155,6 +155,112 @@ final class MonitorCorrelationTests: XCTestCase {
         XCTAssertThrowsError(try NativeCorrelationChart.validate(reference: [], colorimeter: colorimeterReadings, using: fit))
     }
 
+    func testI1ProfilerReferenceFitsComparisonXYZAndUsesMeasuredLuminanceForRange() throws {
+        let mode = NativeCorrelationReferenceColorimetry.i1ProfilerModel
+        let points = NativeCorrelationChart.patches
+        let red = (615.0, 10.0, 0.0357417396848954)
+        let green = (535.0, 14.0, 0.03412338834015947)
+        let blue = (450.0, 7.0, 0.05093060772379587)
+        func spectrum(_ rgb: SIMD3<Double>) -> [Double] {
+            (0..<36).map { band in
+                let wavelength = Double(380 + band * 10)
+                func peak(_ channel: (center: Double, width: Double, power: Double)) -> Double {
+                    let offset = (wavelength - channel.center) / channel.width
+                    return channel.power * exp(-0.5 * offset * offset)
+                }
+                return rgb.x * peak(red) + rgb.y * peak(green) + rgb.z * peak(blue)
+            }
+        }
+        let measured = try points.map { rgb in
+            let levels: SIMD3<Double>
+            switch rgb {
+            case SIMD3(repeating: 0.04): levels = SIMD3(repeating: -0.001)
+            case SIMD3(repeating: 0.06): levels = SIMD3(repeating: 0.205)
+            default: levels = rgb * 100
+            }
+            return try CIE1931.reading(spectrum: spectrum(levels))
+        }
+        let modeled = try measured.map(mode.referenceReading)
+        let expected = try XCTUnwrap(WhiteReading(native: measured[0], instrument: "i1Pro 3 Plus").i1ProfilerComparison)
+        XCTAssertEqual(modeled[0].xyz, expected.modeledXYZ)
+        XCTAssertEqual(modeled[0].photometricY, measured[0].y)
+        let signed = try XCTUnwrap(points.firstIndex(of: SIMD3(repeating: 0.04)))
+        let dim = try XCTUnwrap(points.firstIndex(of: SIMD3(repeating: 0.06)))
+        XCTAssertLessThan(modeled[signed].y, 0)
+        XCTAssertLessThan(modeled[dim].y, 0.2)
+        XCTAssertGreaterThan(measured[dim].y, 0.2)
+        let fine = try CIE1931.reading(spectrum: Array(repeating: 1, count: 106), grid: .fine)
+        XCTAssertThrowsError(try mode.referenceReading(fine))
+
+        let raw = measured.map {
+            NativeMeterReading(x: $0.x / 1.03, y: $0.y / 0.97, z: $0.z / 1.02, spectrum: [],
+                               minimumChromaticityLuminance: 0)
+        }
+        func chart(_ readings: [NativeMeterReading], spectral: Bool,
+                   mode: NativeCorrelationReferenceColorimetry = .directUSB) throws -> String {
+            try NativeCorrelationChart.ti3(readings: readings, meter: spectral ? "X-Rite i1Pro3 Plus" : "i1Display Pro",
+                                           serial: nil, display: "Fixture", displayUUID: "display", presetID: "preset",
+                                           spectral: spectral, referenceColorimetry: mode)
+        }
+        let referenceText = try chart(modeled, spectral: true, mode: mode)
+        let reference = try MonitorMeasurements(text: referenceText)
+        let target = try MonitorMeasurements(text: chart(raw, spectral: false))
+        let fit = try MonitorCorrelation(reference: reference, colorimeter: target)
+        let ordinary = try MonitorMeasurements(text: chart(measured, spectral: true))
+        let directFit = try MonitorCorrelation(reference: ordinary, colorimeter: target)
+        XCTAssertNotEqual(directFit.matrix, fit.matrix)
+        XCTAssertEqual(fit.fitPatchCount, directFit.fitPatchCount)
+        XCTAssertEqual(fit.validationCount, directFit.validationCount)
+        let dimPatch = try XCTUnwrap(fit.validation.first { $0.rgb.x == 6 })
+        XCTAssertFalse(dimPatch.isBelowReferenceRange)
+        XCTAssertEqual(dimPatch.referencePhotometricY, modeled[dim].y, accuracy: 1e-9)
+        XCTAssertTrue(fit.validationCSV.contains("i1Profiler model Y"))
+        let badGrid = referenceText.replacingOccurrences(of: "REFERENCE_SPECTRAL_GRID \"standard\"", with: "REFERENCE_SPECTRAL_GRID \"fine\"")
+        XCTAssertThrowsError(try MonitorMeasurements(text: badGrid))
+
+        let brightSpectrum = measured[0].spectrum.map { $0 * 5_100 / measured[0].y }
+        let bright = try CIE1931.reading(spectrum: brightSpectrum)
+        XCTAssertThrowsError(try mode.referenceReading(bright)) {
+            XCTAssertTrue($0.localizedDescription.contains("5,000 cd/m²"))
+        }
+        XCTAssertEqual(try NativeCorrelationReferenceColorimetry.directUSB.referenceReading(bright).xyz, bright.xyz)
+        let modeledBright = try XCTUnwrap(I1ProfilerColorimetry.emissiveXYZ(spectrum: brightSpectrum))
+        var imported = modeled
+        imported[0] = NativeMeterReading(x: modeledBright.x, y: modeledBright.y, z: modeledBright.z, spectrum: brightSpectrum,
+                                        spectralGrid: .standard, minimumChromaticityLuminance: 0.2, referencePhotometricY: bright.y)
+        let brightReference = try MonitorMeasurements(text: chart(imported, spectral: true, mode: mode))
+        XCTAssertThrowsError(try MonitorCorrelation(reference: brightReference, colorimeter: target)) {
+            XCTAssertTrue($0.localizedDescription.contains("5,000 cd/m²"))
+        }
+
+        let document = try CorrectionDocument(text: fit.ccmx(name: "Modeled white", display: "Fixture", technology: "LCD",
+                                                             refresh: "n", reference: reference, colorimeter: target))
+        XCTAssertEqual(document.referenceColorimetry, mode)
+        XCTAssertEqual(document.referenceSpectralGrid, .standard)
+        XCTAssertNil(document.referenceSlitFunctionID)
+        let corrected = try document.correctedReading(raw[0])
+        XCTAssertEqual(corrected.x, expected.modeledXYZ.x, accuracy: 1e-9)
+        XCTAssertEqual(corrected.y, expected.modeledXYZ.y, accuracy: 1e-9)
+        XCTAssertEqual(corrected.z, expected.modeledXYZ.z, accuracy: 1e-9)
+        let spot = Array(repeating: modeled[0], count: 3)
+        let white = try NativeCorrelationChart.compareWhite(chart: raw, spot: spot, using: fit)
+        XCTAssertTrue(white.agrees)
+        XCTAssertEqual(try XCTUnwrap(white.spotCCT), try XCTUnwrap(expected.modeledCCT), accuracy: 1e-8)
+        XCTAssertTrue(try NativeCorrelationChart.validate(reference: modeled, colorimeter: raw, using: fit)
+            .csv.contains("i1Profiler model Y"))
+    }
+
+    func testI1ProfilerReferencePreferenceIsOptionalForExistingSettings() throws {
+        var settings = CorrectionSettings()
+        let original = try JSONEncoder().encode(settings)
+        XCTAssertEqual(try JSONDecoder().decode(CorrectionSettings.self, from: original).referenceColorimetry, .directUSB)
+        settings.referenceColorimetry = .i1ProfilerModel
+        let optIn = try JSONEncoder().encode(settings)
+        XCTAssertEqual(try JSONDecoder().decode(CorrectionSettings.self, from: optIn).referenceColorimetry, .i1ProfilerModel)
+        settings.referenceColorimetry = .directUSB
+        XCTAssertEqual(try JSONDecoder().decode(CorrectionSettings.self, from: JSONEncoder().encode(settings)).referenceColorimetry, .directUSB)
+    }
+
     func testFineReferenceChartFitsAndExportsItsMeasuredXYZ() throws {
         let points = NativeCorrelationChart.patches
         let grid = NativeSpectralGrid.fine

@@ -1,5 +1,40 @@
 import Foundation
 
+public enum NativeCorrelationReferenceColorimetry: String, CaseIterable, Codable, Hashable, Sendable {
+    case directUSB = "Direct USB"
+    case i1ProfilerModel = "i1Profiler model"
+
+    static let keyword = "ARGYLLSTUDIO_REFERENCE_COLORIMETRY"
+
+    public func referenceReading(_ reading: NativeMeterReading) throws -> NativeMeterReading {
+        guard self == .i1ProfilerModel else { return reading }
+        guard reading.spectralGrid == .standard, reading.slitFunctionID == nil,
+              reading.observer?.isStandard != false, reading.photometricY.isFinite else {
+            throw ArgumentError.invalid("The i1Profiler model needs an uncorrected Standard · 10 nm i1Pro 3 Plus spectrum in CIE 1931 2°.")
+        }
+        try Self.validateUpperLuminanceLimit(reading.photometricY)
+        guard let xyz = I1ProfilerColorimetry.integratedEmissiveXYZ(spectrum: reading.spectrum) else {
+            throw ArgumentError.invalid("The i1Profiler reference spectrum is incomplete or contains invalid values.")
+        }
+        return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: reading.spectrum, spectralGrid: .standard,
+                                  minimumChromaticityLuminance: reading.minimumChromaticityLuminance,
+                                  referencePhotometricY: reading.photometricY)
+    }
+
+    static func validateUpperLuminanceLimit(_ measuredY: Double) throws {
+        guard measuredY <= NativeI1Pro3Plus.displayLuminanceRange.upperBound else {
+            throw ArgumentError.invalid("An i1Profiler reference reading exceeds the i1Pro 3 Plus’s 5,000 cd/m² limit. Lower the display luminance and measure again.")
+        }
+    }
+
+    static func supportsModel(_ metadata: [String: String]) -> Bool {
+        metadata[NativeCorrelationChart.referenceGridKeyword] == NativeSpectralGrid.standard.rawValue
+            && metadata[SlitFunction.keyword] == nil
+            && metadata["OBSERVER"].map(CorrectionDocument.isStandardObserver) == true
+            && CorrectionDocument.declaredObservers(in: metadata).allSatisfy(CorrectionDocument.isStandardObserver)
+    }
+}
+
 public enum NativeCorrelationChart {
     static let referenceGridKeyword = "REFERENCE_SPECTRAL_GRID"
 
@@ -43,7 +78,8 @@ public enum NativeCorrelationChart {
     }
 
     public static func compareWhite(chart readings: [NativeMeterReading], spot: [NativeMeterReading],
-                                    using fit: MonitorCorrelation? = nil, observer: NativeObserver = .standard) throws -> WhiteComparison {
+                                    using fit: MonitorCorrelation? = nil, observer: NativeObserver = .standard,
+                                    referenceColorimetry: NativeCorrelationReferenceColorimetry = .directUSB) throws -> WhiteComparison {
         guard readings.count == chart.count, spot.count >= 3 else {
             throw ArgumentError.invalid("Finish the chart and three independent white readings before comparing them.")
         }
@@ -63,8 +99,11 @@ public enum NativeCorrelationChart {
             throw ArgumentError.invalid("Could not compare the chart with the independent white readings.")
         }
         func cct(_ xyz: SIMD3<Double>) -> Double? {
-            let total = xyz.x + xyz.y + xyz.z
-            return observer.temperature(for: SIMD2(xyz.x / total, xyz.y / total))
+            guard let xy = Chromaticity.xy(xyz) else { return nil }
+            if (fit?.referenceColorimetry ?? referenceColorimetry) == .i1ProfilerModel {
+                return I1ProfilerColorimetry.correlatedColorTemperature(xy: xy)
+            }
+            return observer.temperature(for: xy)
         }
         return WhiteComparison(chartCCT: cct(chartXYZ), spotCCT: cct(spotXYZ), chromaticityDifference: difference)
     }
@@ -76,10 +115,17 @@ public enum NativeCorrelationChart {
     }
 
     public static func ti3(readings: [NativeMeterReading], meter: String, serial: String?, display: String,
-                           displayUUID: String, presetID: String, spectral: Bool) throws -> String {
+                           displayUUID: String, presetID: String, spectral: Bool,
+                           referenceColorimetry: NativeCorrelationReferenceColorimetry = .directUSB) throws -> String {
         let grid = spectral ? readings.first?.spectralGrid : nil
         let slitFunctionID = readings.first?.slitFunctionID
         let observer = readings.first?.observer ?? NativeObserver.standard.identity
+        let modeled = referenceColorimetry == .i1ProfilerModel
+        guard !modeled || (grid == .standard && observer.isStandard && slitFunctionID == nil
+                            && readings.allSatisfy({ $0.referencePhotometricY != nil })) else {
+            throw ArgumentError.invalid("An i1Profiler reference chart needs modeled XYZ and the measured luminance from its 10 nm spectra.")
+        }
+        let recordsPhotometricY = !observer.isStandard || modeled
         guard readings.count == chart.count, !spectral || grid != nil,
               slitFunctionID.map({ grid == .fine && SlitFunction.isIdentifier($0) }) ?? true,
               readings.allSatisfy({ reading in
@@ -111,7 +157,14 @@ public enum NativeCorrelationChart {
         if let serial { lines += ["KEYWORD \"TARGET_INSTRUMENT_SERIAL\"", "TARGET_INSTRUMENT_SERIAL \"\(value(serial))\""] }
         if !observer.isStandard {
             let key = NativeObserver.hashKeyword
-            lines += ["KEYWORD \"\(key)\"", "\(key) \"\(observer.sha256)\"", "KEYWORD \"PHOTOMETRIC_Y\""]
+            lines += ["KEYWORD \"\(key)\"", "\(key) \"\(observer.sha256)\""]
+        }
+        if modeled {
+            let key = NativeCorrelationReferenceColorimetry.keyword
+            lines += ["KEYWORD \"\(key)\"", "\(key) \"\(referenceColorimetry.rawValue)\""]
+        }
+        if recordsPhotometricY {
+            lines.append("KEYWORD \"PHOTOMETRIC_Y\"")
             fields.append("PHOTOMETRIC_Y")
         }
         if let slitFunctionID {
@@ -135,7 +188,7 @@ public enum NativeCorrelationChart {
             let rgb = (0..<3).map { patch.rgb[$0] * 100 }
             let values = (rgb + [reading.x, reading.y, reading.z]).map { String($0) }
             var row = [String(index + 1)] + values + [patch.role.rawValue]
-            if !observer.isStandard { row.append(String(reading.photometricY)) }
+            if recordsPhotometricY { row.append(String(reading.photometricY)) }
             if slitFunctionID != nil { row.append(reading.slitCorrectionApplied.map { $0 ? "YES" : "NO" } ?? "UNKNOWN") }
             row += reading.spectrum.map { String($0) }
             lines.append(row.joined(separator: " "))
@@ -148,7 +201,7 @@ public enum NativeCorrelationChart {
         guard reference.count == chart.count, colorimeter.count == chart.count else {
             throw ArgumentError.invalid("Both meters must finish the same native chart before validating the matrix.")
         }
-        let header = "R %,G %,B %,Reference Y (cd/m²),Raw Y (cd/m²),Corrected Y (cd/m²)," + fit.chromaticityCSVHeaders
+        let header = "R %,G %,B %,\(fit.referenceYCSVHeader),Raw Y (cd/m²),Corrected Y (cd/m²)," + fit.chromaticityCSVHeaders
         var lines = [header]
         var whiteErrors: [SIMD2<Double>] = []
         for (index, patch) in chart.enumerated() where patch.role != .fit {
@@ -163,7 +216,8 @@ public enum NativeCorrelationChart {
                 whiteErrors.append(SIMD2(rawError, correctedError))
             }
             let correctedY = fit.correctedPhotometricY(raw, correctedY: corrected.y)
-            let values = (0..<3).map { patch.rgb[$0] * 100 } + [r.photometricY, raw.y, correctedY]
+            let referenceY = fit.referenceColorimetry == .i1ProfilerModel ? ref.y : r.photometricY
+            let values = (0..<3).map { patch.rgb[$0] * 100 } + [referenceY, raw.y, correctedY]
             lines.append((values.map { String($0) } + [rawError, correctedError].map { $0.map { String($0) } ?? "" })
                 .joined(separator: ","))
         }

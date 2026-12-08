@@ -37,6 +37,11 @@ public struct CorrectionSettings: Codable {
     public var referenceFile = ""
     public var colorimeterFile = ""
     public var extra = ""
+    private var modeledReferenceColorimetry: NativeCorrelationReferenceColorimetry?
+    public var referenceColorimetry: NativeCorrelationReferenceColorimetry {
+        get { modeledReferenceColorimetry ?? .directUSB }
+        set { modeledReferenceColorimetry = newValue == .directUSB ? nil : newValue }
+    }
     public init() {}
 
     public func outputName() throws -> String {
@@ -158,6 +163,9 @@ public struct CorrectionDocument {
     public var referenceSpectralGrid: NativeSpectralGrid? {
         metadata[NativeCorrelationChart.referenceGridKeyword].flatMap(NativeSpectralGrid.init(rawValue:))
     }
+    public var referenceColorimetry: NativeCorrelationReferenceColorimetry? {
+        metadata[NativeCorrelationReferenceColorimetry.keyword].flatMap(NativeCorrelationReferenceColorimetry.init(rawValue:))
+    }
     public var referenceSlitFunctionID: String? { metadata[SlitFunction.keyword] }
     public var referencePatchProtocolID: String? { metadata[NativePatchProtocol.chartKeyword] }
     public var referenceObserverSHA256: String? { metadata[NativeObserver.hashKeyword] }
@@ -252,6 +260,13 @@ public struct CorrectionDocument {
             throw ArgumentError.invalid("Correction file fields or sample counts are inconsistent.")
         }
         let kind = CorrectionKind(rawValue: table.signature)!
+        if let colorimetry = table.metadata[NativeCorrelationReferenceColorimetry.keyword] {
+            guard kind == .ccmx, colorimetry == NativeCorrelationReferenceColorimetry.i1ProfilerModel.rawValue,
+                  NativeCorrelationReferenceColorimetry.supportsModel(table.metadata),
+                  table.metadata[Self.photometricYKeyword] == nil else {
+                throw ArgumentError.invalid("The CCMX has incompatible i1Profiler reference metadata.")
+            }
+        }
         var matrix: [[Double]]?, photometricYRow: SIMD3<Double>?, bands: Int?, range: String?
         func numbers(at indices: [Int], row: Int) throws -> [Double] {
             try indices.map { column in

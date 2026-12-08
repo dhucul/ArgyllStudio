@@ -32,6 +32,7 @@ final class NativeCorrelationCapture {
         let readings: [NativeMeterReading]
         let referenceCheck: NativeCorrelationChart.WhiteComparison
         let correctedCheck: NativeCorrelationChart.WhiteComparison?
+        let referenceColorimetry: NativeCorrelationReferenceColorimetry?
     }
 
     init(screen: NSScreen, directory: URL, colorimeterName: String, settings: CorrectionSettings,
@@ -109,7 +110,8 @@ final class NativeCorrelationCapture {
     }
 
     private func readReference() async throws -> NativeMeterReading {
-        try await reference.measure(grid: referenceGrid, slitFunction: slitFunction, observer: observer)
+        let reading = try await reference.measure(grid: referenceGrid, slitFunction: slitFunction, observer: observer)
+        return try settings.referenceColorimetry.referenceReading(reading)
     }
 
     func measureColorimeter(progress: (Int, Int) -> Void) async throws {
@@ -149,8 +151,11 @@ final class NativeCorrelationCapture {
     }
 
     private func writeWhiteReport(correctedCheck: NativeCorrelationChart.WhiteComparison? = nil) throws -> WhiteReport {
-        let referenceCheck = try NativeCorrelationChart.compareWhite(chart: referenceReadings, spot: whiteVerification, observer: observer)
-        let report = WhiteReport(readings: whiteVerification, referenceCheck: referenceCheck, correctedCheck: correctedCheck)
+        let mode = settings.referenceColorimetry
+        let referenceCheck = try NativeCorrelationChart.compareWhite(chart: referenceReadings, spot: whiteVerification,
+                                                                     observer: observer, referenceColorimetry: mode)
+        let report = WhiteReport(readings: whiteVerification, referenceCheck: referenceCheck, correctedCheck: correctedCheck,
+                                 referenceColorimetry: mode == .directUSB ? nil : mode)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(report).write(to: directory.appendingPathComponent("reference-white-check.json"), options: .atomic)
@@ -194,7 +199,8 @@ final class NativeCorrelationCapture {
 
     private func writeChart(_ readings: [NativeMeterReading], meter: String, serial: String?, spectral: Bool, name: String) throws {
         let text = try NativeCorrelationChart.ti3(readings: readings, meter: meter, serial: serial, display: displayName,
-                                                  displayUUID: setup.display, presetID: setup.preset, spectral: spectral)
+                                                  displayUUID: setup.display, presetID: setup.preset, spectral: spectral,
+                                                  referenceColorimetry: spectral ? settings.referenceColorimetry : .directUSB)
         try text.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
     }
 }

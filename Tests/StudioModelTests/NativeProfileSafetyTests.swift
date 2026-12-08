@@ -1,6 +1,6 @@
-import ArgyllCore
 import Foundation
 import XCTest
+@testable import ArgyllCore
 @testable import ArgyllStudio
 
 final class NativeProfileSafetyTests: XCTestCase {
@@ -37,6 +37,7 @@ final class NativeProfileSafetyTests: XCTestCase {
         XCTAssertNil(legacy.verificationSlitFunctionID)
         XCTAssertFalse(legacy.canVerifyWithCurrentPatchProtocol)
         XCTAssertEqual(legacy.verificationSpectralGrid, .standard)
+        XCTAssertEqual(legacy.verificationMinimumY, 0.2)
         report.spectralGrid = .fine
         let fine = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(report))
         XCTAssertEqual(fine.verificationSpectralGrid, .fine)
@@ -68,8 +69,14 @@ final class NativeProfileSafetyTests: XCTestCase {
         corrected.correctionReferenceSpectralGrid = ccmx.referenceSpectralGrid
         let saved = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(corrected))
         XCTAssertNil(saved.spectralGrid)
+        XCTAssertNil(saved.correctionReferenceColorimetry)
         XCTAssertEqual(saved.correctionReferenceSpectralGrid, .fine)
         XCTAssertEqual(saved.verificationSpectralGrid, .fine)
+        corrected.correctionReferenceSpectralGrid = .standard
+        corrected.correctionReferenceColorimetry = .i1ProfilerModel
+        let modeled = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(corrected))
+        XCTAssertEqual(modeled.correctionReferenceColorimetry, .i1ProfilerModel)
+        XCTAssertEqual(modeled.verificationSpectralGrid, .standard)
         report.verificationSlitFunctionID = "v1:" + String(repeating: "b", count: 64)
         report.patchProtocolID = NativePatchProtocol.identifier
         let withSlit = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(report))
@@ -77,6 +84,37 @@ final class NativeProfileSafetyTests: XCTestCase {
         XCTAssertTrue(withSlit.canVerifyWithCurrentPatchProtocol)
         report.patchProtocolID = "LEGACY_DESKTOP"
         XCTAssertFalse(report.canVerifyWithCurrentPatchProtocol)
+    }
+
+    @MainActor
+    func testOpticalVerificationAcceptsAnInRangeShadowWithLowerModeledY() async throws {
+        let mode = NativeCorrelationReferenceColorimetry.i1ProfilerModel
+        let spectrum = Array(repeating: 1.0, count: NativeSpectralGrid.standard.sampleCount)
+        let measuredWhite = try CIE1931.reading(spectrum: spectrum)
+        let measuredShadow = try CIE1931.reading(spectrum: spectrum.map { $0 * 0.205 / measuredWhite.y })
+        let white = try mode.referenceReading(measuredWhite).xyz
+        let shadow = try mode.referenceReading(measuredShadow)
+        XCTAssertGreaterThan(shadow.photometricY, 0.2)
+        XCTAssertLessThan(shadow.y, 0.2)
+        let session = NativeMonitorReport(displayName: "Fixture", displayUUID: "uuid", startingProfileHash: nil,
+                                          meter: "i1Display Pro", correction: "Fixture.ccmx", requested: nil,
+                                          calibrationUnavailable: nil, calibrated: true, targetsMet: nil, targetY: nil,
+                                          white: white, black: .zero, whiteError: nil, maximumToneError: nil,
+                                          maximumProfileYError: 0, meanProfileChromaticityError: nil,
+                                          calibrationChart: [], profileChart: [], holdout: [], shadow: nil,
+                                          correctionReferenceColorimetry: mode)
+        let base = try MonitorGammaTable.identity(count: 256)
+        func read(_ rgb: SIMD3<Double>) async throws -> SIMD3<Double> {
+            rgb.x == 1 ? white : shadow.xyz
+        }
+        let trial = try await MonitorShadowCalibration.refine(
+            base: base, targetY: shadow.y, minimumY: session.verificationMinimumY, phase: .installedD65,
+            d65White: white, read: read, apply: { _ in }, progress: { _ in })
+        XCTAssertEqual(trial.report.outcome, .alreadyNeutral)
+        let check = try await MonitorShadowCalibration.verifyInstalledD65(
+            trial.report, targetY: shadow.y, minimumY: session.verificationMinimumY,
+            expectedWhiteY: white.y, d65White: white, read: read)
+        XCTAssertTrue(check.passed)
     }
 
     func testSlitProfileLookupUsesExactArchivedBytes() throws {

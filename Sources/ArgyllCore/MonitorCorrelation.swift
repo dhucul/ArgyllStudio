@@ -9,6 +9,7 @@ public struct MonitorMeasurements {
 
     public let instrument: String
     let metadata: [String: String]
+    public let referenceColorimetry: NativeCorrelationReferenceColorimetry
     public var nativeReferenceObserverID: String? {
         guard let id = metadata["OBSERVER"], let hash = metadata[NativeObserver.hashKeyword],
               [CIEObserver.cie2015Two.rawValue, CIEObserver.cie2015Ten.rawValue,
@@ -61,6 +62,18 @@ public struct MonitorMeasurements {
         let spectralColumns = grid.map { grid in
             NativeCorrelationChart.spectralFields(for: grid).compactMap { table.fields.firstIndex(of: $0) }
         } ?? []
+        let referenceColorimetry: NativeCorrelationReferenceColorimetry
+        if let value = table.metadata[NativeCorrelationReferenceColorimetry.keyword] {
+            guard let mode = NativeCorrelationReferenceColorimetry(rawValue: value), mode == .i1ProfilerModel,
+                  grid == .standard, table.metadata["INSTRUMENT_TYPE_SPECTRAL"] == "YES",
+                  table.metadata["NORMALIZED_TO_Y_100"] == "NO",
+                  NativeCorrelationReferenceColorimetry.supportsModel(table.metadata) else {
+                throw ArgumentError.invalid("The i1Profiler reference needs absolute XYZ, measured luminance, and uncorrected CIE 1931 2° 10 nm spectra.")
+            }
+            referenceColorimetry = mode
+        } else {
+            referenceColorimetry = .directUSB
+        }
         if let grid {
             guard spectralColumns.count == grid.sampleCount,
                   table.metadata["SPECTRAL_BANDS"].flatMap(Int.init) == grid.sampleCount,
@@ -109,6 +122,7 @@ public struct MonitorMeasurements {
         }
         self.instrument = instrument
         self.metadata = table.metadata
+        self.referenceColorimetry = referenceColorimetry
         self.photometricReadings = photometric
         self.spectra = spectra
         self.spectralGrid = grid
@@ -143,6 +157,7 @@ public struct MonitorCorrelation {
     public let matrix: [SIMD3<Double>]
     private let photometricYRow: SIMD3<Double>?
     public let referenceObserverID: String?
+    public let referenceColorimetry: NativeCorrelationReferenceColorimetry
     public var referenceObserverName: String {
         switch referenceObserverID {
         case ObserverFile.appleSelection: return "Apple CMF 2026"
@@ -188,6 +203,7 @@ public struct MonitorCorrelation {
         let referenceObservers = CorrectionDocument.declaredObservers(in: reference.metadata)
         let targetObservers = CorrectionDocument.declaredObservers(in: colorimeter.metadata)
         let referenceObserverID = reference.nativeReferenceObserverID
+        let modeled = reference.referenceColorimetry == .i1ProfilerModel
         let validReference = referenceObserverID.map { id in
             referenceObservers.allSatisfy { $0 == id } && reference.photometricReadings.count == reference.readings.count
         } ?? referenceObservers.allSatisfy(CorrectionDocument.isStandardObserver)
@@ -195,7 +211,8 @@ public struct MonitorCorrelation {
             throw ArgumentError.invalid("Use a tagged Direct USB reference for an alternate observer and CIE 1931 XYZ from the uncorrected colorimeter.")
         }
         guard reference.metadata["INSTRUMENT_TYPE_SPECTRAL"] != "NO",
-              colorimeter.metadata["INSTRUMENT_TYPE_SPECTRAL"] != "YES", reference.instrument != colorimeter.instrument else {
+              colorimeter.metadata["INSTRUMENT_TYPE_SPECTRAL"] != "YES", colorimeter.referenceColorimetry == .directUSB,
+              reference.instrument != colorimeter.instrument else {
             throw ArgumentError.invalid("Use spectrometer readings as the reference and separate, uncorrected colorimeter readings as the target.")
         }
         guard Set(reference.readings.keys) == Set(colorimeter.readings.keys) else {
@@ -203,6 +220,9 @@ public struct MonitorCorrelation {
         }
         guard reference.roles == colorimeter.roles else {
             throw ArgumentError.invalid("The two .ti3 files must give matching roles to the same RGB patches.")
+        }
+        if modeled, let peakY = reference.photometricReadings.values.joined().max() {
+            try NativeCorrelationReferenceColorimetry.validateUpperLuminanceLimit(peakY)
         }
 
         // X-Rite specifies 0.2 cd/m² on a typical LCD for i1Pro 3/3 Plus emissive measurements.
@@ -217,11 +237,12 @@ public struct MonitorCorrelation {
             let rawValues = colorimeter.readings[rgb]!
             let standardXYZ = try referenceObserverID == nil ? referenceValues : reference.standardReadings(at: rgb)
             let referenceYs = referenceObserverID == nil ? referenceValues.map(\.y) : reference.photometricReadings[rgb]!
+            let rangeYs = modeled ? reference.photometricReadings[rgb]! : referenceYs
             return (rgb: rgb, reference: Self.average(referenceValues), raw: Self.average(rawValues),
                     standardXYZ: standardXYZ.map(Self.average), referenceYs: referenceYs,
                     referenceY: referenceYs.reduce(0, +) / Double(referenceYs.count), rawValues: rawValues,
                     holdout: rgb.x == rgb.y && rgb.y == rgb.z && rgb.x <= 10,
-                    belowRange: referenceYs.contains { $0 < (minimumY ?? 0) })
+                    belowRange: rangeYs.contains { $0 < (minimumY ?? 0) })
         }
         let fit = pairs.filter {
             (reference.roles?[$0.rgb] ?? .fit) == .fit && !$0.holdout && !$0.belowRange && $0.reference.y > 0
@@ -243,6 +264,7 @@ public struct MonitorCorrelation {
         self.matrix = matrix
         self.photometricYRow = photometricYRow
         self.referenceObserverID = referenceObserverID
+        self.referenceColorimetry = reference.referenceColorimetry
         self.referenceMinimumY = minimumY
         self.fitPatchCount = fit.count
         self.patches = pairs.map { pair in
@@ -266,7 +288,14 @@ public struct MonitorCorrelation {
     }
 
     var chromaticityCSVHeaders: String {
-        "Raw delta u'v' (CIE 1931),Corrected delta u'v' (\(referenceObserverName))"
+        if referenceColorimetry == .i1ProfilerModel {
+            return "Raw delta u'v' vs i1Profiler model,Corrected delta u'v' vs i1Profiler model"
+        }
+        return "Raw delta u'v' (CIE 1931),Corrected delta u'v' (\(referenceObserverName))"
+    }
+
+    var referenceYCSVHeader: String {
+        referenceColorimetry == .i1ProfilerModel ? "i1Profiler model Y (cd/m²)" : "Reference Y (cd/m²)"
     }
 
     public func ccmx(name: String, display: String, technology: String, refresh: String,
@@ -298,6 +327,10 @@ public struct MonitorCorrelation {
         if let rawGrid = reference.metadata[gridKey], let grid = NativeSpectralGrid(rawValue: rawGrid) {
             lines += ["KEYWORD \"\(gridKey)\"", "\(gridKey) \"\(grid.rawValue)\""]
         }
+        if referenceColorimetry == .i1ProfilerModel {
+            let key = NativeCorrelationReferenceColorimetry.keyword
+            lines += ["KEYWORD \"\(key)\"", "\(key) \"\(referenceColorimetry.rawValue)\""]
+        }
         let slitKey = SlitFunction.keyword
         if let slit = reference.metadata[slitKey] {
             guard reference.metadata[gridKey] == NativeSpectralGrid.fine.rawValue, SlitFunction.isIdentifier(slit) else {
@@ -323,7 +356,7 @@ public struct MonitorCorrelation {
 
     public var validationCSV: String {
         let header = "R %,G %,B %,Reference status,Reference repeats,Colorimeter repeats,"
-            + "Reference Y (cd/m²),Reference Y SD (cd/m²),Raw Y (cd/m²),Raw Y SD (cd/m²),Corrected Y (cd/m²),"
+            + "\(referenceYCSVHeader),Reference Y SD (cd/m²),Raw Y (cd/m²),Raw Y SD (cd/m²),Corrected Y (cd/m²),"
             + "Raw Y minus reference (cd/m²),Corrected Y minus reference (cd/m²)," + chromaticityCSVHeaders
         let rows = validation.map { patch in
             let values: [Double?] = [patch.referencePhotometricY, patch.referenceYDeviation, patch.raw.y, patch.colorimeterYDeviation,

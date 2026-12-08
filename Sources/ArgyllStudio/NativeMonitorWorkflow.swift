@@ -64,6 +64,7 @@ struct NativeMonitorReport: Codable {
     var evaluatedICC: Bool? = nil
     var spectralGrid: NativeSpectralGrid? = nil
     var correctionReferenceSpectralGrid: NativeSpectralGrid? = nil
+    var correctionReferenceColorimetry: NativeCorrelationReferenceColorimetry? = nil
     var verificationSlitFunctionID: String? = nil
     var patchProtocolID: String? = nil
     var observer: NativeObserver.Identity? = nil
@@ -76,6 +77,12 @@ struct NativeMonitorReport: Codable {
     var verificationSpectralGrid: NativeSpectralGrid {
         if verificationSlitFunctionID != nil { return .fine }
         return spectralGrid ?? correctionReferenceSpectralGrid ?? .standard
+    }
+
+    var verificationMinimumY: Double {
+        // Each spectrometer reading is already screened on measured luminance before reweighted XYZ reaches the shadow check.
+        if observer?.isStandard == false || correctionReferenceColorimetry == .i1ProfilerModel { return 0 }
+        return NativeI1Pro3Plus.displayLuminanceRange.lowerBound
     }
 }
 
@@ -91,6 +98,7 @@ final class NativeMonitorWorkflow {
     private let correction: String?
     private let spectralGrid: NativeSpectralGrid?
     private let correctionReferenceSpectralGrid: NativeSpectralGrid?
+    private let correctionReferenceColorimetry: NativeCorrelationReferenceColorimetry?
     private let verificationSlitFunctionID: String?
     private let lowLightLimit: Double
     private let observer: NativeObserver
@@ -100,7 +108,8 @@ final class NativeMonitorWorkflow {
     private var colorSyncCalibration: NativeColorSyncCalibration?
 
     init(screen: NSScreen, meter: String, correction: String?, spectralGrid: NativeSpectralGrid?,
-         correctionReferenceSpectralGrid: NativeSpectralGrid?, verificationSlitFunctionID: String?, lowLightLimit: Double,
+         correctionReferenceSpectralGrid: NativeSpectralGrid?, correctionReferenceColorimetry: NativeCorrelationReferenceColorimetry?,
+         verificationSlitFunctionID: String?, lowLightLimit: Double,
          observer: NativeObserver, onCancel: @escaping () -> Void,
          read: @escaping @MainActor () async throws -> NativeMeterReading) throws {
         let id = NativeDisplayPatch.id(of: screen)
@@ -119,6 +128,7 @@ final class NativeMonitorWorkflow {
         self.correction = correction
         self.spectralGrid = spectralGrid
         self.correctionReferenceSpectralGrid = correctionReferenceSpectralGrid
+        self.correctionReferenceColorimetry = correctionReferenceColorimetry
         self.verificationSlitFunctionID = verificationSlitFunctionID
         self.lowLightLimit = lowLightLimit
         self.observer = observer
@@ -286,6 +296,7 @@ final class NativeMonitorWorkflow {
                                    calibrationChart: calibrationChart, profileChart: captured, holdout: holdout, shadow: shadow,
                                    startingPresetID: startingSetup.preset, evaluatedICC: evaluatedICC, spectralGrid: spectralGrid,
                                    correctionReferenceSpectralGrid: correctionReferenceSpectralGrid,
+                                   correctionReferenceColorimetry: correctionReferenceColorimetry,
                                    verificationSlitFunctionID: verificationSlitFunctionID,
                                    patchProtocolID: NativePatchProtocol.identifier,
                                    observer: observer.identity, observerFile: observer.file)

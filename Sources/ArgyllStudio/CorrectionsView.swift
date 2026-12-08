@@ -6,6 +6,7 @@ struct CorrectionsView: View {
     @ObservedObject var model: StudioModel
 
     var body: some View {
+        let usesNativeCorrelation = model.usesNativeCorrelation
         HStack(spacing: 18) {
             PageIntro(eyebrow: "03 / Colorimeter corrections", title: "Create a correction file.",
                       detail: "Use your i1Pro3 Plus as the reference spectrometer. CCSS needs that instrument alone; CCMX also needs the colorimeter you want to correct.")
@@ -71,8 +72,12 @@ struct CorrectionsView: View {
             case .instrument: measurementControls
             }
             if model.correctionSettings.source == .direct {
-                CIEObserverPicker(model: model, native: true)
-            } else if model.usesNativeCorrelation {
+                if model.correctionSettings.referenceColorimetry == .i1ProfilerModel {
+                    LabeledContent("Reference observer", value: CIEObserver.cie1931.title).font(.system(size: 12))
+                } else {
+                    CIEObserverPicker(model: model, native: true)
+                }
+            } else if usesNativeCorrelation {
                 FormField(label: "Reference observer", hint: "Tagged Direct USB charts use their recorded reference observer.") {
                     CIEObserverPicker(model: model)
                 }
@@ -84,14 +89,16 @@ struct CorrectionsView: View {
                 Text("CCSS stores display spectra, so no observer flag is applied. A CCSS is separate from an Apple CMF 2026 observer file.")
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary)
             }
-            if model.correctionSettings.source != .direct && !model.usesNativeCorrelation {
-                FormField(label: "Additional ccxxmake flags", hint: "CIE 1931 2° CCMX from files uses native correlation when this field is empty.") {
+            if model.correctionSettings.source != .direct && (!usesNativeCorrelation || model.hasAdditionalCorrectionFlags) {
+                let hint = usesNativeCorrelation ? "Clear these flags to fit the i1Profiler reference."
+                    : "CIE 1931 2° CCMX from files uses native correlation when this field is empty."
+                FormField(label: "Additional ccxxmake flags", hint: hint) {
                     TextField("For example: -N or -D 1", text: $model.correctionSettings.extra)
                         .textFieldStyle(.roundedBorder).font(.system(size: 11, design: .monospaced))
                 }
             }
         }.disabled(model.running || model.detecting)
-        if model.usesNativeCorrelation {
+        if usesNativeCorrelation {
             Panel(title: "Monitor correlation", icon: "chart.xyaxis.line") {
                 if let error = model.correctionPreviewError { Hint(text: error) }
                 if let white = model.correlationWhiteCheck {
@@ -105,6 +112,9 @@ struct CorrectionsView: View {
                         .font(.system(size: 12))
                 }
                 if let result = model.correlationResult {
+                    if result.referenceColorimetry == .i1ProfilerModel {
+                        LabeledContent("Fitted reference", value: result.referenceColorimetry.rawValue).font(.system(size: 12))
+                    }
                     Text("Last fit · \(result.fitPatchCount) fit patches · \(result.validationCount) of \(result.validation.count) near-black patches scored")
                         .font(.system(size: 12))
                     if let minimumY = result.referenceMinimumY {
@@ -163,14 +173,24 @@ struct CorrectionsView: View {
                 }
             }
             LabeledContent("Reference meter (used first)", value: DirectInstrument.spectrometer.rawValue)
-            if model.slitFunctionProfileName == nil {
-                SpectrumGridPicker(selection: $model.directSpectralGrid)
-            } else {
-                LabeledContent("Spectrum grid", value: NativeSpectralGrid.fine.menuLabel)
+            Picker("Reference colorimetry", selection: $model.correctionSettings.referenceColorimetry) {
+                ForEach(NativeCorrelationReferenceColorimetry.allCases, id: \.self) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
             }
-            SlitFunctionControls(model: model, mode: .emissive)
-            Text("The reference spectrum grid is used to fit the new CCMX.")
-                .font(.system(size: 11)).foregroundStyle(Palette.secondary)
+            if model.correctionSettings.referenceColorimetry == .i1ProfilerModel {
+                LabeledContent("Spectrum grid", value: NativeSpectralGrid.standard.menuLabel)
+                Hint(text: "Fits the i1Profiler model’s XYZ, including modeled luminance, from spectra captured without slit correction.")
+            } else {
+                if model.slitFunctionProfileName == nil {
+                    SpectrumGridPicker(selection: $model.directSpectralGrid)
+                } else {
+                    LabeledContent("Spectrum grid", value: NativeSpectralGrid.fine.menuLabel)
+                }
+                SlitFunctionControls(model: model, mode: .emissive)
+                Text("The reference spectrum grid is used to fit the new CCMX.")
+                    .font(.system(size: 11)).foregroundStyle(Palette.secondary)
+            }
             Picker("Colorimeter", selection: $model.correlationColorimeter) {
                 ForEach(DirectInstrument.allCases.filter(\.isColorimeter), id: \.self) { meter in
                     Text(meter.rawValue).tag(meter)
@@ -363,6 +383,9 @@ struct CorrectionsView: View {
                 }
                 if let grid = document.referenceSpectralGrid {
                     LabeledContent("Reference spectrum grid", value: grid.menuLabel).font(.system(size: 11))
+                }
+                if let colorimetry = document.referenceColorimetry {
+                    LabeledContent("Reference colorimetry", value: colorimetry.rawValue).font(.system(size: 11))
                 }
                 if let identifier = document.referenceSlitFunctionID {
                     LabeledContent("Reference slit correction", value: "Applied").font(.system(size: 11)).help(identifier)

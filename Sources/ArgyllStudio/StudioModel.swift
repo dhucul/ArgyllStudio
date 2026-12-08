@@ -522,14 +522,20 @@ final class StudioModel: ObservableObject {
             && (measurementMode != .spot || !showWhitePatch || available.contains(.dispwin))
             && measurementPreviewError == nil
     }
+    var hasAdditionalCorrectionFlags: Bool {
+        !correctionSettings.extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var usesNativeCorrelation: Bool {
         guard correctionSettings.kind == .ccmx else { return false }
         if correctionSettings.source == .direct { return true }
-        guard correctionSettings.source == .files,
-              correctionSettings.extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        if CIEObserver.commandValue(settings.observer) == "1931_2" { return true }
-        guard !correctionSettings.referenceFile.isEmpty else { return false }
-        let reference = try? MonitorMeasurements(url: URL(fileURLWithPath: correctionSettings.referenceFile))
+        guard correctionSettings.source == .files else { return false }
+        let hasExtraFlags = hasAdditionalCorrectionFlags
+        if !hasExtraFlags, CIEObserver.commandValue(settings.observer) == "1931_2" { return true }
+        let reference = correctionSettings.referenceFile.isEmpty ? nil
+            : try? MonitorMeasurements(url: URL(fileURLWithPath: correctionSettings.referenceFile))
+        if reference?.referenceColorimetry == .i1ProfilerModel { return true }
+        guard !hasExtraFlags else { return false }
         return reference?.nativeReferenceObserverID != nil
     }
 
@@ -550,7 +556,12 @@ final class StudioModel: ObservableObject {
     }
 
     private func validateNativeCorrelation() throws {
-        if correctionSettings.source == .files { try correctionSettings.validateFileInputs() }
+        if correctionSettings.source == .files {
+            guard !hasAdditionalCorrectionFlags else {
+                throw ArgumentError.invalid("i1Profiler reference charts use Studio’s native fitter. Clear Additional ccxxmake flags to continue.")
+            }
+            try correctionSettings.validateFileInputs()
+        }
         _ = try correctionSettings.outputName()
         guard !correctionSettings.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ArgumentError.invalid("Enter a description for the matrix.")
@@ -596,13 +607,16 @@ final class StudioModel: ObservableObject {
 
     private func startNativeCorrelationCapture() {
         do {
-            let observer = try selectedNativeObserver()
+            let modeled = correctionSettings.referenceColorimetry == .i1ProfilerModel
+            let observer = modeled ? .standard : try selectedNativeObserver()
+            let grid = modeled ? NativeSpectralGrid.standard : emissiveSpectralGrid
+            let slit = modeled ? nil : emissiveSlitProfile
             let screen = try selectedNativeDisplay()
             let directory = try newSession(kind: "Direct USB correction", root: measurementChartsDirectory, name: screen.localizedName)
-            try emissiveSlitProfile?.archive(in: directory)
+            try slit?.archive(in: directory)
             let capture = try NativeCorrelationCapture(screen: screen, directory: directory, colorimeterName: correlationColorimeter.rawValue,
-                                                       settings: correctionSettings, reference: directMeter, referenceGrid: emissiveSpectralGrid,
-                                                       slitFunction: emissiveSlitProfile?.function, observer: observer,
+                                                       settings: correctionSettings, reference: directMeter, referenceGrid: grid,
+                                                       slitFunction: slit?.function, observer: observer,
                                                        colorimeter: directColorimeter, onCancel: { [weak self] in self?.stop() })
             resetCorrectionProgress()
             pendingCorrectionObserver = nil
@@ -618,6 +632,7 @@ final class StudioModel: ObservableObject {
             if FileManager.default.createFile(atPath: logURL.path, contents: nil) {
                 logHandle = try? FileHandle(forWritingTo: logURL)
             }
+            if modeled { appendLog("CCMX reference: i1Profiler model · Standard 10 nm · CIE 1931 2°\n") }
             awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
                                                                reason: "Capture paired monitor charts")
             nativeCorrelationStage = .opening
@@ -1358,6 +1373,7 @@ final class StudioModel: ObservableObject {
             let workflow = try NativeMonitorWorkflow(screen: screen, meter: meter.rawValue,
                                                      correction: directCorrection?.url.lastPathComponent, spectralGrid: grid,
                                                      correctionReferenceSpectralGrid: directCorrection?.document.referenceSpectralGrid,
+                                                     correctionReferenceColorimetry: directCorrection?.document.referenceColorimetry,
                                                      verificationSlitFunctionID: slit?.identifier ?? directCorrection?.document.referenceSlitFunctionID,
                                                      lowLightLimit: meter == .spectrometer || directCorrection != nil ? 0.2 : 0,
                                                      observer: options.observer, onCancel: cancel) { [unowned self] in

@@ -34,11 +34,10 @@ enum NativeInstalledProfileVerification {
         try NativeProfileAssignment.verifyDisplayPreset(session, display: display,
                                                       allowedProfileHash: NativeProfileAssignment.fingerprint(baseProfile))
         let control = try NativeColorSyncCalibration(display: display, original: NativeDisplayGamma.read(display), directory: directory)
-        let minimumY = 0.2
         let black = session.black.y
         let targetY = black + (session.white.y - black) * target.tone.fraction(0.06, black: black, white: session.white.y)
         let d65White = target.unitWhiteXYZ(measured: session.white)
-        let observerFloor = observer.identity.isStandard ? minimumY : 0
+        let minimumY = session.verificationMinimumY
         defer { patch.close() }
 
         func read(_ rgb: SIMD3<Double>) async throws -> SIMD3<Double> {
@@ -53,7 +52,8 @@ enum NativeInstalledProfileVerification {
                                                observer: observer, exposure: session.displayExposure ?? .standard)
             }
             try control.verifyCurrentAssignment()
-            return sample.photometricY >= minimumY ? sample.xyz : .zero
+            guard sample.photometricY >= NativeI1Pro3Plus.displayLuminanceRange.lowerBound else { return .zero }
+            return try (session.correctionReferenceColorimetry ?? .directUSB).referenceReading(sample).xyz
         }
 
         let reportURL = directory.appendingPathComponent("post-activation-shadow.json")
@@ -63,7 +63,7 @@ enum NativeInstalledProfileVerification {
             progress("Temporarily assign the ICC for optical verification")
             try await control.applyBase(profile: baseProfile, table: base)
             try patch.refreshColorSpace()
-            let trial = try await MonitorShadowCalibration.refine(base: base, targetY: targetY, minimumY: observerFloor,
+            let trial = try await MonitorShadowCalibration.refine(base: base, targetY: targetY, minimumY: minimumY,
                                                                  phase: .installedD65, d65White: d65White, read: read, apply: control.apply,
                                                                  progress: progress)
             guard trial.table != nil || trial.report.outcome == .alreadyNeutral else {
@@ -80,7 +80,7 @@ enum NativeInstalledProfileVerification {
             try patch.refreshColorSpace()
             progress("Remeasure 6% gray and D65 white with the final ICC active")
             let verification = try await MonitorShadowCalibration.verifyInstalledD65(trial.report, targetY: targetY,
-                                                                                       minimumY: observerFloor, expectedWhiteY: session.white.y, d65White: d65White,
+                                                                                       minimumY: minimumY, expectedWhiteY: session.white.y, d65White: d65White,
                                                                                        read: read)
             var verifiedSession = session
             verifiedSession.profileSHA256 = NativeProfileAssignment.fingerprint(data)

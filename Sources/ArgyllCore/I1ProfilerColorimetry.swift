@@ -104,6 +104,12 @@ public enum I1ProfilerColorimetry {
     }
 
     public static func emissiveXYZ(spectrum: [Double]) -> SIMD3<Double>? {
+        guard let xyz = integratedEmissiveXYZ(spectrum: spectrum), Chromaticity.xy(xyz) != nil else { return nil }
+        return xyz
+    }
+
+    // Chart captures also retain signed and zero readings below the meter's usable range.
+    static func integratedEmissiveXYZ(spectrum: [Double]) -> SIMD3<Double>? {
         let grid = NativeSpectralGrid.standard
         guard spectrum.count == grid.sampleCount, spectrum.allSatisfy(\.isFinite),
               let first = spectrum.first, let last = spectrum.last,
@@ -132,7 +138,7 @@ public enum I1ProfilerColorimetry {
         }
         // Prism normalizes to equal energy and applies this scale to the emissive channels.
         let xyz = 68.3 * sum / equalEnergy
-        return Chromaticity.xy(xyz) == nil ? nil : xyz
+        return xyz.allFinite ? xyz : nil
     }
 
     public static func correlatedColorTemperature(xy: SIMD2<Double>) -> Double? {
