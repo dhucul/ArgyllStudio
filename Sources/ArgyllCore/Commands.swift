@@ -1,7 +1,7 @@
 import Foundation
 
 public enum ArgyllTool: String, CaseIterable, Identifiable, Codable {
-    case dispcal, dispread, dispwin, spotread, targen, colprof, ccxxmake
+    case dispcal, dispread, dispwin, spotread, targen, printtarg, chartread, colprof, ccxxmake
     case applycal, iccvcgt, collink, profcheck, invprofcheck, colverify
     case iccdump, iccgamut, viewgam, icclu, xicclu, extracticc, extractttag
     case synthcal, spec2cie, specplot, oeminst
@@ -13,6 +13,8 @@ public enum ArgyllTool: String, CaseIterable, Identifiable, Codable {
         case .dispwin: return "Display patches, load calibration, and install profiles"
         case .spotread: return "Measure white point, luminance, and individual colours"
         case .targen: return "Generate RGB profiling test patches"
+        case .printtarg: return "Lay out a printable test chart"
+        case .chartread: return "Measure a printed test chart by strip or spot"
         case .colprof: return "Build an ICC profile from measurements"
         case .ccxxmake: return "Create colorimeter corrections"
         case .applycal: return "Apply calibration to an ICC profile"
@@ -135,6 +137,7 @@ public struct CalibrationSettings: Codable {
     public var display = 1
     public var instrument = 1
     public var whitePoint = "6500"
+    public var i1ProfilerWhitePoint: I1ProfilerWhitePoint?
     public var luminance = "120"
     public var toneCurve = "2.2"
     public var quality = "m"
@@ -162,7 +165,11 @@ public struct CalibrationSettings: Codable {
     public func validate() throws {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { throw ArgumentError.invalid("Enter a profile name.") }
         try validateDevices(maximumInstrumentPort: 50)
-        if !whitePoint.isEmpty, let value = Double(whitePoint), (3000...15000).contains(value) {} else if !whitePoint.isEmpty {
+        if let i1ProfilerWhitePoint {
+            if i1ProfilerWhitePoint.calibrationChromaticity != nil, CIEObserver.commandValue(observer) != "1931_2" {
+                throw ArgumentError.invalid("Select CIE 1931 2° to use an i1Profiler chromaticity target.")
+            }
+        } else if !whitePoint.isEmpty, !(Double(whitePoint).map { (3000...15000).contains($0) } ?? false) {
             throw ArgumentError.invalid("White point must be 3000–15000 K, or choose Native.")
         }
         if !luminance.isEmpty, let value = Double(luminance), value > 0, value <= 10000 {} else if !luminance.isEmpty {
@@ -212,7 +219,11 @@ public struct CalibrationSettings: Codable {
     public func plan(base: String) throws -> [Command] {
         try validate()
         var args = try ["-v"] + displayArguments + instrumentArguments + ["-q\(quality)"]
-        if !whitePoint.isEmpty { args.append("-t\(whitePoint)") }
+        if let i1ProfilerWhitePoint {
+            if let xy = i1ProfilerWhitePoint.calibrationChromaticity {
+                args.append(String(format: "-w%.9f,%.9f", locale: Locale(identifier: "en_US_POSIX"), xy.x, xy.y))
+            }
+        } else if !whitePoint.isEmpty { args.append("-t\(whitePoint)") }
         if !luminance.isEmpty { args.append("-b\(luminance)") }
         if toneCurve == "bt1886" { args += ["-G2.4", "-f0"] } else { args.append("-g\(toneCurve)") }
         if !adjustControls { args.append("-m") }

@@ -82,12 +82,100 @@ final class StudioModelTests: XCTestCase {
     }
 
     @MainActor
+    func testStripResumeRejectsAnotherMeterAndAcceptsOriginalAfterReconnect() async throws {
+        var connections: Set<UInt64> = [1]
+        var serial: UInt32 = 3000011
+        let fixture = try Fixture(i1Pro3Connections: { connections }, readPrintedStripMeterSerial: { serial })
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        model.available = [.targen, .printtarg, .chartread]
+        let layout = """
+        CTI2
+        STEPS_IN_PASS "2"
+        PASSES_IN_STRIPS2 "1"
+        BEGIN_DATA_FORMAT
+        SAMPLE_ID SAMPLE_LOC
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 2
+        BEGIN_DATA
+        1 "A1"
+        2 "A2"
+        END_DATA
+        """
+        try fixture.executable("targen", "from pathlib import Path\nPath('strip.ti1').write_text('target')")
+        try fixture.executable("printtarg", """
+        from pathlib import Path
+        Path('strip.ti2').write_text(\(String(reflecting: layout)))
+        Path('strip.tif').write_text('image')
+        """)
+        try fixture.executable("chartread", """
+        from pathlib import Path
+        import sys
+        if '-?' in sys.argv:
+            print("1 = 'usb49: (X-Rite i1 Pro 3)'")
+            sys.exit(1)
+        resume = '-r' in sys.argv
+        output = Path('strip.ti3')
+        assert output.exists() == resume
+        rows = ['1 20 20 20', '2 30 30 30'] if resume else ['1 20 20 20']
+        output.write_text('CTI3\\nBEGIN_DATA_FORMAT\\nSAMPLE_ID XYZ_X XYZ_Y XYZ_Z\\nEND_DATA_FORMAT\\n'
+                          + f'NUMBER_OF_SETS {len(rows)}\\nBEGIN_DATA\\n'
+                          + '\\n'.join(rows) + '\\nEND_DATA\\n')
+        """)
+
+        model.createPrintedStripChart(letter: true)
+        try await waitUntil { !model.running }
+        model.scanPrintedStripChart()
+        try await waitUntil { !model.running }
+        let partial = try XCTUnwrap(model.printedStripResult)
+        XCTAssertEqual(partial.measured, 1)
+        XCTAssertEqual(partial.meterSerial, serial)
+
+        connections = [2]
+        serial = 3000022
+        model.scanPrintedStripChart(resume: true)
+        try await waitUntil { !model.running }
+        XCTAssertEqual(model.status, "Failed")
+        XCTAssertTrue(model.error?.contains("Reconnect the original meter (serial 3000011)") == true)
+        XCTAssertEqual(model.printedStripResult?.url, partial.url)
+        let rejectedFolder = try XCTUnwrap(model.currentDirectory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rejectedFolder.appendingPathComponent("strip.ti3").path))
+
+        connections = [3]
+        serial = partial.meterSerial
+        model.scanPrintedStripChart(resume: true)
+        try await waitUntil { !model.running }
+        XCTAssertEqual(model.status, "Complete")
+        XCTAssertEqual(model.printedStripResult?.measured, 2)
+        XCTAssertEqual(model.printedStripResult?.meterSerial, serial)
+        XCTAssertEqual(try PrintedStripChart.measuredPatchCount(at: partial.url), 1)
+    }
+
+    @MainActor
     func testDirectCalibrationRemainsAvailableWithoutArgyll() throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
         fixture.model.useNativeCalibration = true
         XCTAssertTrue(fixture.model.available.isEmpty)
         XCTAssertTrue(fixture.model.canStartNativeCalibration)
         XCTAssertFalse(fixture.model.canStart)
+    }
+
+    @MainActor
+    func testI1ProfilerWhiteTargetRequiresStandardObserverOnlyForDisplayCalibration() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        model.useI1ProfilerWhiteTarget = true
+        model.i1ProfilerWhiteTarget = .d65
+        model.settings.observer = "2015_2"
+
+        XCTAssertTrue(model.canStartNativeMeasurement)
+        XCTAssertFalse(model.canStartNativeCalibration)
+        model.nativeWorkflowKind = .profile
+        XCTAssertTrue(model.canStartNativeCalibration)
+
+        model.nativeWorkflowKind = .calibrate
+        model.settings.observer = "1931_2"
+        XCTAssertTrue(model.canStartNativeCalibration)
     }
 
     @MainActor
@@ -1216,7 +1304,8 @@ private final class Fixture {
     let defaults = InMemoryPreferences()
     let model: StudioModel
 
-    init(i1Pro3Connections: @escaping () -> Set<UInt64>? = { [] }) throws {
+    init(i1Pro3Connections: @escaping () -> Set<UInt64>? = { [] },
+         readPrintedStripMeterSerial: @escaping () async throws -> UInt32 = { 0 }) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("ArgyllStudioTests-\(UUID())")
         output = root.appendingPathComponent("sessions")
         externalProfile = root.appendingPathComponent("external.icc")
@@ -1224,7 +1313,8 @@ private final class Fixture {
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         try Data().write(to: externalProfile)
         defaults.set(output.path, forKey: "outputPath")
-        model = StudioModel(defaults: defaults, i1Pro3Connections: i1Pro3Connections)
+        model = StudioModel(defaults: defaults, i1Pro3Connections: i1Pro3Connections,
+                            readPrintedStripMeterSerial: readPrintedStripMeterSerial)
         model.binaryPath = bin.path
         model.measurementMode = .spot // These fixtures exercise the explicit spot workflow.
         model.useNativeCalibration = false

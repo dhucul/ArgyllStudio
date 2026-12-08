@@ -204,17 +204,26 @@ struct CalibrationView: View {
             }.frame(width: 290)
             VStack(spacing: 20) {
                 Panel(title: "Calibration targets", subtitle: "SDR") {
-                    HStack(spacing: 8) {
-                        preset("General", white: "6500", brightness: "120", gamma: "2.2")
-                        preset("sRGB", white: "6500", brightness: "120", gamma: "s")
-                        preset("Video", white: "6500", brightness: "100", gamma: "bt1886")
-                        preset("Native", white: "", brightness: "", gamma: "2.2")
-                    }.padding(.bottom, 2)
+                    I1ProfilerTargetSourcePicker(useI1Profiler: $model.useI1ProfilerWhiteTarget)
+                    if !model.useI1ProfilerWhiteTarget {
+                        HStack(spacing: 8) {
+                            preset("General", white: "6500", brightness: "120", gamma: "2.2")
+                            preset("sRGB", white: "6500", brightness: "120", gamma: "s")
+                            preset("Video", white: "6500", brightness: "100", gamma: "bt1886")
+                            preset("Native", white: "", brightness: "", gamma: "2.2")
+                        }.padding(.bottom, 2)
+                    }
                     HStack(alignment: .top, spacing: 16) {
-                        FormField(label: "Target white point (-t)", hint: "Daylight locus; Native omits -t") {
-                            Picker("White point", selection: $model.settings.whitePoint) {
-                                Text("D65 · 6500 K").tag("6500"); Text("D50 · 5000 K").tag("5000"); Text("D55 · 5500 K").tag("5500"); Text("Native").tag("")
-                                if !["6500", "5000", "5500", ""].contains(model.settings.whitePoint) { Text("\(model.settings.whitePoint) K").tag(model.settings.whitePoint) }
+                        if model.useI1ProfilerWhiteTarget {
+                            FormField(label: "Target white point (-w)", hint: "Display white omits -w") {
+                                I1ProfilerTargetPicker(target: $model.i1ProfilerWhiteTarget)
+                            }
+                        } else {
+                            FormField(label: "Target white point (-t)", hint: "Daylight locus; Native omits -t") {
+                                Picker("White point", selection: $model.settings.whitePoint) {
+                                    Text("D65 · 6500 K").tag("6500"); Text("D50 · 5000 K").tag("5000"); Text("D55 · 5500 K").tag("5500"); Text("Native").tag("")
+                                    if !["6500", "5000", "5500", ""].contains(model.settings.whitePoint) { Text("\(model.settings.whitePoint) K").tag(model.settings.whitePoint) }
+                                }
                             }
                         }
                         FormField(label: "Target brightness (-b)", hint: "cd/m² · blank keeps native brightness") {
@@ -225,6 +234,10 @@ struct CalibrationView: View {
                                 Text("Gamma 2.2").tag("2.2"); Text("Gamma 2.4").tag("2.4"); Text("sRGB").tag("s"); Text("BT.1886").tag("bt1886"); Text("L*").tag("l"); Text("Rec.709").tag("709")
                             }
                         }
+                    }
+                    if model.useI1ProfilerWhiteTarget {
+                        I1ProfilerTargetDetails(target: model.i1ProfilerWhiteTarget,
+                                                needsStandardObserver: model.i1ProfilerWhiteTargetNeedsStandardObserver)
                     }
                     Divider().overlay(Palette.line)
                     HStack(spacing: 16) {
@@ -310,7 +323,9 @@ struct AdvancedCalibrationView: View {
                     CIEObserverPicker(model: model)
                 }
                 FormField(label: "Display mode (-y)", hint: "Blank = automatic; instrument-specific code") { TextField("Automatic", text: $model.settings.displayType).textFieldStyle(.roundedBorder) }
-                FormField(label: "Custom white temperature (-t)", hint: "Kelvin; blank = native") { TextField("Native", text: $model.settings.whitePoint).textFieldStyle(.roundedBorder) }
+                if !model.useI1ProfilerWhiteTarget {
+                    FormField(label: "Custom white temperature (-t)", hint: "Kelvin; blank = native") { TextField("Native", text: $model.settings.whitePoint).textFieldStyle(.roundedBorder) }
+                }
             }
             HStack(alignment: .top, spacing: 20) {
                 VStack(alignment: .leading, spacing: 12) {

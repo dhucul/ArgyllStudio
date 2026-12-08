@@ -8,6 +8,12 @@ Requires macOS 14 or later. Building from source requires Swift 6 and the Xcode 
 
 **Direct USB monitor readings.** In **White point → Direct USB**, choose the meter and display, then start a session. Calibrate the i1Pro3 Plus on its matching tile when prompted. Align the meter’s aperture with the patch’s center crossbar and take a reading. Adjust the neutral patch between readings to sample different levels. The session records absolute XYZ, and the spectrometer records its spectrum. The colorimeter uses its own factory sensor sensitivities in non-refresh mode. The Display Plus HL shares the i1Display Pro’s USB identity, so connect one of these colorimeters at a time and select the physical model in the Meter picker. Native calibration accepts a CCMX identified for the selected model and display.
 
+**i1Profiler comparison.** Enable **Show i1Profiler comparison** on **White point**. An in-range i1Pro 3 Plus capture at **Standard · 10 nm** without slit correction shows Direct USB and the i1Profiler model side by side in CIE 1931 2°. The model starts with the saved Direct USB spectrum and applies Sprague weighting and Robertson CCT. It does not call the X-Rite SDK. Modeled luminance is for comparison and still needs validation against a paired meter reading. For a CIE 1931 reading with only chromaticity available, the panel can show Robertson CCT from the reported `x, y`. [Sprague interpolation](https://colour.readthedocs.io/en/latest/_modules/colour/algebra/interpolation.html) · [Robertson CCT](https://doi.org/10.1364/JOSA.58.001528)
+
+Use **Import i1Profiler measurements** in that panel or in **Calibration → Direct USB** to compare against a saved i1Profiler Display Measurements (`.dmxf`) file. Capture both sets with the same meter, display preset, and patch setup. The app pairs matching RGB patches at 8-bit precision and reports CIE 1931 XYZ, luminance differences, and Δu′v′ where chromaticity is usable. Calibration compares the profiled and verification patches.
+
+In **White point** or **Calibration**, select **i1Profiler-inspired · Extended dark patches** from the i1Pro 3 Plus exposure menu to collect about six seconds of detector data on dim patches. This Direct USB option uses the preview signal to identify dim patches and retains the meter’s usual luminance range. Standard exposure is the default.
+
 **Native SDR calibration and profiling.** Open **Calibration → Direct USB**, choose a meter, display, workflow and targets, then measure the chart. For calibration, the app uses the meter to confirm that changing the macOS gamma table changes measured light. It measures RGB ramps, computes monotonic calibration curves, and measures fresh ramps and independent patches with the curves applied. Choose **Profile current response** for ICC characterization of the existing display state. A display that ignores gamma changes can still be profiled. The session saves its measurements and validation metrics alongside the matrix/shaper ICC profile and applicable calibration curves. The app restores the original gamma table after the run and applies a new table or profile when you choose the corresponding action.
 
 The unmodified CIE 1931 standard observer table is bundled under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). CIE 2019, *Colour-matching functions of CIE 1931 standard colorimetric observer*, International Commission on Illumination, Vienna. [CIE dataset](https://doi.org/10.25039/CIE.DS.xvudnb9b)
@@ -31,7 +37,7 @@ Build the native `.pkg` installer with:
 bash scripts/build-installer.sh
 ```
 
-The current release is **1.3.29** (build 35). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.29-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+The current release is **1.3.32** (build 38). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.32-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
 
 The Direct USB **Spectrum grid** setting is shared by **White point**, **Calibration**, and **Corrections → CCMX → Direct USB**. Choose **Standard · 10 nm** or **Fine grid · 3.33 nm** with the i1Pro3 Plus. Calibration and correction captures hold the selected grid for the whole session. A new CCMX records its reference grid and keeps the fitted matrix when you change the setting.
 
@@ -77,6 +83,10 @@ Open **Printed swatches → Start swatch session** to use the i1Pro 3 Plus over 
 
 The app displays D50 Lab with the selected observer. **Show saved spectra** opens the session’s `swatches.json` with the selected condition for each reading, Lab, relative XYZ (white Y = 100), and reflectance fractions from 380–730 nm at 10 nm intervals. The app uses the instrument’s factory white reference and fluorescence calibration tables for the native conditions. The native results have yet to be independently validated for ISO 13655 conformity. CIE 2022, *CIE standard illuminant D50*, is bundled unmodified under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). [CIE dataset](https://doi.org/10.25039/CIE.DS.etgmuqt5)
 
+Expand **i1Profiler print tools** to see Status T cyan, magenta, and yellow density estimates and visual density. Measure an unprinted part of the same sheet and click **Use latest as paper reference**. Later readings taken with the same M condition and slit correction show paper-relative densities. The reference swatch ID is saved in `swatches.json`. [ANSI/ISO 5-3 spectral products](https://law.resource.org/pub/us/cfr/ibr/001/aimm.it2.18.1996.pdf)
+
+The same section offers **Printed chart strip scan**. Choose the matching Argyll `.ti2` layout for a printed target or generate a US Letter or A4 target and print its TIFF at actual size. Start the scan and follow the ArgyllCMS console prompts. The app saves XYZ and spectra in `strip.ti3`, counts the patches, and offers to resume a partial scan on the original meter. [ArgyllCMS chartread](https://www.argyllcms.com/doc/chartread.html)
+
 ## Ambient light
 
 Open **Ambient light → Start ambient session** with an i1Pro 3 Plus. Calibrate on the matching white tile with the standard aperture and the round diffuser removed. Lift the instrument off the tile, pause until the app prompts you to attach the diffuser, then fit and lock the matching ambient-light diffuser. Click **Confirm diffuser attached**. The instrument’s sensor reports the same value for the standard tile and the attached diffuser, so the app uses the lift and your confirmation to distinguish them.
@@ -105,6 +115,8 @@ Use **Options guide** in the app toolbar for the offline reference. The same [Co
 ## Calibration and profiling
 
 The Calibration screen offers D65/D50/D55/native white point, custom temperature, native or numeric luminance, gamma 2.2/2.4, sRGB, L*, Rec.709, BT.1886, quality, observer, drift compensation, patch size, video levels, black background, instrument mode, high-resolution spectra, and optional colorimeter corrections.
+
+Set **White target source** to **i1Profiler** to use one of the verified i1Profiler 3.8.8 reference targets with the selected calibration engine. Available targets are D50, D55, D65, D75, display white, and the sampled 5000–7500 K daylight targets in 500 K steps. The panel shows the calibration coordinates and, for named presets, the coordinates i1Profiler displays. Coordinate targets use CIE 1931 2°. ArgyllCMS receives them through `dispcal -w`. **ArgyllStudio** is the default target source.
 
 Direct USB includes **CIE 1931 2°**, **CIE 2015 2° and 10°**, **Apple CMF 2026**, and **Custom CMF** choices. The Apple and custom choices use imported Argyll `.cmf` or wavelength/X/Y/Z CSV tables. Readings and CSV exports retain observer identity and data hashes. See the [observer setup instructions](docs/Controls-and-commands.md#direct-usb-observers) for data requirements and Studio Display XDR preset matching.
 

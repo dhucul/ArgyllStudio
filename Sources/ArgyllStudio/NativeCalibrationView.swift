@@ -36,6 +36,7 @@ struct NativeCalibrationView: View {
                     }
                 }
                 if model.directInstrument == .spectrometer {
+                    I1ProfilerExposurePicker(exposure: $model.nativeDisplayExposure)
                     if model.slitFunctionProfileName == nil {
                         SpectrumGridPicker(selection: $model.directSpectralGrid)
                     } else {
@@ -57,11 +58,16 @@ struct NativeCalibrationView: View {
             TextField("Session or profile name", text: $model.settings.name)
                 .textFieldStyle(.roundedBorder)
             if model.nativeWorkflowKind.includesCalibration {
+                I1ProfilerTargetSourcePicker(useI1Profiler: $model.useI1ProfilerWhiteTarget)
                 HStack(alignment: .top, spacing: 18) {
                     FormField(label: "White point", hint: "Set the chromaticity of white.") {
-                        Picker("White point", selection: $model.nativeWhitePoint) {
-                            ForEach(MonitorWhitePoint.allCases) { option in Text(option.rawValue).tag(option) }
-                        }.labelsHidden()
+                        if model.useI1ProfilerWhiteTarget {
+                            I1ProfilerTargetPicker(target: $model.i1ProfilerWhiteTarget)
+                        } else {
+                            Picker("White point", selection: $model.nativeWhitePoint) {
+                                ForEach(MonitorWhitePoint.allCases) { option in Text(option.rawValue).tag(option) }
+                            }
+                        }
                     }
                     FormField(label: "Target Y", hint: model.settings.observer == "1931_2" ? "cd/m² · blank uses the maximum" : "Selected CMF · blank uses the maximum") {
                         TextField("Maximum", text: $model.settings.luminance).textFieldStyle(.roundedBorder)
@@ -71,6 +77,10 @@ struct NativeCalibrationView: View {
                             ForEach(MonitorToneCurve.allCases) { option in Text(option.rawValue).tag(option) }
                         }.labelsHidden()
                     }
+                }
+                if model.useI1ProfilerWhiteTarget {
+                    I1ProfilerTargetDetails(target: model.i1ProfilerWhiteTarget,
+                                            needsStandardObserver: model.i1ProfilerWhiteTargetNeedsStandardObserver)
                 }
             }
         }.disabled(model.running)
@@ -95,6 +105,9 @@ struct NativeCalibrationView: View {
         }
         if let report = model.nativeMonitorReport, let folder = model.nativeMonitorFolder {
             results(report, folder: folder)
+        }
+        if !model.checkingInstalledProfile {
+            I1ProfilerDisplayReferenceView(model: model, forChart: true)
         }
         if let report = model.nativeInstalledProfileReport {
             installedResults(report)
@@ -183,6 +196,9 @@ struct NativeCalibrationView: View {
             if let grid = report.spectralGrid {
                 LabeledContent("Spectrum grid", value: grid.menuLabel)
             }
+            if let exposure = report.displayExposure {
+                LabeledContent("Exposure", value: exposure.title)
+            }
             if let identifier = report.verificationSlitFunctionID {
                 LabeledContent("Slit correction", value: report.correction == nil ? "Applied" : "CCMX reference")
                     .help(identifier)
@@ -199,6 +215,9 @@ struct NativeCalibrationView: View {
             if let met = report.targetsMet {
                 Text(met ? "Calibration passed the measured target checks." : "Calibration missed one or more measured targets.")
                     .font(.system(size: 12))
+            }
+            if let target = report.requested?.i1ProfilerWhitePoint {
+                LabeledContent("White target source", value: "i1Profiler · \(target.title)")
             }
             LabeledContent("Measured white", value: String(format: "%.2f %@", report.white.y, report.measurementYUnit))
             if let profile = model.lastProfile, profile.deletingLastPathComponent() == folder {

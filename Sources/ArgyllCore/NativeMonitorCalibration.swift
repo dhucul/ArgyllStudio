@@ -62,12 +62,20 @@ public struct MonitorCalibrationTarget: Codable, Sendable {
     public var whitePoint: MonitorWhitePoint
     public var tone: MonitorToneCurve
     public var whiteChromaticity: SIMD2<Double>?
+    public private(set) var i1ProfilerWhitePoint: I1ProfilerWhitePoint?
 
     public init(luminance: Double?, whitePoint: MonitorWhitePoint, tone: MonitorToneCurve, whiteChromaticity: SIMD2<Double>? = nil) {
         self.luminance = luminance
         self.whitePoint = whitePoint
         self.tone = tone
         self.whiteChromaticity = whiteChromaticity
+    }
+
+    public init(luminance: Double?, i1ProfilerWhitePoint: I1ProfilerWhitePoint, tone: MonitorToneCurve) {
+        let whitePoint = MonitorWhitePoint(rawValue: i1ProfilerWhitePoint.rawValue.uppercased()) ?? .native
+        self.init(luminance: luminance, whitePoint: whitePoint, tone: tone,
+                  whiteChromaticity: i1ProfilerWhitePoint.calibrationChromaticity)
+        self.i1ProfilerWhitePoint = i1ProfilerWhitePoint
     }
 
     public func unitWhiteXYZ(measured: SIMD3<Double>) -> SIMD3<Double> {

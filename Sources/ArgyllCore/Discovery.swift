@@ -83,6 +83,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public var x: Double
     public var y: Double
     public var cct: Double?
+    public private(set) var i1ProfilerComparison: I1ProfilerWhiteComparison?
     public var source: String
     public var method: String?
     public var observer: String?
@@ -138,6 +139,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         x = chromaticity?.x ?? 0
         y = chromaticity?.y ?? 0
         cct = chromaticity.flatMap(selected.temperature)
+        i1ProfilerComparison = I1ProfilerWhiteComparison(reading: reading, directCCT: cct)
         if let chromaticity {
             let target = selected.identity.isStandard ? SIMD2(0.3127, 0.3290) : (try? selected.whiteChromaticity(.d65))
             d65DeltaUVPrime = target.flatMap { Chromaticity.deltaUVPrime(chromaticity, $0) }

@@ -72,7 +72,7 @@ struct AmbientLightView: View {
         switch stage {
         case nil:
             Button("Start ambient session") { model.startAmbientMeasurement() }
-                .buttonStyle(PrimaryButton()).disabled(!model.canStartNativeCalibration)
+                .buttonStyle(PrimaryButton()).disabled(!model.canStartNativeMeasurement)
         case .tile:
             Button("Calibrate on tile") { model.calibrateDirectMeter() }.buttonStyle(PrimaryButton())
                 .disabled(model.meterAperture != .standardReference)

@@ -49,7 +49,8 @@ enum NativeInstalledProfileVerification {
             try control.verifyCurrentAssignment()
             let sample = try await patch.measure(rgb: rgb) {
                 try control.verifyCurrentAssignment()
-                return try await meter.measure(grid: session.verificationSpectralGrid, slitFunction: slitFunction, observer: observer)
+                return try await meter.measure(grid: session.verificationSpectralGrid, slitFunction: slitFunction,
+                                               observer: observer, exposure: session.displayExposure ?? .standard)
             }
             try control.verifyCurrentAssignment()
             return sample.photometricY >= minimumY ? sample.xyz : .zero

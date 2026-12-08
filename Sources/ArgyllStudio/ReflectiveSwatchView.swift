@@ -1,8 +1,10 @@
+import AppKit
 import SwiftUI
 import ArgyllCore
 
 struct ReflectiveSwatchView: View {
     @ObservedObject var model: StudioModel
+    @State private var showPrintTools = false
 
     private var stage: DirectMeasurementStage? { model.reflectiveSession ? model.directStage : nil }
 
@@ -59,6 +61,95 @@ struct ReflectiveSwatchView: View {
                 }
             }
         }
+        DisclosureGroup("i1Profiler print tools", isExpanded: $showPrintTools) {
+            VStack(alignment: .leading, spacing: 14) {
+                densityPanel
+                stripPanel
+            }.padding(.top, 10)
+        }
+    }
+
+    private var densityPanel: some View {
+        Panel(title: "Reflective density", subtitle: "Status T estimates · 10 nm spectra", icon: "chart.bar.xaxis") {
+            if let reading = model.reflectiveReadings.last {
+                if let absolute = ReflectiveDensity(swatch: reading) {
+                    densityValues(absolute, label: "Absolute")
+                }
+                if let paper = model.densityPaper,
+                   let index = model.reflectiveReadings.firstIndex(where: { $0.id == paper.id }) {
+                    LabeledContent("Unprinted paper reference", value: "Swatch \(index + 1) · \(paper.condition.rawValue)")
+                    if let relative = ReflectiveDensity(swatch: reading, paper: paper) {
+                        densityValues(relative, label: "Minus paper")
+                    } else {
+                        Hint(text: "Measure the swatch and the paper with the same M condition and slit correction.")
+                    }
+                }
+                if stage == .ready {
+                    HStack {
+                        Button("Use latest as paper reference") { model.setDensityPaper(reading) }.buttonStyle(SmallButton())
+                        if model.densityPaper != nil {
+                            Button("Clear paper reference") { model.setDensityPaper(nil) }.buttonStyle(SmallButton())
+                        }
+                    }
+                }
+            }
+            Hint(text: "Measure an unprinted area of the same sheet and set it as the paper reference to subtract its density.")
+        }
+    }
+
+    private func densityValues(_ density: ReflectiveDensity, label: String) -> some View {
+        LabeledContent(label) {
+            Text(String(format: "C %.3f   M %.3f   Y %.3f   Visual %.3f",
+                        density.cyan, density.magenta, density.yellow, density.visual))
+                .monospacedDigit().textSelection(.enabled)
+        }
+    }
+
+    private var stripPanel: some View {
+        Panel(title: "Printed chart strip scan", subtitle: "i1Pro 3 Plus · ArgyllCMS chartread", icon: "barcode.viewfinder") {
+            if !model.available.contains(.chartread) {
+                Hint(text: "Install ArgyllCMS and refresh tool discovery to enable chart scanning.")
+            }
+            Group {
+                HStack {
+                    Button("Choose chart layout…") { model.choosePrintedStripLayout() }.buttonStyle(SmallButton())
+                    Menu("Create test chart") {
+                        Button("US Letter") { model.createPrintedStripChart(letter: true) }
+                        Button("A4") { model.createPrintedStripChart(letter: false) }
+                    }.disabled(!model.available.contains(.targen) || !model.available.contains(.printtarg))
+                }
+                if let layout = model.printedStripLayout {
+                    LabeledContent("Layout", value: layout.lastPathComponent).help(layout.path)
+                }
+                if let chart = model.printedStripImage {
+                    Button("Open printable chart") { NSWorkspace.shared.open(chart) }.buttonStyle(SmallButton())
+                    Hint(text: "Print at 100% or Actual Size and keep the matching .ti2 layout.")
+                }
+                Picker("Scan measurement condition", selection: $model.printedStripCondition) {
+                    ForEach(ReflectiveCondition.allCases) { condition in Text(condition.title).tag(condition) }
+                }
+            }.disabled(!model.canPreparePrintedStrip)
+            if model.printedStripActive {
+                Text(model.currentTitle)
+                Button("Show scan console") { model.showConsole = true }.buttonStyle(SmallButton())
+                Button("Stop") { model.stop() }.buttonStyle(SmallButton())
+            } else {
+                Button("Start strip scan") { model.scanPrintedStripChart() }.buttonStyle(PrimaryButton())
+                    .disabled(!model.canPreparePrintedStrip || model.printedStripLayout == nil || !model.available.contains(.chartread))
+            }
+            Hint(text: "Use the matching printed chart, calibration tile, and scan ruler. Follow the console prompts for placement and scan direction.")
+            if let result = model.printedStripResult {
+                LabeledContent("Last scan", value: "\(result.measured) of \(result.total) patches · \(result.condition.rawValue)")
+                HStack {
+                    Button("Show saved measurements (.ti3)") { model.reveal(result.url) }.buttonStyle(SmallButton())
+                        .help(result.url.path)
+                    if result.measured < result.total {
+                        Button("Resume last scan") { model.scanPrintedStripChart(resume: true) }.buttonStyle(SmallButton())
+                            .disabled(!model.canPreparePrintedStrip || !model.available.contains(.chartread))
+                    }
+                }
+            }
+        }
     }
 
     private var instruction: String {
@@ -78,7 +169,7 @@ struct ReflectiveSwatchView: View {
         switch stage {
         case nil:
             Button("Start swatch session") { model.startReflectiveMeasurement() }
-                .buttonStyle(PrimaryButton()).disabled(!model.canStartNativeCalibration)
+                .buttonStyle(PrimaryButton()).disabled(!model.canStartNativeMeasurement)
         case .tile:
             Button("Calibrate on tile") { model.calibrateDirectMeter() }.buttonStyle(PrimaryButton())
                 .disabled(model.meterAperture?.accepts(model.reflectiveCondition, onTile: true) != true)

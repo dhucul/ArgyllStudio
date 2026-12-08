@@ -20,6 +20,7 @@ struct NativeMonitorOptions {
     let spectralGrid: NativeSpectralGrid?
     let slitFunction: SlitFunction?
     let observer: NativeObserver
+    let exposure: NativeDisplayExposure
 }
 
 struct NativeDisplayRestoreError: LocalizedError {
@@ -67,6 +68,7 @@ struct NativeMonitorReport: Codable {
     var patchProtocolID: String? = nil
     var observer: NativeObserver.Identity? = nil
     var observerFile: ObserverFile? = nil
+    var displayExposure: NativeDisplayExposure? = nil
 
     var canVerifyWithCurrentPatchProtocol: Bool { patchProtocolID == NativePatchProtocol.identifier }
     var measurementYUnit: String { observer?.isStandard == false ? "Y · selected CMF" : "cd/m²" }
@@ -124,7 +126,7 @@ final class NativeMonitorWorkflow {
         patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, onCancel: onCancel)
     }
 
-    func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, directory: URL,
+    func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, exposure: NativeDisplayExposure? = nil, directory: URL,
              progress: (String, Double?) -> Void) async throws -> (NativeMonitorReport, URL?) {
         do {
             let (measured, profileData, table) = try await measure(name: name, target: target, profile: profile,
@@ -136,6 +138,7 @@ final class NativeMonitorWorkflow {
             }
             var report = measured
             report.profileSHA256 = profileData.map(NativeProfileAssignment.fingerprint)
+            report.displayExposure = exposure
             let reportURL = directory.appendingPathComponent("monitor-report.json")
             try JSONEncoder().encode(report).write(to: reportURL, options: .atomic)
             guard let profileData else { return (report, nil) }

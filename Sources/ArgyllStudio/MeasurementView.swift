@@ -27,6 +27,8 @@ struct MeasurementView: View {
                 ForEach(DisplayMeasurementMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
             }.pickerStyle(.segmented).disabled(model.running)
             Text(model.measurementMode.detail).font(.system(size: 12)).foregroundStyle(Palette.secondary).lineSpacing(3)
+            Toggle("Show i1Profiler comparison", isOn: $model.showI1ProfilerComparison)
+                .toggleStyle(.checkbox)
         }
         Panel(title: model.measurementMode == .direct ? "Patch measurement" : "White point & brightness", subtitle: model.latestReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
             HStack(alignment: .top, spacing: 30) {
@@ -88,6 +90,10 @@ struct MeasurementView: View {
                     Button("Show comparison data") { model.reveal(url) }.buttonStyle(SmallButton())
                 }
             }
+        }
+        if model.showI1ProfilerComparison {
+            I1ProfilerMeasurementView(reading: model.latestReading)
+            I1ProfilerDisplayReferenceView(model: model)
         }
         if model.measurementMode == .direct {
             directControls
@@ -229,6 +235,8 @@ struct MeasurementView: View {
                 }
             }.disabled(model.directStage != nil)
             if model.directInstrument == .spectrometer {
+                I1ProfilerExposurePicker(exposure: $model.nativeDisplayExposure)
+                    .disabled(!model.canAdjustDirectSpotPatch)
                 Text("X-Rite specifies a range of 0.2–5,000 cd/m² on a typical LCD.")
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 if model.slitFunctionProfileName != nil {

@@ -207,6 +207,26 @@ final class StudioModel: ObservableObject {
     var ambientSession: Bool { directMeasurementKind == .ambient }
     @Published private(set) var reflectiveReadings: [ReflectiveSwatchReading] = []
     @Published private(set) var reflectiveDirectory: URL?
+    @Published private(set) var densityPaper: ReflectiveSwatchReading?
+    @Published private(set) var printedStripLayout: URL?
+    @Published private(set) var printedStripImage: URL?
+    struct PrintedStripResult {
+        let url: URL
+        let measured: Int
+        let total: Int
+        let condition: ReflectiveCondition
+        let meterSerial: UInt32
+    }
+    @Published private(set) var printedStripResult: PrintedStripResult?
+    @Published private(set) var printedStripActive = false
+    @Published var printedStripCondition: ReflectiveCondition = .m2
+    private enum PrintedStripOperation {
+        case create
+        case measure(condition: ReflectiveCondition, expected: Int, resuming: PrintedStripResult?)
+    }
+    private var printedStripOperation: PrintedStripOperation?
+    private var printedStripMeter: (connectionID: UInt64, serial: UInt32)?
+    private var printedStripMeterTask: Task<Void, Never>?
     @Published private(set) var meterAperture: ReflectiveAperture?
     @Published private(set) var ambientReadings: [NativeAmbientReading] = []
     @Published private(set) var ambientDirectory: URL?
@@ -223,6 +243,13 @@ final class StudioModel: ObservableObject {
     @Published var nativeWorkflowKind: NativeMonitorWorkflowKind = .calibrateAndProfile
     @Published var nativeTone: MonitorToneCurve = .gamma22
     @Published var nativeWhitePoint: MonitorWhitePoint = .d65
+    @Published var showI1ProfilerComparison = false
+    @Published var nativeDisplayExposure: NativeDisplayExposure = .standard
+    @Published private(set) var i1ProfilerReference: I1ProfilerDisplayReference?
+    @Published private(set) var i1ProfilerReferenceName: String?
+    @Published private var i1ProfilerDisplaySpot: (id: UUID, patch: MonitorPatchReading, range: ClosedRange<Double>?)?
+    @Published var useI1ProfilerWhiteTarget = false
+    @Published var i1ProfilerWhiteTarget: I1ProfilerWhitePoint = .d65
     @Published private(set) var nativeMonitorReport: NativeMonitorReport?
     @Published private(set) var nativeMonitorFolder: URL?
     @Published private(set) var nativeWorkflowActive = false
@@ -330,6 +357,7 @@ final class StudioModel: ObservableObject {
     private var nativeWorkflow: NativeMonitorWorkflow?
     private var nativeAssignment: Task<Void, Never>?
     private let i1Pro3Connections: () -> Set<UInt64>?
+    private let readPrintedStripMeterSerial: () async throws -> UInt32
     private var instrumentWatch: Task<Void, Never>?
     private var instrumentAtLaunch: UInt64?
     private var instrumentOutputTail = ""
@@ -356,6 +384,7 @@ final class StudioModel: ObservableObject {
         let patchRGB: [Double]?
         let displayName: String?
         let displayPresetID: String?
+        let displayExposure: NativeDisplayExposure?
         let patchProtocolID = NativePatchProtocol.identifier
     }
 
@@ -367,6 +396,7 @@ final class StudioModel: ObservableObject {
         let startNanometers = ReflectiveSwatchReading.startNanometers
         let spacingNanometers = ReflectiveSwatchReading.spacingNanometers
         let readings: [ReflectiveSwatchReading]
+        let paperReferenceID: UUID?
     }
 
     private struct AmbientSession: Encodable {
@@ -380,9 +410,11 @@ final class StudioModel: ObservableObject {
     }
 
     init(defaults: any StudioPreferences = UserDefaults.standard,
-         i1Pro3Connections: @escaping () -> Set<UInt64>? = I1Pro3USB.connectionIDs) {
+         i1Pro3Connections: @escaping () -> Set<UInt64>? = I1Pro3USB.connectionIDs,
+         readPrintedStripMeterSerial: @escaping () async throws -> UInt32 = StudioModel.connectedStripMeterSerial) {
         self.defaults = defaults
         self.i1Pro3Connections = i1Pro3Connections
+        self.readPrintedStripMeterSerial = readPrintedStripMeterSerial
         if let data = defaults.data(forKey: "calibrationSettings"), let saved = try? JSONDecoder().decode(CalibrationSettings.self, from: data) { settings = saved }
         if let data = defaults.data(forKey: "correctionSettings"), var saved = try? JSONDecoder().decode(CorrectionSettings.self, from: data) {
             if saved.kind == .ccss && saved.source == .direct { saved.source = .instrument }
@@ -437,6 +469,10 @@ final class StudioModel: ObservableObject {
     var plannedCommands: [Command] { (try? legacyCalibrationPlan()) ?? [] }
     var calibrationPreviewError: String? {
         do { _ = try legacyCalibrationPlan(); return nil } catch { return error.localizedDescription }
+    }
+    var i1ProfilerWhiteTargetNeedsStandardObserver: Bool {
+        useI1ProfilerWhiteTarget && i1ProfilerWhiteTarget.calibrationChromaticity != nil
+            && CIEObserver.commandValue(settings.observer) != "1931_2"
     }
     var measurementCommand: Command? { measurementMode == .direct ? nil : try? buildMeasurementCommand() }
     var measurementPreviewError: String? {
@@ -971,15 +1007,60 @@ final class StudioModel: ObservableObject {
         do {
             let plan = try legacyCalibrationPlan()
             let directory = try newSession(kind: "Calibration")
-            try JSONEncoder().encode(settings).write(to: directory.appendingPathComponent("settings.json"))
+            try JSONEncoder().encode(settingsForLegacyCalibration).write(to: directory.appendingPathComponent("settings.json"))
             try plan.map(\.preview).joined(separator: "\n").write(to: directory.appendingPathComponent("commands.txt"), atomically: true, encoding: .utf8)
             lastProfile = nil
             run(plan, directory: directory)
         } catch { self.error = error.localizedDescription }
     }
 
-    var canStartNativeCalibration: Bool {
+    func importI1ProfilerReference(_ url: URL) {
+        do {
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size <= 16 * 1024 * 1024 else { throw ArgumentError.invalid("The i1Profiler measurement file is too large.") }
+            i1ProfilerReference = try I1ProfilerDisplayReference(data: Data(contentsOf: url))
+            i1ProfilerReferenceName = url.lastPathComponent
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func chooseI1ProfilerReference() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose an i1Profiler Display Measurements file."
+        panel.allowedContentTypes = [UTType(filenameExtension: "dmxf") ?? .xml]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        importI1ProfilerReference(url)
+    }
+
+    func clearI1ProfilerReference() {
+        i1ProfilerReference = nil
+        i1ProfilerReferenceName = nil
+    }
+
+    func i1ProfilerReferenceMatches(forChart: Bool) -> [I1ProfilerDisplayReference.Comparison] {
+        guard let reference = i1ProfilerReference else { return [] }
+        if forChart {
+            guard let report = nativeMonitorReport else { return [] }
+            let standard = report.observer?.isStandard != false
+            let patches = (report.profileChart + report.holdout).compactMap { patch -> MonitorPatchReading? in
+                guard let xyz = patch.standardXYZ ?? (standard ? patch.xyz : nil) else { return nil }
+                return MonitorPatchReading(rgb: patch.rgb, xyz: xyz)
+            }
+            let range = report.meter == DirectInstrument.spectrometer.rawValue ? NativeI1Pro3Plus.displayLuminanceRange : nil
+            return reference.compare(patches, luminanceRange: range)
+        }
+        guard let spot = i1ProfilerDisplaySpot, spot.id == latestReading?.id else { return [] }
+        return reference.compare([spot.patch], luminanceRange: spot.range)
+    }
+
+    var canStartNativeMeasurement: Bool {
         !running && !detecting && !runner.isRunning && !patchRunner.isRunning
+    }
+
+    var canStartNativeCalibration: Bool {
+        canStartNativeMeasurement && (!nativeWorkflowKind.includesCalibration || !i1ProfilerWhiteTargetNeedsStandardObserver)
     }
 
     var nativeCorrectionURL: URL? {
@@ -1002,15 +1083,20 @@ final class StudioModel: ObservableObject {
             if directInstrument.isColorimeter, nativeWorkflowKind.includesProfile, !observer.identity.isStandard {
                 throw ArgumentError.invalid("Use the i1Pro 3 Plus to build a CIE 1931 ICC while calibrating under an alternate observer.")
             }
-            let target = try nativeWorkflowKind.includesCalibration ? MonitorCalibrationTarget(
-                luminance: y, whitePoint: nativeWhitePoint, tone: nativeTone,
-                whiteChromaticity: observer.whiteChromaticity(nativeWhitePoint)
-            ) : nil
+            let target: MonitorCalibrationTarget?
+            if !nativeWorkflowKind.includesCalibration {
+                target = nil
+            } else if useI1ProfilerWhiteTarget {
+                target = MonitorCalibrationTarget(luminance: y, i1ProfilerWhitePoint: i1ProfilerWhiteTarget, tone: nativeTone)
+            } else {
+                target = try MonitorCalibrationTarget(luminance: y, whitePoint: nativeWhitePoint, tone: nativeTone,
+                                                      whiteChromaticity: observer.whiteChromaticity(nativeWhitePoint))
+            }
             let grid = directInstrument == .spectrometer ? emissiveSpectralGrid : nil
             let slit = directInstrument == .spectrometer ? emissiveSlitProfile?.function : nil
             startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target,
                                                                  buildProfile: nativeWorkflowKind.includesProfile, spectralGrid: grid,
-                                                                 slitFunction: slit, observer: observer))
+                                                                 slitFunction: slit, observer: observer, exposure: nativeDisplayExposure))
         } catch { self.error = error.localizedDescription }
     }
 
@@ -1060,12 +1146,12 @@ final class StudioModel: ObservableObject {
     }
 
     func startReflectiveMeasurement() {
-        guard canStartNativeCalibration else { return }
+        guard canStartNativeMeasurement else { return }
         startDirectMeasurement(kind: .swatch)
     }
 
     func startAmbientMeasurement() {
-        guard canStartNativeCalibration else { return }
+        guard canStartNativeMeasurement else { return }
         startDirectMeasurement(kind: .ambient)
     }
 
@@ -1125,6 +1211,7 @@ final class StudioModel: ObservableObject {
             case .swatch:
                 reflectiveDirectory = directory
                 reflectiveReadings = []
+                densityPaper = nil
                 showConsole = false
             case .ambient:
                 ambientDirectory = directory
@@ -1274,7 +1361,7 @@ final class StudioModel: ObservableObject {
                                                      verificationSlitFunctionID: slit?.identifier ?? directCorrection?.document.referenceSlitFunctionID,
                                                      lowLightLimit: meter == .spectrometer || directCorrection != nil ? 0.2 : 0,
                                                      observer: options.observer, onCancel: cancel) { [unowned self] in
-                let (reading, _) = try await self.readDirectMeter(grid: grid ?? .standard, slitFunction: slit)
+                let (reading, _) = try await self.readDirectMeter(grid: grid ?? .standard, slitFunction: slit, exposure: options.exposure)
                 return reading
             }
             nativeWorkflow = workflow
@@ -1338,6 +1425,7 @@ final class StudioModel: ObservableObject {
         let grid = directSpectralGrid
         let slit = directInstrument == .spectrometer ? emissiveSlitProfile?.function : nil
         let rgb = directSpotRGB
+        let exposure = nativeDisplayExposure
         runDirectOperation {
             guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == self.directDisplayID }) else {
                 throw ArgumentError.invalid("The selected display is disconnected.")
@@ -1346,10 +1434,10 @@ final class StudioModel: ObservableObject {
             let (reading, raw, comparison): (NativeMeterReading, NativeMeterReading?, SlitFunctionComparison?) =
                 try await patch.measure(rgb: rgb) {
                     if let slit {
-                        let pair = try await self.directMeter.measureSlitComparison(using: slit, observer: self.directObserver)
+                        let pair = try await self.directMeter.measureSlitComparison(using: slit, observer: self.directObserver, exposure: exposure)
                         return (pair.baseline, nil, pair)
                     }
-                    let (reading, raw) = try await self.readDirectMeter(grid: grid)
+                    let (reading, raw) = try await self.readDirectMeter(grid: grid, exposure: exposure)
                     return (reading, raw, nil)
                 }
             if let preset, let current = try? NativeColorSyncCalibration.presetIdentifier(display: self.directDisplayID),
@@ -1364,13 +1452,18 @@ final class StudioModel: ObservableObject {
             let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue,
                                        meterSerial: slit.map { String($0.meterSerial) } ?? self.directColorimeterSerial,
                                        measurement: reading, uncorrectedMeasurement: raw, correctionPath: correction?.url.path,
-                                       slitComparison: comparison, patchRGB: comparison.map { _ in [rgb.x, rgb.y, rgb.z] },
-                                       displayName: comparison.map { _ in screen.localizedName }, displayPresetID: preset)
+                                       slitComparison: comparison, patchRGB: [rgb.x, rgb.y, rgb.z],
+                                       displayName: screen.localizedName, displayPresetID: preset,
+                                       displayExposure: self.directInstrument == .spectrometer ? exposure : nil)
             let samples = self.directReadings + [sample]
             let results = directory.appendingPathComponent("spectra.json")
             try JSONEncoder().encode(samples).write(to: results, options: .atomic)
             self.directReadings = samples
             try self.saveReading(record)
+            if let xyz = reading.standardXYZ ?? (self.directObserver.identity.isStandard ? reading.xyz : nil) {
+                self.i1ProfilerDisplaySpot = (record.id, MonitorPatchReading(rgb: rgb, xyz: xyz),
+                                              self.directInstrument.displayLuminanceRange)
+            }
             self.latestSlitComparison = comparison
             if comparison != nil { self.slitComparisonResults = results }
             self.whiteReadoutNotice = self.directInstrument.whiteReadoutNotice(photometricY: reading.photometricY,
@@ -1406,14 +1499,128 @@ final class StudioModel: ObservableObject {
             }
             try Task.checkCancellation()
             let readings = self.reflectiveReadings + [reading]
-            let record = SwatchSession(meterSerial: meter.serial, meterFirmware: meter.firmware,
-                                       observer: self.directObserver.identity.name, readings: readings)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode(record).write(to: directory.appendingPathComponent("swatches.json"), options: .atomic)
+            try self.saveSwatches(readings, paper: self.densityPaper, meter: meter, directory: directory)
             self.reflectiveReadings = readings
             self.currentTitle = "Swatch \(readings.count) saved"
             self.directStage = .ready
+        }
+    }
+
+    func setDensityPaper(_ reading: ReflectiveSwatchReading?) {
+        guard reflectiveSession, directStage == .ready,
+              let meter = directSpectrometerIdentity, let directory = reflectiveDirectory else { return }
+        if let reading, ReflectiveDensity(swatch: reading) == nil {
+            error = "Measure an unprinted area with measurable reflectance before setting the paper reference."
+            return
+        }
+        do {
+            try saveSwatches(reflectiveReadings, paper: reading, meter: meter, directory: directory)
+            densityPaper = reading
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func saveSwatches(_ readings: [ReflectiveSwatchReading], paper: ReflectiveSwatchReading?,
+                              meter: NativeI1Pro3Plus.Identity, directory: URL) throws {
+        let record = SwatchSession(meterSerial: meter.serial, meterFirmware: meter.firmware,
+                                   observer: directObserver.identity.name, readings: readings, paperReferenceID: paper?.id)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(record).write(to: directory.appendingPathComponent("swatches.json"), options: .atomic)
+    }
+
+    var canPreparePrintedStrip: Bool { !running && !detecting && !runner.isRunning && !patchRunner.isRunning }
+
+    func choosePrintedStripLayout() {
+        guard canPreparePrintedStrip else { return }
+        let panel = NSOpenPanel()
+        panel.message = "Choose the .ti2 layout that matches your printed chart."
+        if let type = UTType(filenameExtension: "ti2") { panel.allowedContentTypes = [type] }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try PrintedStripChart.validateLayout(at: url)
+            printedStripLayout = url
+            printedStripImage = nil
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func createPrintedStripChart(letter: Bool) {
+        guard canPreparePrintedStrip, available.contains(.targen), available.contains(.printtarg) else { return }
+        do {
+            let directory = try newSession(kind: "Printed strip target", name: "Printed strip target")
+            let plan = [
+                Command(.targen, ["-d2", "-f36", "-g9", "strip"], title: "Generate strip patches", expectedFiles: ["strip.ti1"]),
+                Command(.printtarg, ["-v", "-i3p", "-t300", "-p", letter ? "Letter" : "A4", "strip"],
+                        title: "Lay out i1Pro 3 Plus strips", expectedFiles: ["strip.ti2", "strip.tif"])
+            ]
+            run(plan, directory: directory, printedStrip: .create)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func scanPrintedStripChart(resume: Bool = false) {
+        let previous = resume ? printedStripResult : nil
+        let layout = previous.map { $0.url.deletingLastPathComponent().appendingPathComponent("strip.ti2") } ?? printedStripLayout
+        guard canPreparePrintedStrip, available.contains(.chartread), let layout, !resume || previous != nil else { return }
+        do {
+            let count = try PrintedStripChart.validateLayout(at: layout)
+            let directory = try newSession(kind: "Printed strip scan", name: "Printed strip scan")
+            try FileManager.default.copyItem(at: layout, to: directory.appendingPathComponent("strip.ti2"))
+            run([Command(.chartread, ["-?"], title: "Find the i1Pro 3 Plus")],
+                directory: directory, printedStrip: .measure(condition: previous?.condition ?? printedStripCondition,
+                                                             expected: count, resuming: previous))
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private nonisolated static func connectedStripMeterSerial() async throws -> UInt32 {
+        let meter = NativeI1Pro3Plus()
+        let identity = try await meter.connect()
+        await meter.close()
+        return identity.serial
+    }
+
+    private func identifyPrintedStripMeter(port: Int, condition: ReflectiveCondition,
+                                           resuming previous: PrintedStripResult?, directory: URL) throws {
+        guard let connections = i1Pro3Connections(), connections.count == 1, let connectionID = connections.first else {
+            throw ArgumentError.invalid("Connect one i1Pro 3 Plus by USB before starting the strip scan.")
+        }
+        currentTitle = "Read the strip meter’s serial number"
+        printedStripMeterTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.printedStripMeterTask = nil }
+            do {
+                let serial = try await self.readPrintedStripMeterSerial()
+                try Task.checkCancellation()
+                guard serial != 0 else {
+                    throw ArgumentError.invalid("The i1Pro 3 Plus did not report a usable serial number.")
+                }
+                guard self.i1Pro3Connections() == [connectionID] else {
+                    throw ArgumentError.invalid("The meter connection changed during strip scan setup. Start the scan again.")
+                }
+                if let previous {
+                    guard serial == previous.meterSerial else {
+                        throw ArgumentError.invalid("Reconnect the original meter (serial \(previous.meterSerial)) to resume this scan. The connected meter is serial \(serial).")
+                    }
+                    try FileManager.default.copyItem(at: previous.url, to: directory.appendingPathComponent("strip.ti3"))
+                }
+                self.printedStripMeter = (connectionID, serial)
+                self.appendLog("[Strip meter serial \(serial)]\n")
+                self.queue.append(PrintedStripChart.scan(port: port, condition: condition, resume: previous != nil))
+                self.stageCount += 1
+                self.nextCommand()
+            } catch {
+                self.queue = []
+                self.finish(success: false)
+                if !self.cancelled { self.error = error.localizedDescription }
+            }
         }
     }
 
@@ -1522,9 +1729,10 @@ final class StudioModel: ObservableObject {
     }
 
     private func readDirectMeter(grid: NativeSpectralGrid,
-                                 slitFunction: SlitFunction? = nil) async throws -> (reading: NativeMeterReading, raw: NativeMeterReading?) {
+                                 slitFunction: SlitFunction? = nil,
+                                 exposure: NativeDisplayExposure = .standard) async throws -> (reading: NativeMeterReading, raw: NativeMeterReading?) {
         if directInstrument == .spectrometer {
-            return (try await directMeter.measure(grid: grid, slitFunction: slitFunction, observer: directObserver), nil)
+            return (try await directMeter.measure(grid: grid, slitFunction: slitFunction, observer: directObserver, exposure: exposure), nil)
         }
         guard let correction = directCorrection else { return (try await directColorimeter.measure(), nil) }
         guard let setup = directCorrectionSetup else {
@@ -1546,6 +1754,7 @@ final class StudioModel: ObservableObject {
         directStage = .reading
         runDirectOperation {
             let (report, profile) = try await workflow.run(name: options.name, target: options.target, profile: options.buildProfile,
+                                                          exposure: options.spectralGrid == nil ? nil : options.exposure,
                                                           directory: directory) { title, progress in
                 self.currentTitle = title; self.patchProgress = progress
             }
@@ -1761,7 +1970,13 @@ final class StudioModel: ObservableObject {
 
     private func legacyCalibrationPlan() throws -> [Command] {
         try validateLegacyMeasurementCorrection()
-        return try settings.plan(base: "monitor")
+        return try settingsForLegacyCalibration.plan(base: "monitor")
+    }
+
+    private var settingsForLegacyCalibration: CalibrationSettings {
+        var planSettings = settings
+        planSettings.i1ProfilerWhitePoint = useI1ProfilerWhiteTarget ? i1ProfilerWhiteTarget : nil
+        return planSettings
     }
 
     private func validateLegacyMeasurementCorrection() throws {
@@ -1860,13 +2075,16 @@ final class StudioModel: ObservableObject {
         run([Command(.dispwin, ["-v", "-d\(settings.display)", "-L"], title: "Reload installed profile calibration")], directory: FileManager.default.homeDirectoryForCurrentUser)
     }
 
-    private func run(_ plan: [Command], directory: URL, white: Bool = false, correctionOutput: URL? = nil) {
+    private func run(_ plan: [Command], directory: URL, white: Bool = false, correctionOutput: URL? = nil,
+                     printedStrip: PrintedStripOperation? = nil) {
         guard !running, !detecting, !runner.isRunning, !patchRunner.isRunning else { return }
         let missing = plan.map(\.tool).filter { !FileManager.default.isExecutableFile(atPath: binURL.appendingPathComponent($0.rawValue).path) }
         guard missing.isEmpty else { error = "Missing tools: " + missing.map(\.rawValue).joined(separator: ", "); return }
         queue = plan; stageIndex = 0; stageCount = plan.count
         cancelled = false; sessionFailure = nil; running = true; whiteSession = white
         pendingCorrectionURL = correctionOutput; correctionSession = correctionOutput != nil
+        printedStripOperation = printedStrip
+        printedStripActive = printedStrip != nil
         resetCorrectionProgress()
         if white {
             activeObserver = CIEObserver.commandValue(settings.observer)
@@ -1891,7 +2109,14 @@ final class StudioModel: ObservableObject {
         guard !cancelled, !queue.isEmpty, let directory = currentDirectory else { finish(success: !cancelled); return }
         let command = queue.removeFirst()
         stageIndex += 1; currentTitle = command.title; commandOutput = ""; patchProgress = nil
-        watchingInstrumentCommand = [.dispcal, .dispread, .spotread, .ccxxmake].contains(command.tool) && !command.isHelpRequest
+        let stripMeter = command.tool == .chartread && !command.isHelpRequest ? printedStripMeter : nil
+        if let stripMeter, i1Pro3Connections() != [stripMeter.connectionID] {
+            queue = []
+            finish(success: false)
+            error = "The meter connection changed before the strip scan started. Start the scan again."
+            return
+        }
+        watchingInstrumentCommand = [.dispcal, .dispread, .spotread, .ccxxmake, .chartread].contains(command.tool) && !command.isHelpRequest
         instrumentOutputTail = ""
         instrumentAtLaunch = nil
         if watchingInstrumentCommand, command.tool != .ccxxmake, let ids = i1Pro3Connections(), ids.count == 1 {
@@ -1958,6 +2183,22 @@ final class StudioModel: ObservableObject {
                         for filename in command.expectedFiles {
                             try CommandResults.validateOutput(directory.appendingPathComponent(filename))
                         }
+                        if command.tool == .chartread, command.isHelpRequest,
+                           case .measure(let condition, _, let previous) = self.printedStripOperation {
+                            let port = try PrintedStripChart.meterPort(in: self.commandOutput)
+                            try self.identifyPrintedStripMeter(port: port, condition: condition, resuming: previous, directory: directory)
+                            return
+                        } else if command.tool == .chartread, case .measure(let condition, let expected, _) = self.printedStripOperation {
+                            guard let stripMeter, self.i1Pro3Connections()?.contains(stripMeter.connectionID) == true else {
+                                throw ArgumentError.invalid("The original meter disconnected before the strip scan completed.")
+                            }
+                            let url = directory.appendingPathComponent("strip.ti3")
+                            let measured = try PrintedStripChart.measuredPatchCount(at: url)
+                            guard measured <= expected else { throw ArgumentError.invalid("The result has more patches than the chart layout.") }
+                            self.printedStripResult = PrintedStripResult(url: url, measured: measured, total: expected,
+                                                                        condition: condition, meterSerial: stripMeter.serial)
+                            self.notice = measured == expected ? "Strip measurements saved" : "Partial strip measurements saved"
+                        }
                     } catch {
                         self.queue = []
                         self.finish(success: false)
@@ -1967,6 +2208,7 @@ final class StudioModel: ObservableObject {
                     if command.expectedFiles.contains("monitor.icc") { self.lastProfile = directory.appendingPathComponent("monitor.icc") }
                     self.nextCommand()
                 })
+            if let stripMeter { watchInstrument(stripMeter.connectionID) }
         } catch { queue = []; finish(success: false); self.error = error.localizedDescription }
     }
 
@@ -2172,6 +2414,19 @@ final class StudioModel: ObservableObject {
             } catch { succeeded = false; self.error = "The correction output could not be validated: " + error.localizedDescription }
         }
         pendingCorrectionURL = nil
+        if let operation = printedStripOperation, success, !cancelled, let directory = currentDirectory {
+            switch operation {
+            case .create:
+                printedStripLayout = directory.appendingPathComponent("strip.ti2")
+                printedStripImage = directory.appendingPathComponent("strip.tif")
+                notice = "Chart ready to print"
+            case .measure:
+                break
+            }
+        }
+        printedStripOperation = nil
+        printedStripMeter = nil
+        printedStripActive = false
         status = sessionFailure != nil ? "Failed" : cancelled ? "Stopped" : succeeded ? "Complete" : "Failed"
         currentTitle = status == "Failed" ? "Session needs attention" : cancelled ? "Session stopped" : correctionCompleted ? "Correction saved" : notice ?? "Session complete"
         try? logHandle?.close(); logHandle = nil
@@ -2198,6 +2453,7 @@ final class StudioModel: ObservableObject {
             else { Task { await endDirectMeasurement() } }
             return
         }
+        if let printedStripMeterTask { printedStripMeterTask.cancel(); return }
         correlationTask?.cancel()
         instrumentWatch?.cancel()
         runner.cancel(); patchRunner.cancel()

@@ -11,6 +11,20 @@ public enum NativeSpectralGrid: String, CaseIterable, Codable, Sendable {
     public var sampleCount: Int { self == .standard ? 36 : 106 }
 }
 
+public enum NativeDisplayExposure: String, CaseIterable, Identifiable, Codable, Sendable {
+    case standard
+    case extendedDark
+
+    public var id: String { rawValue }
+    public var title: String { self == .standard ? "Standard" : "Extended dark patches" }
+
+    func integrationBudget(for exposure: Double) -> Double {
+        // Exposure comes from the detector preview. A long per-frame exposure
+        // identifies a dim patch without relying on the display's RGB encoding.
+        self == .extendedDark && exposure >= 0.15 ? 6 : 1
+    }
+}
+
 public struct NativeMeterReading: Codable, Sendable {
     public let x: Double
     public let y: Double
@@ -166,19 +180,20 @@ public actor NativeI1Pro3Plus {
     }
 
     public func measure(grid: NativeSpectralGrid = .standard, slitFunction: SlitFunction? = nil,
-                        observer: NativeObserver = .standard) throws -> NativeMeterReading {
+                        observer: NativeObserver = .standard, exposure: NativeDisplayExposure = .standard) throws -> NativeMeterReading {
         if let slitFunction {
             try validateSlitFunction(slitFunction, mode: .emissive)
-            let spectra = try captureSpectra(includeFine: true)
+            let spectra = try captureSpectra(includeFine: true, displayExposure: exposure)
             return try observer.reweight(slitFunction.emissiveReading(spectrum: spectra.fine))
         }
-        let spectra = try captureSpectra(includeFine: grid == .fine)
+        let spectra = try captureSpectra(includeFine: grid == .fine, displayExposure: exposure)
         return try observer.reweight(CIE1931.reading(spectrum: grid == .standard ? spectra.standard : spectra.fine, grid: grid))
     }
 
-    public func measureSlitComparison(using slit: SlitFunction, observer: NativeObserver = .standard) throws -> SlitFunctionComparison {
+    public func measureSlitComparison(using slit: SlitFunction, observer: NativeObserver = .standard,
+                                      exposure: NativeDisplayExposure = .standard) throws -> SlitFunctionComparison {
         try validateSlitFunction(slit, mode: .emissive)
-        let spectra = try captureSpectra(includeFine: true)
+        let spectra = try captureSpectra(includeFine: true, displayExposure: exposure)
         return try SlitFunctionComparison(spectrum: spectra.fine, slit: slit, observer: observer)
     }
 
@@ -430,7 +445,8 @@ public actor NativeI1Pro3Plus {
         }
     }
 
-    private func captureSpectra(includeFine: Bool, ambient: Bool = false) throws -> (standard: [Double], fine: [Double]) {
+    private func captureSpectra(includeFine: Bool, ambient: Bool = false,
+                                displayExposure: NativeDisplayExposure = .standard) throws -> (standard: [Double], fine: [Double]) {
         guard let usb, let factory, let calibration else { throw invalid("Calibrate the meter on its tile first.") }
         guard calibration.created.duration(to: .now) < .seconds(30 * 60) else {
             throw invalid("The spectrometer calibration expired. Recalibrate on its tile.")
@@ -453,7 +469,8 @@ public actor NativeI1Pro3Plus {
         var exposureTicks = ticks(for: min(2, desired))
         for _ in 0..<3 {
             let exposure = seconds(exposureTicks)
-            let sampleCount = min(200, max(2, Int(ceil((ambient ? 2.0 : 1.0) / exposure))))
+            let budget = ambient ? 2.0 : displayExposure.integrationBudget(for: exposure)
+            let sampleCount = min(200, max(2, Int(ceil(budget / exposure))))
             let frames = try capture(usb, ticks: exposureTicks, count: sampleCount)
             let shield = frames.reduce(0.0) { $0 + $1[0] } / Double(frames.count)
             let dark = calibration.dark(shield: shield, seconds: exposure)
