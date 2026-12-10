@@ -4,6 +4,7 @@ import ArgyllCore
 
 @main
 struct ArgyllStudioApp: App {
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var model = StudioModel()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
@@ -21,13 +22,15 @@ struct ArgyllStudioApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: "studio") {
             StudioView(model: model)
+                .disabled(model.quitState != .idle)
                 .preferredColorScheme(.dark)
                 .tint(Palette.accent)
                 .frame(minWidth: 1120, minHeight: 780)
                 .onAppear {
                     delegate.model = model
+                    delegate.openStudioWindow = { [openWindow] in openWindow(id: "studio") }
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
                     delegate.recoverDisplay { model.refresh(discoverLegacy: false) }
@@ -35,7 +38,10 @@ struct ArgyllStudioApp: App {
                 .onChange(of: model.useNativeCalibration) { _, native in
                     if !native, model.discovery.displays.isEmpty { model.refresh() }
                 }
-                .alert("Session needs attention", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+                .alert("Session needs attention", isPresented: Binding(
+                    get: { model.quitState == .idle && model.error != nil },
+                    set: { if !$0 && model.quitState == .idle { model.error = nil } }
+                )) {
                     if model.hasPendingReadingArchives {
                         Button("Retry saving readings") { model.retryReadingArchives() }
                     }
@@ -62,8 +68,12 @@ struct ArgyllStudioApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: StudioModel?
+    var openStudioWindow: (() -> Void)?
+    private var pendingQuitReply: ((Bool) -> Void)?
+    private var answerStandaloneAlert: ((NSButton) -> Void)?
+
     func recoverDisplay(completion: @escaping () -> Void = {}) {
-        guard let model, !model.running, !model.detecting else { return }
+        guard let model, model.quitState == .idle, !model.running, !model.detecting else { return }
         do {
             let journals = try NativeColorSyncCalibration.pendingJournals()
             guard !journals.isEmpty else { completion(); return }
@@ -78,25 +88,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidChangeScreenParameters(_ notification: Notification) { recoverDisplay() }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.running else { return .terminateNow }
-        let previousFailure = model.lastDisplayRestoreFailure
-        let alert = NSAlert(); alert.messageText = "Stop the active measurement session?"
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        model?.quitState != .pending
+    }
+
+    private func confirmStop() async -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Stop the active measurement session?"
         alert.informativeText = "Quitting will stop the session and any remaining profiling steps."
-        alert.addButton(withTitle: "Keep working"); alert.addButton(withTitle: "Stop and quit")
-        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        alert.addButton(withTitle: "Keep working")
+        let stopButton = alert.addButton(withTitle: "Stop and quit")
+        // Use a standalone alert so a system quit event can join a pending local
+        // confirmation, even when the last Studio window has already closed.
+        return await withCheckedContinuation { continuation in
+            alert.layout()
+            answerStandaloneAlert = { button in
+                alert.window.orderOut(nil)
+                continuation.resume(returning: button === stopButton)
+            }
+            for button in alert.buttons {
+                button.target = self
+                button.action = #selector(answerConfirmation(_:))
+            }
+            alert.window.styleMask.remove(.closable)
+            alert.window.level = .modalPanel
+            alert.window.center()
+            NSApp.activate(ignoringOtherApps: true)
+            alert.window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    @objc private func answerConfirmation(_ button: NSButton) {
+        let answer = answerStandaloneAlert
+        answerStandaloneAlert = nil
+        answer?(button)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let senderPID = event?.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value
+        let externalQuit = event?.eventClass == kCoreEventClass && event?.eventID == kAEQuitApplication
+            && senderPID != ProcessInfo.processInfo.processIdentifier
+        let reply: (Bool) -> Void = { sender.reply(toApplicationShouldTerminate: $0) }
+        return requestTermination(deferredReply: externalQuit ? reply : nil, confirmStop: {
+            await self.confirmStop()
+        }, reportRestoreFailure: { message in
+            let alert = NSAlert()
+            alert.messageText = "Display restoration needs attention"
+            alert.informativeText = message
+            alert.addButton(withTitle: "OK")
+            sender.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }, resume: {
+            if !sender.windows.contains(where: { ($0.isVisible || $0.isMiniaturized) && $0.canBecomeMain }) {
+                self.openStudioWindow?()
+            }
+        }, terminate: { sender.terminate(nil) })
+    }
+
+    func requestTermination(deferredReply: ((Bool) -> Void)? = nil, confirmStop: @escaping () async -> Bool,
+                            reportRestoreFailure: @escaping (String) -> Void, resume: @escaping () -> Void,
+                            terminate: @escaping () -> Void) -> NSApplication.TerminateReply {
+        guard let model, model.quitState != .approved,
+              model.quitState == .pending || model.running else { return .terminateNow }
+        // The sender of a quit Apple event (including loginwindow) needs the final decision.
+        if let deferredReply { pendingQuitReply = deferredReply }
+        let response: NSApplication.TerminateReply = pendingQuitReply == nil ? .terminateCancel : .terminateLater
+        guard model.quitState == .idle else { return response }
+        model.quitState = .pending
+        let previousFailure = model.lastDisplayRestoreFailure
         Task {
-            let restored = await model.stopForQuit(since: previousFailure)
-            sender.reply(toApplicationShouldTerminate: restored)
-            if !restored, !sender.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) {
-                let alert = NSAlert()
-                alert.messageText = "Display restoration needs attention"
-                alert.informativeText = model.error ?? "The previous display calibration could not be confirmed."
-                sender.activate(ignoringOtherApps: true)
-                alert.runModal()
+            let confirmed = await confirmStop()
+            let failure = confirmed ? await model.stopForQuit(since: previousFailure) : nil
+            let allowQuit = confirmed && failure == nil
+            let reply = pendingQuitReply
+            pendingQuitReply = nil
+            if allowQuit {
+                model.quitState = .approved
+                if let reply { reply(true) }
+                else { terminate() }
+            } else {
+                reply?(false)
+                if let failure {
+                    reportRestoreFailure(failure)
+                    if model.error == failure { model.error = nil }
+                }
+                model.quitState = .idle
+                resume()
             }
         }
-        return .terminateLater
+        return response
     }
 }

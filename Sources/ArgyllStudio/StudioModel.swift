@@ -279,6 +279,10 @@ final class StudioModel: ObservableObject {
     @Published var selectedProfileURL: URL?
     @Published var log = ""
     @Published var running = false
+    enum QuitState { case idle, pending, approved }
+    @Published var quitState: QuitState = .idle
+    private var canBeginOperation: Bool { quitState == .idle && !running && !detecting }
+    private var canBeginSession: Bool { canBeginOperation && !runner.isRunning && !patchRunner.isRunning }
     @Published var whiteSession = false
     @Published var showConsole = false
     @Published var currentTitle = "Ready when you are"
@@ -340,11 +344,13 @@ final class StudioModel: ObservableObject {
         sessionFailure = error.localizedDescription
     }
 
-    func stopForQuit(since previousFailure: UUID?) async -> Bool {
+    func stopForQuit(since previousFailure: UUID?) async -> String? {
         if running { stop() }
         while running { try? await Task.sleep(for: .milliseconds(100)) }
-        return lastDisplayRestoreFailure == previousFailure
+        guard lastDisplayRestoreFailure != previousFailure else { return nil }
+        return sessionFailure ?? "The previous display calibration could not be confirmed."
     }
+
     private var importedProfileURLs: [URL] = []
     private var pendingCorrectionURL: URL?
     private var pendingCorrectionObserver: String?
@@ -530,12 +536,12 @@ final class StudioModel: ObservableObject {
             && nativeOptions == nil && !checkingInstalledProfile ? slitComparisonPatch : .neutral
         return patch.rgb * (directPatchLevel / 100)
     }
-    var canStart: Bool { !running && !detecting && !runner.isRunning && !patchRunner.isRunning && available.contains(.dispcal) && calibrationPreviewError == nil }
+    var canStart: Bool { canBeginSession && available.contains(.dispcal) && calibrationPreviewError == nil }
     var canStartMeasurement: Bool {
         if measurementMode == .direct {
-            return !running && !detecting && !runner.isRunning && !patchRunner.isRunning
+            return canBeginSession
         }
-        return !running && !detecting && !runner.isRunning && !patchRunner.isRunning && available.contains(measurementMode.tool)
+        return canBeginSession && available.contains(measurementMode.tool)
             && (measurementMode != .spot || !showWhitePatch || available.contains(.dispwin))
             && measurementPreviewError == nil
     }
@@ -568,7 +574,7 @@ final class StudioModel: ObservableObject {
         } catch { return error.localizedDescription }
     }
     var canStartCorrection: Bool {
-        !running && !detecting && !runner.isRunning && !patchRunner.isRunning
+        canBeginSession
             && (usesNativeCorrelation || available.contains(.ccxxmake)) && correctionPreviewError == nil
     }
 
@@ -989,7 +995,7 @@ final class StudioModel: ObservableObject {
     }
 
     func refresh(discoverLegacy: Bool = true) {
-        guard !running, !detecting else { return }
+        guard canBeginOperation else { return }
         available = ToolLocator.available(in: binURL)
         refreshProfiles()
         if !discoverLegacy {
@@ -1019,7 +1025,7 @@ final class StudioModel: ObservableObject {
     }
 
     func loadHelp(extended: Bool = false) {
-        guard !running, !detecting else { return }
+        guard canBeginOperation else { return }
         detecting = true; helpText = ""
         helpFlag = extended ? "-??" : "-?"
         let token = UUID(); probeID = token
@@ -1086,7 +1092,7 @@ final class StudioModel: ObservableObject {
     }
 
     var canStartNativeMeasurement: Bool {
-        !running && !detecting && !runner.isRunning && !patchRunner.isRunning
+        canBeginSession
     }
 
     var canStartNativeCalibration: Bool {
@@ -1131,7 +1137,7 @@ final class StudioModel: ObservableObject {
     }
 
     func startWhiteMeasurement() {
-        guard !running, !detecting, !runner.isRunning, !patchRunner.isRunning else { return }
+        guard canBeginSession else { return }
         if measurementMode == .direct {
             startDirectMeasurement()
             return
@@ -1560,7 +1566,7 @@ final class StudioModel: ObservableObject {
         try encoder.encode(record).write(to: directory.appendingPathComponent("swatches.json"), options: .atomic)
     }
 
-    var canPreparePrintedStrip: Bool { !running && !detecting && !runner.isRunning && !patchRunner.isRunning }
+    var canPreparePrintedStrip: Bool { canBeginSession }
 
     func choosePrintedStripLayout() {
         guard canPreparePrintedStrip else { return }
@@ -1865,7 +1871,7 @@ final class StudioModel: ObservableObject {
     }
 
     func installNativeProfile(_ url: URL, report: NativeMonitorReport?) {
-        guard !running, !detecting else { return }
+        guard canBeginOperation else { return }
         running = true; cancelled = false; status = "Running"; error = nil; sessionFailure = nil
         notice = nil
         nativeInstalledProfileReport = nil; nativeInstalledProfileFolder = nil
@@ -1940,7 +1946,7 @@ final class StudioModel: ObservableObject {
 
     func performDisplayOperation(_ title: String, completion: @escaping () -> Void = {},
                                  operation: @escaping @MainActor () async throws -> Void) {
-        guard !running, !detecting else { return }
+        guard canBeginOperation else { return }
         running = true
         cancelled = false
         sessionFailure = nil
@@ -2024,7 +2030,7 @@ final class StudioModel: ObservableObject {
     }
 
     func runExpert() {
-        guard !running, !detecting else { return }
+        guard canBeginOperation else { return }
         do {
             let arguments = try Arguments.parse(expertArguments)
             let directory = URL(fileURLWithPath: expertDirectory, isDirectory: true)
@@ -2037,7 +2043,7 @@ final class StudioModel: ObservableObject {
     }
 
     func runProfile(_ url: URL, action: String) {
-        guard !running, !detecting else { return }
+        guard canBeginOperation else { return }
         do {
             let report = try nativeProfileReport(for: url)
             if report != nil || useNativeCalibration {
@@ -2114,7 +2120,7 @@ final class StudioModel: ObservableObject {
 
     private func run(_ plan: [Command], directory: URL, white: Bool = false, correctionOutput: URL? = nil,
                      printedStrip: PrintedStripOperation? = nil) {
-        guard !running, !detecting, !runner.isRunning, !patchRunner.isRunning else { return }
+        guard canBeginSession else { return }
         let missing = plan.map(\.tool).filter { !ToolLocator.isExecutable(binURL.appendingPathComponent($0.rawValue)) }
         guard missing.isEmpty else { error = "Missing tools: " + missing.map(\.rawValue).joined(separator: ", "); return }
         queue = plan; stageIndex = 0; stageCount = plan.count

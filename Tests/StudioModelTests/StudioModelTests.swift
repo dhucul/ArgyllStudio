@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 import Foundation
 @testable import ArgyllCore
 @testable import ArgyllStudio
@@ -1579,26 +1580,140 @@ extension StudioModelTests {
     }
 
     @MainActor
-    func testStopForQuitWaitsForRollbackAndRejectsAnUnrestoredDisplay() async throws {
+    func testActiveSessionQuitCoalescesRequestsAndAllowsRetryAfterKeepWorking() async throws {
         let f = try fixture()
         defer { f.cleanup() }
-        for failRestore in [true, false] {
-            let before = f.model.lastDisplayRestoreFailure
-            var started = false
-            f.model.performDisplayOperation("Profile assignment") {
-                started = true
-                do { try await Task.sleep(for: .seconds(5)) }
-                catch {
-                    if failRestore { throw NativeDisplayRestoreError(message: "Rollback failed") }
-                    throw error
-                }
-            }
-            try await waitUntil { started }
-            let canQuit = await f.model.stopForQuit(since: before)
-            XCTAssertEqual(canQuit, !failRestore)
-            XCTAssertEqual(f.model.status, failRestore ? "Failed" : "Stopped")
-            XCTAssertEqual(f.model.error, failRestore ? "Rollback failed" : nil)
+        let delegate = AppDelegate()
+        delegate.model = f.model
+        f.model.performDisplayOperation("Simulated measurement") { try await Task.sleep(for: .seconds(30)) }
+
+        var keptWorking = false
+        var didQuit = false
+        var prompts = 0
+        func requestQuit(confirm: Bool) -> NSApplication.TerminateReply {
+            delegate.requestTermination(confirmStop: {
+                prompts += 1
+                return confirm
+            }, reportRestoreFailure: { XCTFail($0) }, resume: { keptWorking = true }, terminate: {
+                XCTAssertFalse(f.model.running)
+                XCTAssertEqual(f.model.status, "Stopped")
+                didQuit = true
+            })
         }
+
+        XCTAssertEqual(requestQuit(confirm: false), .terminateCancel)
+        XCTAssertEqual(requestQuit(confirm: true), .terminateCancel)
+        try await waitUntil { keptWorking }
+        XCTAssertEqual(prompts, 1)
+        XCTAssertTrue(f.model.running)
+        XCTAssertFalse(didQuit)
+
+        XCTAssertEqual(requestQuit(confirm: true), .terminateCancel)
+        try await waitUntil { didQuit }
+        XCTAssertEqual(prompts, 2)
+        XCTAssertEqual(requestQuit(confirm: false), .terminateNow)
+    }
+
+    @MainActor
+    func testDeferredQuitRepliesToOriginalRequestAfterCleanupOrCancellation() async throws {
+        for confirm in [false, true] {
+            let f = try fixture()
+            defer { f.cleanup() }
+            let delegate = AppDelegate()
+            delegate.model = f.model
+            var attemptedSecondSession = false
+            f.model.performDisplayOperation("Simulated measurement", completion: {
+                guard f.model.quitState == .pending else { return }
+                attemptedSecondSession = true
+                XCTAssertFalse(f.model.canStartNativeMeasurement)
+                XCTAssertFalse(f.model.canStartCorrection)
+                XCTAssertFalse(f.model.canPreparePrintedStrip)
+                f.model.startAmbientMeasurement()
+                f.model.performDisplayOperation("Second assignment") { XCTFail("Started during quit") }
+                XCTAssertFalse(f.model.running)
+            }) { try await Task.sleep(for: .seconds(30)) }
+            var replies = [Bool]()
+            var resumed = false
+            let result = delegate.requestTermination(deferredReply: { replies.append($0) },
+                confirmStop: { confirm }, reportRestoreFailure: { XCTFail($0) },
+                resume: { resumed = true }, terminate: { XCTFail("Started a second quit request") })
+            XCTAssertEqual(result, .terminateLater)
+            XCTAssertTrue(replies.isEmpty)
+            try await waitUntil { !replies.isEmpty }
+            XCTAssertEqual(replies, [confirm])
+            XCTAssertEqual(resumed, !confirm)
+            XCTAssertEqual(f.model.running, !confirm)
+            XCTAssertEqual(attemptedSecondSession, confirm)
+            if !confirm {
+                f.model.stop()
+                try await waitUntil { !f.model.running }
+            }
+        }
+    }
+
+    @MainActor
+    func testSystemQuitJoinsLocalConfirmation() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let delegate = AppDelegate()
+        delegate.model = f.model
+        f.model.performDisplayOperation("Measurement") { try await Task.sleep(for: .seconds(30)) }
+
+        var decision: CheckedContinuation<Bool, Never>?
+        let local = delegate.requestTermination(confirmStop: {
+            await withCheckedContinuation { decision = $0 }
+        }, reportRestoreFailure: { XCTFail($0) }, resume: { XCTFail("Quit cancelled") },
+           terminate: { XCTFail("Started a second quit") })
+        XCTAssertEqual(local, .terminateCancel)
+        try await waitUntil { decision != nil }
+
+        var replies = [Bool]()
+        let system = delegate.requestTermination(deferredReply: { replies.append($0) },
+            confirmStop: { XCTFail("Showed a second prompt"); return false },
+            reportRestoreFailure: { XCTFail($0) }, resume: { XCTFail("Quit cancelled") },
+            terminate: { XCTFail("Started a second quit") })
+        XCTAssertEqual(system, .terminateLater)
+        XCTAssertTrue(replies.isEmpty)
+        decision?.resume(returning: true)
+        try await waitUntil { !replies.isEmpty }
+        XCTAssertEqual(replies, [true])
+        XCTAssertEqual(f.model.status, "Stopped")
+    }
+
+    @MainActor
+    func testFailedRollbackIsAcknowledgedBeforeRecoveryResumesAndQuitCanRetry() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let delegate = AppDelegate()
+        delegate.model = f.model
+        var started = false
+        f.model.performDisplayOperation("Profile assignment") {
+            started = true
+            do { try await Task.sleep(for: .seconds(30)) }
+            catch { throw NativeDisplayRestoreError(message: "Reconnect the original display") }
+        }
+        try await waitUntil { started }
+        var events = [String]()
+        let reply = delegate.requestTermination(deferredReply: { events.append("reply \($0)") },
+            confirmStop: { true }, reportRestoreFailure: { message in
+                XCTAssertFalse(f.model.running)
+                XCTAssertEqual(f.model.quitState, .pending)
+                delegate.recoverDisplay { XCTFail("Recovery ran before acknowledgement") }
+                XCTAssertEqual(f.model.error, message)
+                events.append(message)
+            }, resume: { events.append("resume") }, terminate: { XCTFail("Quit after rollback failure") })
+        XCTAssertEqual(reply, .terminateLater)
+        try await waitUntil { events.contains("resume") }
+        XCTAssertEqual(events, ["reply false", "Reconnect the original display", "resume"])
+        XCTAssertNil(f.model.error)
+        XCTAssertEqual(f.model.quitState, .idle)
+
+        f.model.performDisplayOperation("Retry") { try await Task.sleep(for: .seconds(30)) }
+        XCTAssertTrue(f.model.running)
+        XCTAssertEqual(delegate.requestTermination(confirmStop: { true }, reportRestoreFailure: { XCTFail($0) },
+            resume: { XCTFail("Previous failure blocked retry") }, terminate: { events.append("quit") }), .terminateCancel)
+        try await waitUntil { events.contains("quit") }
+        XCTAssertEqual(f.model.status, "Stopped")
     }
 
     @MainActor
