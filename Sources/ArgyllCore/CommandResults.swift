@@ -62,7 +62,7 @@ public enum CommandResults {
         case "cal":
             let text = try String(contentsOf: url, encoding: .utf8)
             // dispcal can append a second CGATS table with characterization data.
-            guard let end = text.range(of: #"(?m)^END_DATA[ \t]*(?=\r?$)"#, options: .regularExpression) else {
+            guard let end = text.range(of: #"(?m)^[ \t]*END_DATA[ \t]*(?:#[^\r\n]*)?(?=\r?$)"#, options: .regularExpression) else {
                 throw ArgumentError.invalid("The calibration curve table is incomplete.")
             }
             let table = try CGATSTable(text: String(text[..<end.upperBound]), signatures: ["CAL"], context: "Calibration curves")

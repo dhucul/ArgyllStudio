@@ -118,7 +118,7 @@ final class StudioModelTests: XCTestCase {
         output = Path('strip.ti3')
         assert output.exists() == resume
         rows = ['1 20 20 20', '2 30 30 30'] if resume else ['1 20 20 20']
-        output.write_text('CTI3\\nBEGIN_DATA_FORMAT\\nSAMPLE_ID XYZ_X XYZ_Y XYZ_Z\\nEND_DATA_FORMAT\\n'
+        output.write_text('CTI3\\nNUMBER_OF_FIELDS 4\\nBEGIN_DATA_FORMAT\\nSAMPLE_ID XYZ_X XYZ_Y XYZ_Z\\nEND_DATA_FORMAT\\n'
                           + f'NUMBER_OF_SETS {len(rows)}\\nBEGIN_DATA\\n'
                           + '\\n'.join(rows) + '\\nEND_DATA\\n')
         """)
@@ -397,7 +397,7 @@ final class StudioModelTests: XCTestCase {
         let savedURL = try XCTUnwrap(fixture.model.savedCorrectionURL)
         XCTAssertEqual(savedURL, fixture.model.inspectedCorrectionURL)
         XCTAssertTrue(fixture.model.notice?.contains(savedURL.path) == true)
-        XCTAssertTrue(fixture.model.completeSessionLog.contains("[Saved correction: \(savedURL.path)]"))
+        XCTAssertTrue(try fixture.model.completeSessionLog.contains("[Saved correction: \(savedURL.path)]"))
         XCTAssertTrue(fixture.model.log.contains("-f|reference.ti3"))
         XCTAssertTrue(fixture.model.settings.correction.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.model.currentDirectory!.appendingPathComponent("commands.txt").path))
@@ -760,21 +760,21 @@ final class StudioModelTests: XCTestCase {
         fixture.model.clearOutput()
         let firstCopy = fixture.root.appendingPathComponent("first-copy.ccmx")
         try fixture.model.saveCorrectionCopy(to: firstCopy)
-        let firstLog = fixture.model.completeSessionLog
+        let firstLog = try fixture.model.completeSessionLog
         XCTAssertTrue(firstLog.hasPrefix(originalLog), "Appending a copy event must preserve the measurement log")
         XCTAssertTrue(firstLog.contains("[Saved correction: \(firstCopy.path)]"))
         XCTAssertEqual(firstLog, try String(contentsOf: logURL, encoding: .utf8))
 
         fixture.model.clearOutput()
-        XCTAssertEqual(fixture.model.completeSessionLog, firstLog)
+        XCTAssertEqual(try fixture.model.completeSessionLog, firstLog)
         let secondCopy = fixture.root.appendingPathComponent("second-copy.ccmx")
         try fixture.model.saveCorrectionCopy(to: secondCopy)
-        let fullLog = fixture.model.completeSessionLog
+        let fullLog = try fixture.model.completeSessionLog
         XCTAssertTrue(fullLog.hasPrefix(firstLog))
         XCTAssertTrue(fullLog.contains("[Saved correction: \(secondCopy.path)]"))
         XCTAssertEqual(fullLog, try String(contentsOf: logURL, encoding: .utf8))
         fixture.model.clearOutput()
-        XCTAssertEqual(fixture.model.completeSessionLog, fullLog)
+        XCTAssertEqual(try fixture.model.completeSessionLog, fullLog)
     }
 
     @MainActor
@@ -859,7 +859,7 @@ final class StudioModelTests: XCTestCase {
         XCTAssertEqual(reading.observer, ObserverFile.appleSelection)
         XCTAssertEqual(reading.observerSHA256, file.sha256)
         XCTAssertTrue(fixture.model.log.contains("-Q|\(file.path)"))
-        XCTAssertTrue(fixture.model.completeSessionLog.contains(file.sha256))
+        XCTAssertTrue(try fixture.model.completeSessionLog.contains(file.sha256))
     }
 
     @MainActor
@@ -976,9 +976,12 @@ final class StudioModelTests: XCTestCase {
         fixture.model.send("a")
         try await waitUntil { !fixture.model.running }
         XCTAssertFalse(fixture.model.log.contains("before-clear"))
-        XCTAssertTrue(fixture.model.completeSessionLog.contains("before-clear"))
-        XCTAssertTrue(fixture.model.completeSessionLog.contains("White level = 123.45"))
+        XCTAssertTrue(try fixture.model.completeSessionLog.contains("before-clear"))
+        XCTAssertTrue(try fixture.model.completeSessionLog.contains("White level = 123.45"))
         XCTAssertEqual(fixture.model.latestReading?.luminance, 123.45)
+        let url = try XCTUnwrap(fixture.model.sessionLogURL)
+        try FileManager.default.removeItem(at: url)
+        XCTAssertThrowsError(try fixture.model.completeSessionLog)
         fixture.model.clearOutput()
         XCTAssertEqual(fixture.model.readings.count, 1)
     }
@@ -1206,7 +1209,7 @@ final class StudioModelTests: XCTestCase {
         XCTAssertEqual(fixture.model.status, "Failed")
         XCTAssertTrue(fixture.model.error?.contains("The instrument disconnected") == true)
         XCTAssertTrue(fixture.model.log.contains("dispcal exited with status 137"))
-        XCTAssertLessThan(fixture.model.completeSessionLog.utf8.count, 16_384)
+        XCTAssertLessThan(try fixture.model.completeSessionLog.utf8.count, 16_384)
 
         let correction = fixture.root.appendingPathComponent("test matrix.ccmx")
         fixture.model.settings.correction = correction.path

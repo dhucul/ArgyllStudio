@@ -15,7 +15,7 @@ public final class TerminalRunner {
     public func start(executable: URL, arguments: [String], directory: URL,
                       output: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) throws {
         guard !isRunning else { throw ArgumentError.invalid("A command is already running.") }
-        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+        guard ToolLocator.isExecutable(executable) else {
             throw ArgumentError.invalid("Executable not found: \(executable.path)")
         }
         var isDirectory: ObjCBool = false

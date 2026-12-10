@@ -24,6 +24,7 @@ final class NativeCorrelationCapture {
     private let filename: String
     private let onCancel: () -> Void
     private var patch: NativeDisplayPatch?
+    private var referenceSerial: UInt32?
     private var referenceReadings: [NativeMeterReading] = []
     private var colorimeterReadings: [NativeMeterReading] = []
     private var whiteVerification: [NativeMeterReading] = []
@@ -60,7 +61,11 @@ final class NativeCorrelationCapture {
 
     func connectReference() async throws {
         let meter = try await reference.connect()
+        guard meter.serial != 0, referenceSerial == nil || referenceSerial == meter.serial else {
+            throw ArgumentError.invalid("Reconnect the spectrometer used for the reference chart.")
+        }
         try slitFunction?.validate(meterSerial: meter.serial)
+        referenceSerial = meter.serial
     }
 
     func calibrateReference() async throws -> NativeI1Pro3Plus.CalibrationReport {
@@ -86,7 +91,7 @@ final class NativeCorrelationCapture {
         referenceReadings = try await measureChart(progress: progress, read: readReference)
         await reference.close()
         try checkDisplay()
-        try writeChart(referenceReadings, meter: DirectInstrument.spectrometer.rawValue, serial: nil, spectral: true, name: "reference.ti3")
+        try writeChart(referenceReadings, meter: DirectInstrument.spectrometer.rawValue, serial: referenceSerial.map { String($0) }, spectral: true, name: "reference.ti3")
         closePatch()
     }
 

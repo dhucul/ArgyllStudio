@@ -461,7 +461,11 @@ public actor NativeI1Pro3Plus {
             throw invalid("The meter temperature changed. Recalibrate on its tile.")
         }
         let previewCount = min(80, max(8, Int(0.12 / seconds(minimumTicks))))
-        let preview = try average(capture(usb, ticks: minimumTicks, count: previewCount))
+        let previewFrames = try capture(usb, ticks: minimumTicks, count: previewCount)
+        guard !previewFrames.contains(where: { $0.dropFirst().contains(65_535) }) else {
+            throw invalid("The spectrometer saturated at its shortest exposure.")
+        }
+        let preview = average(previewFrames)
         let previewDark = calibration.dark(shield: preview[0], seconds: seconds(minimumTicks))
         let maximum = zip(preview.dropFirst(), previewDark).map(-).max() ?? 0
         guard maximum < factory.saturation else { throw invalid("The spectrometer saturated at its shortest exposure.") }
@@ -474,7 +478,11 @@ public actor NativeI1Pro3Plus {
             let frames = try capture(usb, ticks: exposureTicks, count: sampleCount)
             let shield = frames.reduce(0.0) { $0 + $1[0] } / Double(frames.count)
             let dark = calibration.dark(shield: shield, seconds: exposure)
-            if frames.contains(where: { zip($0.dropFirst(), dark).contains(where: { $0 - $1 >= factory.saturation }) }) {
+            let saturated = frames.contains { frame in
+                let pixels = frame.dropFirst()
+                return pixels.contains(65_535) || zip(pixels, dark).contains { $0 - $1 >= factory.saturation }
+            }
+            if saturated {
                 guard exposureTicks > minimumTicks else { break }
                 exposureTicks = max(minimumTicks, exposureTicks / 2)
                 continue
@@ -874,6 +882,7 @@ enum CIE1931 {
                 left = right
             }
         }
+        guard xyz.allFinite else { throw invalid("The spectrum exceeds the supported XYZ range.") }
         return xyz
     }
 }

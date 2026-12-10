@@ -301,6 +301,7 @@ final class StudioModel: ObservableObject {
     private let probe = TerminalRunner()
     private var queue: [Command] = []
     private var cancelled = false
+    private var needsCompleteCommandOutput = false
     private var commandOutput = ""
     private var spotLine = ""
     private var awaitingSpotResult = false
@@ -315,6 +316,7 @@ final class StudioModel: ObservableObject {
     private var activeCorrectionPath = ""
     private var awakeToken: NSObjectProtocol?
     private var logHandle: FileHandle?
+    private var logWriteError: Error?
     private var probeID = UUID()
     private var sessionArchive = SessionReadingArchive()
     private var pendingArchives: [URL: SessionReadingArchive] = [:]
@@ -643,10 +645,7 @@ final class StudioModel: ObservableObject {
             status = "Running"; error = nil; notice = nil; log = ""; patchProgress = nil
             stageIndex = 0; stageCount = 0
             let logURL = directory.appendingPathComponent("correlation.log")
-            sessionLogURL = logURL
-            if FileManager.default.createFile(atPath: logURL.path, contents: nil) {
-                logHandle = try? FileHandle(forWritingTo: logURL)
-            }
+            openSessionLog(logURL)
             if modeled { appendLog("CCMX reference: i1Profiler model · Standard 10 nm · CIE 1931 2°\n") }
             awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
                                                                reason: "Capture paired monitor charts")
@@ -751,8 +750,13 @@ final class StudioModel: ObservableObject {
         nativeCorrelationTask = Task { [weak self] in
             guard let self else { return }
             defer { self.nativeCorrelationTask = nil }
-            do { try await operation() }
-            catch { await self.finishNativeCorrelationCapture(error: self.cancelled ? nil : error.localizedDescription) }
+            do {
+                try Task.checkCancellation()
+                try await operation()
+                if Task.isCancelled, self.nativeCorrelationStage != nil {
+                    await self.finishNativeCorrelationCapture()
+                }
+            } catch { await self.finishNativeCorrelationCapture(error: self.cancelled ? nil : error.localizedDescription) }
         }
     }
 
@@ -785,10 +789,7 @@ final class StudioModel: ObservableObject {
             currentDirectory = directory; currentTitle = "Fit monitor correction"
             status = "Running"; error = nil; notice = nil; log = ""
             let logURL = directory.appendingPathComponent("correlation.log")
-            sessionLogURL = logURL
-            if FileManager.default.createFile(atPath: logURL.path, contents: nil) {
-                logHandle = try? FileHandle(forWritingTo: logURL)
-            }
+            openSessionLog(logURL)
             appendLog("Fitting a native 3×3 matrix from paired absolute XYZ. Neutral patches at 0–10% are reserved for validation.\n")
             let work = Task.detached(priority: .userInitiated) {
                 let reference = try MonitorMeasurements(url: directory.appendingPathComponent("reference.ti3"))
@@ -1262,10 +1263,7 @@ final class StudioModel: ObservableObject {
             status = "Running"; error = nil; notice = nil
             stageIndex = 0; stageCount = 0; directReadings = []; log = ""; patchProgress = nil
             let logURL = directory.appendingPathComponent("native-meter.log")
-            sessionLogURL = logURL
-            if FileManager.default.createFile(atPath: logURL.path, contents: nil) {
-                logHandle = try? FileHandle(forWritingTo: logURL)
-            }
+            openSessionLog(logURL)
             awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
                                                                reason: "Direct USB measurement")
             directStage = .opening
@@ -1278,8 +1276,8 @@ final class StudioModel: ObservableObject {
                         try slitProfile.function.validate(meterSerial: meter.serial, mode: mode)
                         self.appendLog("Slit-function profile \(slitProfile.function.identifier).\n")
                     }
+                    self.directSpectrometerIdentity = meter
                     if kind != .display {
-                        self.directSpectrometerIdentity = meter
                         self.watchMeterAperture()
                     }
                     self.currentTitle = "Place the spectrometer on its calibration tile"
@@ -1462,7 +1460,7 @@ final class StudioModel: ObservableObject {
             guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == self.directDisplayID }) else {
                 throw ArgumentError.invalid("The selected display is disconnected.")
             }
-            let preset = slit.flatMap { _ in try? NativeColorSyncCalibration.presetIdentifier(display: self.directDisplayID) }
+            let preset = try slit.map { _ in try NativeColorSyncCalibration.presetIdentifier(display: self.directDisplayID) }
             let (reading, raw, comparison): (NativeMeterReading, NativeMeterReading?, SlitFunctionComparison?) =
                 try await patch.measure(rgb: rgb) {
                     if let slit {
@@ -1472,8 +1470,7 @@ final class StudioModel: ObservableObject {
                     let (reading, raw) = try await self.readDirectMeter(grid: grid, exposure: exposure)
                     return (reading, raw, nil)
                 }
-            if let preset, let current = try? NativeColorSyncCalibration.presetIdentifier(display: self.directDisplayID),
-               preset != current {
+            if let preset, try preset != NativeColorSyncCalibration.presetIdentifier(display: self.directDisplayID) {
                 throw ArgumentError.invalid("The display preset changed during the slit-function reading.")
             }
             try Task.checkCancellation()
@@ -1482,7 +1479,7 @@ final class StudioModel: ObservableObject {
                                       meterLuminanceMaximum: self.directInstrument.displayLuminanceRange?.upperBound)
             record.correctionPath = correction?.url.path ?? ""
             let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue,
-                                       meterSerial: slit.map { String($0.meterSerial) } ?? self.directColorimeterSerial,
+                                       meterSerial: self.directSpectrometerIdentity.map { String($0.serial) } ?? self.directColorimeterSerial,
                                        measurement: reading, uncorrectedMeasurement: raw, correctionPath: correction?.url.path,
                                        slitComparison: comparison, patchRGB: [rgb.x, rgb.y, rgb.z],
                                        displayName: screen.localizedName, displayPresetID: preset,
@@ -1929,6 +1926,8 @@ final class StudioModel: ObservableObject {
         let directory = try newSession(kind: "Installed ICC verification")
         try slit?.archive(in: directory)
         currentDirectory = directory
+        log = ""
+        openSessionLog(directory.appendingPathComponent("verification.log"))
         pendingNativeProfileCheck = InstalledProfileCheck(source: source, session: report, slitFunction: slit?.function, observer: observer)
         nativeWorkflowActive = true
         page = .calibration
@@ -2116,7 +2115,7 @@ final class StudioModel: ObservableObject {
     private func run(_ plan: [Command], directory: URL, white: Bool = false, correctionOutput: URL? = nil,
                      printedStrip: PrintedStripOperation? = nil) {
         guard !running, !detecting, !runner.isRunning, !patchRunner.isRunning else { return }
-        let missing = plan.map(\.tool).filter { !FileManager.default.isExecutableFile(atPath: binURL.appendingPathComponent($0.rawValue).path) }
+        let missing = plan.map(\.tool).filter { !ToolLocator.isExecutable(binURL.appendingPathComponent($0.rawValue)) }
         guard missing.isEmpty else { error = "Missing tools: " + missing.map(\.rawValue).joined(separator: ", "); return }
         queue = plan; stageIndex = 0; stageCount = plan.count
         cancelled = false; sessionFailure = nil; running = true; whiteSession = white
@@ -2134,8 +2133,7 @@ final class StudioModel: ObservableObject {
         sessionArchive = SessionReadingArchive()
         // Unique log filenames also protect existing files in expert working folders.
         let logURL = directory.appendingPathComponent("ArgyllStudio-\(UUID().uuidString.prefix(8)).log")
-        sessionLogURL = logURL
-        if FileManager.default.createFile(atPath: logURL.path, contents: nil) { logHandle = try? FileHandle(forWritingTo: logURL) }
+        openSessionLog(logURL)
         if white { appendLog("[Observer: \(activeObserverName); data SHA-256: \(activeObserverSHA256 ?? (CIEObserver(rawValue: activeObserver) != nil ? "built-in" : "not recorded"))]\n") }
         status = "Running"; notice = nil; error = nil; waitingForInput = false
         inputFocusRequest += 1
@@ -2146,6 +2144,8 @@ final class StudioModel: ObservableObject {
     private func nextCommand() {
         guard !cancelled, !queue.isEmpty, let directory = currentDirectory else { finish(success: !cancelled); return }
         let command = queue.removeFirst()
+        needsCompleteCommandOutput = (whiteSession && activeMeasurementMode != .spot)
+            || command.tool == .dispwin || command.isHelpRequest
         stageIndex += 1; currentTitle = command.title; commandOutput = ""; patchProgress = nil
         let stripMeter = command.tool == .chartread && !command.isHelpRequest ? printedStripMeter : nil
         if let stripMeter, i1Pro3Connections() != [stripMeter.connectionID] {
@@ -2273,7 +2273,7 @@ final class StudioModel: ObservableObject {
             instrumentOutputTail = String(recent.suffix(160))
         }
         let spot = whiteSession && activeMeasurementMode == .spot
-        if spot || correctionSession {
+        if !needsCompleteCommandOutput || spot || correctionSession {
             commandOutput = String((commandOutput + text).suffix(4000))
         } else {
             commandOutput += text
@@ -2483,7 +2483,9 @@ final class StudioModel: ObservableObject {
         printedStripActive = false
         status = sessionFailure != nil ? "Failed" : cancelled ? "Stopped" : succeeded ? "Complete" : "Failed"
         currentTitle = status == "Failed" ? "Session needs attention" : cancelled ? "Session stopped" : correctionCompleted ? "Correction saved" : notice ?? "Session complete"
-        try? logHandle?.close(); logHandle = nil
+        do { try logHandle?.close() }
+        catch { logWriteError = error }
+        logHandle = nil
         refreshProfiles()
     }
 
@@ -2569,24 +2571,39 @@ final class StudioModel: ObservableObject {
         }
     }
     func clearOutput() { log = "" }
-    var completeSessionLog: String {
-        if let url = sessionLogURL, let saved = try? String(contentsOf: url, encoding: .utf8) { return saved }
-        return log
+    private func openSessionLog(_ url: URL) {
+        sessionLogURL = url
+        logHandle = nil
+        logWriteError = nil
+        do {
+            try Data().write(to: url, options: .withoutOverwriting)
+            logHandle = try FileHandle(forWritingTo: url)
+        } catch { logWriteError = error }
     }
+
+    var completeSessionLog: String {
+        get throws {
+            if let logWriteError {
+                throw ArgumentError.invalid("The session log is incomplete. " + logWriteError.localizedDescription)
+            }
+            guard let url = sessionLogURL else { return log }
+            return try String(contentsOf: url, encoding: .utf8)
+        }
+    }
+
     func appendLog(_ value: String) {
-        // Bound the live view; the complete output is also streamed into the session file.
-        if let data = value.data(using: .utf8) {
-            if let handle = logHandle {
-                try? handle.write(contentsOf: data)
-            } else if !running, let url = sessionLogURL {
-                // Copy/export actions can add entries after finish() closes the session handle.
-                do {
+        if logWriteError == nil {
+            do {
+                let data = Data(value.utf8)
+                if let logHandle {
+                    try logHandle.write(contentsOf: data)
+                } else if !running, let url = sessionLogURL {
                     let handle = try FileHandle(forWritingTo: url)
                     defer { try? handle.close() }
                     try handle.seekToEnd()
                     try handle.write(contentsOf: data)
-                } catch { /* Keep the live console available if the log is no longer writable. */ }
-            }
+                }
+            } catch { logWriteError = error }
         }
         log += value
         if log.count > 300000 { log = String(log.suffix(250000)) }

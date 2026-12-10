@@ -10,17 +10,33 @@ struct CGATSTable {
     private typealias Token = (value: String, quoted: Bool)
 
     init(text: String, signatures: Set<String>, context: String, allowsCalibration: Bool = false) throws {
-        let clean = text.replacingOccurrences(of: "\u{feff}", with: "")
+        let clean = text.hasPrefix("\u{feff}") ? String(text.dropFirst()) : text
         let regex = try NSRegularExpression(pattern: #""[^"\r\n]*"|#[^\r\n]*|[^\s#]+"#)
         var tokens: [Token] = []
+        var malformedQuote = false
         regex.enumerateMatches(in: clean, range: NSRange(clean.startIndex..., in: clean)) { match, _, stop in
             if Task.isCancelled { stop.pointee = true; return }
             guard let match, let range = Range(match.range, in: clean) else { return }
             let value = String(clean[range])
             guard !value.hasPrefix("#") else { return }
-            tokens.append((value.trimmingCharacters(in: CharacterSet(charactersIn: "\"")), value.hasPrefix("\"")))
+            if value.hasPrefix("\"") {
+                guard value.count >= 2, value.hasSuffix("\"") else {
+                    malformedQuote = true
+                    stop.pointee = true
+                    return
+                }
+                tokens.append((String(value.dropFirst().dropLast()), true))
+            } else {
+                guard !value.contains("\"") else {
+                    malformedQuote = true
+                    stop.pointee = true
+                    return
+                }
+                tokens.append((value, false))
+            }
         }
         try Task.checkCancellation()
+        guard !malformedQuote else { throw ArgumentError.invalid(context + ": malformed quoted field.") }
         var remaining = tokens[...]
         self = try Self.parse(&remaining, signatures: signatures, context: context)
         if allowsCalibration, !remaining.isEmpty {

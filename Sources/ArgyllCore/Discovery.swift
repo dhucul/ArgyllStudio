@@ -43,19 +43,22 @@ public enum ToolLocator {
     public static func directory(candidates: [String]) -> URL? {
         candidates.filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0, isDirectory: true) }
             .first { directory in requiredTools.allSatisfy { tool in
-                let path = directory.appendingPathComponent(tool.rawValue).path
-                var isDirectory: ObjCBool = false
-                return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
-                    && !isDirectory.boolValue && FileManager.default.isExecutableFile(atPath: path)
+                isExecutable(directory.appendingPathComponent(tool.rawValue))
             } }
     }
     public static func available(in directory: URL) -> [ArgyllTool] {
-        ArgyllTool.allCases.filter { FileManager.default.isExecutableFile(atPath: directory.appendingPathComponent($0.rawValue).path) }
+        ArgyllTool.allCases.filter { isExecutable(directory.appendingPathComponent($0.rawValue)) }
+    }
+
+    public static func isExecutable(_ url: URL) -> Bool {
+        let target = url.resolvingSymlinksInPath()
+        return (try? target.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            && FileManager.default.isExecutableFile(atPath: target.path)
     }
 
     public static func homebrewVersion(in directory: URL) -> String? {
         let executable = directory.appendingPathComponent(ArgyllTool.dispcal.rawValue)
-        guard FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
+        guard isExecutable(executable) else { return nil }
         let bin = executable.resolvingSymlinksInPath().deletingLastPathComponent()
         let keg = bin.deletingLastPathComponent()
         let formula = keg.deletingLastPathComponent()
@@ -111,7 +114,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public static func csv(_ readings: [WhiteReading]) -> String {
         let formatter = ISO8601DateFormatter()
         func cell(_ value: String) -> String {
-            value.contains(where: { ",\n\r\"".contains($0) }) ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
+            value.rangeOfCharacter(from: CharacterSet(charactersIn: ",\n\r\"")) != nil ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
         }
         let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K,Over range\n"
         return header + readings.map { reading in
@@ -166,22 +169,24 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         return luminance >= 0 && x >= 0 && y >= 0 && x + y <= 1 && (luminance == 0 || y > 0)
     }
 
-    public init?(output: String, observer: String = "1931_2") {
+    public init?(output: String, observer: String? = nil) {
         let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
         // spotread -e -x prints absolute Y followed by chromaticity x and y.
         guard let values = TextMatch.groups("Yxy\\s*[:=]?\\s*" + number + "\\s+" + number + "\\s+" + number + #"(?=$|[\s,])"#, in: output),
               let luminance = Double(values[0]), let x = Double(values[1]), let y = Double(values[2]),
-              Self.validWhite(luminance, x: x, y: y, observer: observer) else { return nil }
+              Self.validWhite(luminance, x: x, y: y, observer: observer ?? "1931_2") else { return nil }
+        self.observer = observer
         self.luminance = luminance; self.x = x; self.y = y
         self.cct = Self.temperature(in: output)
         self.source = output
     }
-    public init?(reportOutput: String, method: String, observer: String = "1931_2") {
+    public init?(reportOutput: String, method: String, observer: String? = nil) {
         let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
         guard let white = TextMatch.first(#"White\s+level\s*=\s*"# + number + #"(?=$|[\s,])"#, in: reportOutput).flatMap(Double.init),
               let xy = TextMatch.groups(#"White\s+chromaticity\s+coordinates\s+"# + number + #"\s*,\s*"# + number + #"(?=$|[\s,])"#, in: reportOutput),
               let x = Double(xy[0]), let y = Double(xy[1]),
-              Self.validWhite(white, x: x, y: y, observer: observer) else { return nil }
+              Self.validWhite(white, x: x, y: y, observer: observer ?? "1931_2") else { return nil }
+        self.observer = observer
         self.luminance = white; self.x = x; self.y = y
         self.cct = TextMatch.first(#"White\s+Correlated\s+Color\s+Temperature\s*=\s*"# + number + #"(?=K?($|[\s,]))"#, in: reportOutput)
             .flatMap(Double.init).flatMap { $0.isFinite ? $0 : nil }

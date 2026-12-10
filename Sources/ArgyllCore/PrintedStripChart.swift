@@ -41,7 +41,8 @@ public enum PrintedStripChart {
 
     public static func measuredPatchCount(at url: URL, layout: URL? = nil) throws -> Int {
         let table = try readTable(at: url, signature: "CTI3", context: "Strip measurements")
-        guard let count = table.metadata["NUMBER_OF_SETS"].flatMap(Int.init), count > 0,
+        guard table.metadata["NUMBER_OF_FIELDS"].flatMap(Int.init) == table.fields.count,
+              let count = table.metadata["NUMBER_OF_SETS"].flatMap(Int.init), count > 0,
               let idColumn = table.fields.firstIndex(of: "SAMPLE_ID"),
               let x = table.fields.firstIndex(of: "XYZ_X"), let y = table.fields.firstIndex(of: "XYZ_Y"),
               let z = table.fields.firstIndex(of: "XYZ_Z"),
@@ -65,7 +66,7 @@ public enum PrintedStripChart {
     private static func readTable(at url: URL, signature: String, context: String) throws -> CGATSTable {
         let text = try String(contentsOf: url, encoding: .utf8)
         // Argyll may append a CAL table after the chart's primary table.
-        guard let end = text.range(of: #"(?m)^END_DATA[ \t]*(?=\r?$)"#, options: .regularExpression) else {
+        guard let end = text.range(of: #"(?m)^[ \t]*END_DATA[ \t]*(?:#[^\r\n]*)?(?=\r?$)"#, options: .regularExpression) else {
             throw ArgumentError.invalid("\(context) has an incomplete data table.")
         }
         let table = try CGATSTable(text: String(text[..<end.upperBound]), signatures: [signature], context: context)

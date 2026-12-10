@@ -8,13 +8,22 @@ public struct CMFDocument {
     public let normalization: Double
 
     public init(text: String, csv: Bool = false) throws {
-        let clean = text.replacingOccurrences(of: "\u{feff}", with: "")
+        let clean = text.hasPrefix("\u{feff}") ? String(text.dropFirst()) : text
         var wavelengths: [Double] = [], curves: [[Double]] = [], normalization = 1.0
         func invalid(_ message: String) -> ArgumentError { .invalid("Observer file: " + message) }
         if csv {
             let lines = clean.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
             guard !lines.isEmpty else { throw invalid("the CSV is empty.") }
-            var rows = lines.map { $0.components(separatedBy: ",").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t\"")) } }
+            var rows = try lines.map { line in
+                try line.components(separatedBy: ",").map { cell in
+                    let value = cell.trimmingCharacters(in: .whitespaces)
+                    if !value.contains("\"") { return value }
+                    guard value.count >= 2, value.first == "\"", value.last == "\"" else {
+                        throw invalid("A quoted CSV field must have matching quotes.")
+                    }
+                    return String(value.dropFirst().dropLast())
+                }
+            }
             if let first = rows.first, first.first.flatMap(Double.init) == nil {
                 let header = first.map { $0.lowercased() }
                 guard header.count == 4, ["wavelength", "wavelength_nm", "nm"].contains(header[0]),
@@ -48,9 +57,10 @@ public struct CMFDocument {
             wavelengths = (0..<bands).map { start + Double($0) * (end - start) / Double(bands - 1) }
             guard (end - start) / Double(bands - 1) >= 1 else { throw invalid("spectral intervals must be at least 1 nm.") }
             curves = [[], [], []]
+            let columnByName = Dictionary(uniqueKeysWithValues: zip(names, names.indices))
             for wavelength in wavelengths {
                 let name = String(format: "SPEC_%03d", Int(wavelength + 0.5))
-                guard let column = names.firstIndex(of: name) else { throw invalid("missing spectral field \(name).") }
+                guard let column = columnByName[name] else { throw invalid("missing spectral field \(name).") }
                 for channel in 0..<3 {
                     guard let value = Double(samples[channel * fields + column]) else { throw invalid("spectral sensitivities must be numeric.") }
                     curves[channel].append(value)
