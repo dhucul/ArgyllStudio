@@ -30,9 +30,9 @@ struct MeasurementView: View {
             Toggle("Show i1Profiler comparison", isOn: $model.showI1ProfilerComparison)
                 .toggleStyle(.checkbox)
         }
-        Panel(title: model.measurementMode == .direct ? "Patch measurement" : "White point & brightness", subtitle: model.whitePointReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
+        Panel(title: resultTitle, subtitle: model.whitePointReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
             HStack(alignment: .top, spacing: 30) {
-                Metric(label: luminanceLabel, value: model.whitePointReading.map { displayLuminance($0, digits: 1) } ?? "—", unit: model.whitePointReading?.luminanceUnit ?? (model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
+                Metric(label: luminanceLabel, value: model.whitePointReading.map { displayLuminance($0, digits: model.measurementMode == .direct ? 2 : 1) } ?? "—", unit: model.whitePointReading?.luminanceUnit ?? (model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
                 Metric(label: "Colour temperature", value: model.whitePointReading?.cct.map { String(format: "%.0f", $0) } ?? "—", unit: "K · CCT")
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
@@ -44,11 +44,16 @@ struct MeasurementView: View {
                     }.font(.system(size: 17, weight: .light, design: .monospaced))
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.padding(.vertical, 12)
+            if model.measurementMode == .direct, model.whitePointReading == nil {
+                Text(model.directPatchSettings.label)
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.secondary)
+            }
             if model.whitePointReading?.isAboveMeterLuminanceRange == true {
                 Hint(text: Self.overRangeNotice)
             } else if let notice = model.whiteReadoutNotice {
                 Hint(text: notice)
-            } else {
+            }
+            if model.whitePointReading != nil || (model.measurementMode != .direct && model.whiteReadoutNotice == nil) {
                 Text(model.whitePointReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
             }
             Text(model.whitePointReading?.observerDescription ?? model.settings.observerLabel)
@@ -123,7 +128,7 @@ struct MeasurementView: View {
             }
         }
         if !model.readings.isEmpty {
-            Panel(title: "Recent absolute readings", subtitle: "Last 100 retained") {
+            Panel(title: "Reading history", subtitle: "Last 100 readings across settings") {
                 HStack {
                     Text("TIME").frame(maxWidth: .infinity, alignment: .leading)
                     Text("METHOD").frame(width: 170, alignment: .leading)
@@ -137,7 +142,7 @@ struct MeasurementView: View {
                     HStack {
                         Text(reading.date.formatted(date: .omitted, time: .standard)).frame(maxWidth: .infinity, alignment: .leading)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(reading.method ?? "Spot measurement")
+                            Text(historyLabel(reading))
                             Text(reading.observerDescription).foregroundStyle(Palette.secondary)
                         }.frame(width: 170, alignment: .leading).lineLimit(1)
                             .help([
@@ -185,6 +190,9 @@ struct MeasurementView: View {
                             message: "Remove \(countLabel) from history and future CSV exports.",
                             buttonTitle: "Delete all")
                     }.buttonStyle(SmallButton())
+                    if model.greyscaleReadings.isEmpty || model.measurementMode != .direct {
+                        GreyscaleExportButton(model: model)
+                    }
                     Button("Export readings as CSV…") { model.exportReadings() }.buttonStyle(SmallButton())
                 }
             }
@@ -288,6 +296,8 @@ struct MeasurementView: View {
             }
             if !model.nativeWorkflowActive, !model.reflectiveSession, !model.ambientSession, model.directStage == .tile {
                 Text("Seat the spectrometer on its matching white calibration tile and click Calibrate on tile.")
+            } else if model.directStage == .reviewing, model.whitePointReading == nil {
+                Hint(text: "Choose Show patch to measure with these settings. Previous readings stay in Reading history.")
             } else if !model.nativeWorkflowActive, !model.reflectiveSession, !model.ambientSession, model.directStage == .ready {
                 Text("Align the meter’s measuring aperture with the center crossbar. The crossbar clears before each reading.")
             }
@@ -301,6 +311,21 @@ struct MeasurementView: View {
                 }
             }
         }
+    }
+
+    private var resultTitle: String {
+        guard model.measurementMode == .direct else { return "White point & brightness" }
+        if let reading = model.whitePointReading {
+            return reading.greyscalePercent == nil ? "Single patch result" : "Greyscale result"
+        }
+        return model.directPatchPlan == .greyscale ? "Automatic greyscale" : "Single patch"
+    }
+
+    private func historyLabel(_ reading: WhiteReading) -> String {
+        if let level = reading.greyscalePercent { return "Greyscale \(level)%" }
+        let method = reading.method ?? "Spot measurement"
+        let prefix = DisplayMeasurementMode.direct.rawValue + " · "
+        return method.hasPrefix(prefix) ? String(method.dropFirst(prefix.count)) : method
     }
 
     private var luminanceLabel: String {

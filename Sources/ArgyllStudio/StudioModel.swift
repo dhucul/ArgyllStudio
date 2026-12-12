@@ -155,7 +155,30 @@ extension UserDefaults: StudioPreferences {}
 @MainActor
 final class StudioModel: ObservableObject {
     @Published var page: Page = .calibration
-    @Published var settings = CalibrationSettings() { didSet { persist() } }
+    @Published var settings = CalibrationSettings() {
+        didSet {
+            persist()
+            guard ready, !running else { return }
+            let observerChanged = oldValue.observer != settings.observer ||
+                oldValue.selectedObserverFile != settings.selectedObserverFile
+            if observerChanged {
+                currentSwatch = nil
+                currentAmbientReading = nil
+            }
+            let correctionChanged = oldValue.correction != settings.correction
+            if measurementMode == .direct {
+                if observerChanged || (directInstrument.isColorimeter && correctionChanged) {
+                    directSettingsChanged()
+                }
+            } else if observerChanged || correctionChanged ||
+                        oldValue.instrument != settings.instrument || oldValue.display != settings.display ||
+                        oldValue.displayType != settings.displayType || oldValue.highResolution != settings.highResolution ||
+                        oldValue.blackBackground != settings.blackBackground || oldValue.videoRange != settings.videoRange ||
+                        oldValue.patchScale != settings.patchScale || (!isSpotMeasurement && oldValue.drift != settings.drift) {
+                clearWhitePresentation()
+            }
+        }
+    }
     @Published var correctionSettings = CorrectionSettings() {
         didSet {
             if !correctionSession, oldValue.kind != correctionSettings.kind || oldValue.source != correctionSettings.source {
@@ -192,15 +215,34 @@ final class StudioModel: ObservableObject {
     @Published var expertTool: ArgyllTool = .dispcal
     @Published var expertArguments = "-?"
     @Published var expertDirectory = ""
-    @Published var whiteExtra = ""
-    @Published var reportExtra = ""
-    @Published var measurementMode: DisplayMeasurementMode = .native
-    @Published var showWhitePatch = true
+    @Published var whiteExtra = "" {
+        didSet { if !running && isSpotMeasurement && oldValue != whiteExtra { clearWhitePresentation() } }
+    }
+    @Published var reportExtra = "" {
+        didSet {
+            if !running && !isSpotMeasurement && measurementMode != .direct && oldValue != reportExtra {
+                clearWhitePresentation()
+            }
+        }
+    }
+    @Published var measurementMode: DisplayMeasurementMode = .native {
+        didSet {
+            guard ready, !running, oldValue != measurementMode else { return }
+            // Device discovery selects Direct USB on launch. Keep its restored history visible.
+            if measurementMode == .direct, latestReading?.method?.hasPrefix(measurementMode.rawValue) == true { return }
+            clearWhitePresentation()
+        }
+    }
+    @Published var showWhitePatch = true {
+        didSet { if !running && isSpotMeasurement && oldValue != showWhitePatch { clearWhitePresentation() } }
+    }
     @Published private(set) var directStage: DirectMeasurementStage?
     @Published private var directMeasurementKind: DirectMeasurementKind = .display
     var reflectiveSession: Bool { directMeasurementKind == .swatch }
     var ambientSession: Bool { directMeasurementKind == .ambient }
     @Published private(set) var reflectiveReadings: [ReflectiveSwatchReading] = []
+    @Published private(set) var currentSwatch: ReflectiveSwatchReading?
+    @Published private(set) var currentAmbientReading: NativeAmbientReading?
     @Published private(set) var reflectiveDirectory: URL?
     @Published private(set) var densityPaper: ReflectiveSwatchReading?
     @Published private(set) var printedStripLayout: URL?
@@ -230,17 +272,29 @@ final class StudioModel: ObservableObject {
     @Published private(set) var ambientDiffuserConfirmed = false
     @Published var reflectiveCondition: ReflectiveCondition = .m2 {
         didSet {
-            if reflectiveCondition.usesPolarizer != oldValue.usesPolarizer { recalibrateReflection() }
+            guard oldValue != reflectiveCondition else { return }
+            currentSwatch = nil
+            if reflectiveCondition.usesPolarizer != oldValue.usesPolarizer {
+                recalibrateReflection()
+            } else if reflectiveSession, directStage == .ready {
+                currentTitle = "Measure a new swatch · " + reflectiveCondition.rawValue
+            }
         }
     }
-    @Published var directInstrument: DirectInstrument = .spectrometer
-    @Published var directDisplayID: UInt32 = 0
+    @Published var directInstrument: DirectInstrument = .spectrometer {
+        didSet { if oldValue != directInstrument { directSettingsChanged() } }
+    }
+    @Published var directDisplayID: UInt32 = 0 {
+        didSet { if oldValue != directDisplayID { directSettingsChanged() } }
+    }
     @Published var useNativeCalibration = true
     @Published var nativeWorkflowKind: NativeMonitorWorkflowKind = .calibrateAndProfile
     @Published var nativeTone: MonitorToneCurve = .gamma22
     @Published var nativeWhitePoint: MonitorWhitePoint = .d65
     @Published var showI1ProfilerComparison = false
-    @Published var nativeDisplayExposure: NativeDisplayExposure = .standard
+    @Published var nativeDisplayExposure: NativeDisplayExposure = .standard {
+        didSet { if directInstrument == .spectrometer && oldValue != nativeDisplayExposure { directSettingsChanged() } }
+    }
     @Published private(set) var i1ProfilerReference: I1ProfilerDisplayReference?
     @Published private(set) var i1ProfilerReferenceName: String?
     @Published private var i1ProfilerDisplaySpot: (id: UUID, patches: [MonitorPatchReading], range: ClosedRange<Double>?)?
@@ -257,23 +311,32 @@ final class StudioModel: ObservableObject {
     var installedProfileCheckSpectralGrid: NativeSpectralGrid? { pendingNativeProfileCheck?.session.verificationSpectralGrid }
     var installedProfileCheckObserver: String? { pendingNativeProfileCheck?.observer.identity.name }
     var installedProfileCheckSlitFunctionID: String? { pendingNativeProfileCheck?.session.verificationSlitFunctionID }
-    @Published var directSpectralGrid: NativeSpectralGrid = .standard { didSet { persist() } }
-    @Published var bypassDirectCalibration = false
+    @Published var directSpectralGrid: NativeSpectralGrid = .standard {
+        didSet {
+            persist()
+            if oldValue != directSpectralGrid, directInstrument == .spectrometer, emissiveSlitProfile == nil {
+                directSettingsChanged()
+            }
+        }
+    }
+    @Published var bypassDirectCalibration = false {
+        didSet { if oldValue != bypassDirectCalibration { directSettingsChanged() } }
+    }
     @Published var bypassCorrectionCalibration = false
     @Published var bypassProfileCalibration = false
     var useProfileCurveBypass: Bool {
         nativeWorkflowKind == .profile && !checkingInstalledProfile && bypassProfileCalibration
     }
     @Published var automaticGreyscale = false {
-        didSet { directPatch?.update(rgb: directSpotRGB) }
+        didSet { if oldValue != automaticGreyscale { directSettingsChanged() } }
     }
     @Published private(set) var greyscaleReadings: [GreyscaleReading] = []
     @Published private(set) var calibrationGreyscaleActive = false
     @Published var directPatchLevel = 100.0 {
-        didSet { directPatch?.update(rgb: directSpotRGB) }
+        didSet { if !automaticGreyscale && oldValue != directPatchLevel { directSettingsChanged() } }
     }
     @Published var slitComparisonPatch: SlitComparisonPatch = .neutral {
-        didSet { directPatch?.update(rgb: directSpotRGB) }
+        didSet { if !automaticGreyscale && directInstrument == .spectrometer && emissiveSlitProfile != nil && oldValue != slitComparisonPatch { directSettingsChanged() } }
     }
     @Published private var slitProfiles: [SlitFunction.Mode: SlitFunctionProfile] = [:]
     var slitFunctionProfileName: String? { slitProfileName(mode: .emissive) }
@@ -574,6 +637,48 @@ final class StudioModel: ObservableObject {
         return .single(level: directPatchLevel, colour: patch)
     }
     private var directSpotRGB: SIMD3<Double> { directPatchPlan.steps[0].rgb }
+
+    var directPatchSettings: DirectPatchSettings {
+        let spectral = directInstrument == .spectrometer
+        return DirectPatchSettings(plan: directPatchPlan,
+                                   bypass: !calibrationGreyscaleActive && bypassDirectCalibration,
+                                   grid: spectral ? emissiveSpectralGrid : nil,
+                                   exposure: spectral ? nativeDisplayExposure : nil)
+    }
+
+    // Only reset the presentation. The session archive, meter calibration, and
+    // saved history remain valid when the next capture uses different settings.
+    private func clearWhitePresentation() {
+        latestReading = nil
+        greyscaleReadings = []
+        latestSlitComparison = nil
+        slitComparisonResults = nil
+        i1ProfilerDisplaySpot = nil
+        commandReadoutNotice = nil
+    }
+
+    // Calibration can publish Direct USB results while White point is set to a legacy method.
+    private var presentingDirectMeasurement: Bool {
+        measurementMode == .direct || latestReading?.method?.hasPrefix(DisplayMeasurementMode.direct.rawValue) == true
+    }
+
+    private func directSettingsChanged() {
+        guard ready else { return }
+        if directStage == nil {
+            // Another workflow may be running. Only invalidate the displayed result.
+            if presentingDirectMeasurement { clearWhitePresentation() }
+            return
+        }
+        guard canAdjustDirectSpotPatch else { return }
+        clearWhitePresentation()
+        if directStage == .ready {
+            directPatch?.update(rgb: directSpotRGB)
+            currentTitle = "Ready · " + directPatchSettings.label
+        } else if directStage == .reviewing {
+            currentTitle = "Show patch · " + directPatchSettings.label
+        }
+    }
+
     var canStart: Bool { canBeginSession && available.contains(.dispcal) && calibrationPreviewError == nil }
     var canStartMeasurement: Bool {
         if measurementMode == .direct {
@@ -1305,17 +1410,17 @@ final class StudioModel: ObservableObject {
             case .swatch:
                 reflectiveDirectory = directory
                 reflectiveReadings = []
+                currentSwatch = nil
                 densityPaper = nil
                 showConsole = false
             case .ambient:
                 ambientDirectory = directory
                 ambientReadings = []
+                currentAmbientReading = nil
                 showConsole = false
             case .display:
-                latestReading = nil; commandReadoutNotice = nil; sessionArchive = SessionReadingArchive()
-                greyscaleReadings = []
-                i1ProfilerDisplaySpot = nil
-                latestSlitComparison = nil; slitComparisonResults = nil
+                clearWhitePresentation()
+                sessionArchive = SessionReadingArchive()
             }
             if options != nil {
                 lastProfile = nil; nativeMonitorReport = nil; nativeMonitorFolder = nil
@@ -1514,16 +1619,16 @@ final class StudioModel: ObservableObject {
     func takeDirectReading() {
         guard directStage == .ready, nativeOptions == nil, !checkingInstalledProfile,
               let patch = directPatch, let directory = currentDirectory else { return }
-        let plan = directPatchPlan
+        let captureSettings = directPatchSettings
+        let plan = captureSettings.plan
         let fromCalibration = calibrationGreyscaleActive
-        let bypass = !fromCalibration && bypassDirectCalibration
-        let grid = directSpectralGrid
+        let bypass = captureSettings.bypass
+        let grid = captureSettings.grid ?? .standard
         let slit = directInstrument == .spectrometer ? emissiveSlitProfile?.function : nil
-        let exposure = nativeDisplayExposure
+        let exposure = captureSettings.exposure ?? .standard
         directStage = .reading
-        currentTitle = "Measure the display patch"
-        greyscaleReadings = []
-        i1ProfilerDisplaySpot = nil
+        clearWhitePresentation()
+        currentTitle = "Measuring · " + captureSettings.label
         runDirectOperation {
             guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == self.directDisplayID }) else {
                 throw ArgumentError.invalid("The selected display is disconnected.")
@@ -1541,6 +1646,7 @@ final class StudioModel: ObservableObject {
                                           meterLuminanceMaximum: self.directInstrument.displayLuminanceRange?.upperBound,
                                           calibrationCurvesBypassed: bypass)
                 record.date = date
+                record.method = captureSettings.method
                 if let comparison {
                     record.method? += " · " + comparison.primaryLabel(forCalibration: fromCalibration)
                 }
@@ -1552,7 +1658,7 @@ final class StudioModel: ObservableObject {
                                          measurement: reading, uncorrectedMeasurement: raw, correctionPath: self.directCorrection?.url.path,
                                          slitComparison: comparison, patchRGB: [rgb.x, rgb.y, rgb.z],
                                          displayName: screen.localizedName, displayPresetID: setup?.preset,
-                                         displayExposure: self.directInstrument == .spectrometer ? exposure : nil)
+                                         displayExposure: captureSettings.exposure)
                 let samples = self.directReadings + [data]
                 let results = directory.appendingPathComponent("spectra.json")
                 try JSONEncoder().encode(samples).write(to: results, options: .atomic)
@@ -1584,8 +1690,6 @@ final class StudioModel: ObservableObject {
                     if plan == .greyscale {
                         self.currentTitle = "Greyscale \(number) of \(total) · \(Int(step.percent))%"
                         self.patchProgress = Double(number - 1) / Double(total)
-                    } else {
-                        self.currentTitle = "Measure the display patch"
                     }
                     return try await patch.measure(rgb: step.rgb) {
                         try verify()
@@ -1621,7 +1725,7 @@ final class StudioModel: ObservableObject {
                 try await capture(nil)
             }
             self.patchProgress = nil
-            let title = plan == .greyscale ? "Greyscale saved · " + self.greyscaleSummary : "Reading saved · patch closed"
+            let title = plan == .greyscale ? "Greyscale saved · " + self.greyscaleSummary : "Saved · " + captureSettings.label
             if fromCalibration {
                 self.notice = title
                 await self.endDirectMeasurement()
@@ -1636,6 +1740,7 @@ final class StudioModel: ObservableObject {
               let meter = directSpectrometerIdentity, let directory = reflectiveDirectory else { return }
         directStage = .reading
         currentTitle = "Measure the printed swatch"
+        currentSwatch = nil
         error = nil
         let condition = reflectiveCondition
         let slit = slitProfiles[.init(condition: condition)]?.function
@@ -1659,6 +1764,7 @@ final class StudioModel: ObservableObject {
             let readings = self.reflectiveReadings + [reading]
             try self.saveSwatches(readings, paper: self.densityPaper, meter: meter, directory: directory)
             self.reflectiveReadings = readings
+            self.currentSwatch = reading
             self.currentTitle = "Swatch \(readings.count) saved"
             self.directStage = .ready
         }
@@ -1788,6 +1894,7 @@ final class StudioModel: ObservableObject {
 
     func recalibrateReflection() {
         guard reflectiveSession, directStage == .ready else { return }
+        currentSwatch = nil
         directStage = .tile
         currentTitle = "Place the spectrometer on its calibration tile"
     }
@@ -1831,6 +1938,7 @@ final class StudioModel: ObservableObject {
               let meter = directSpectrometerIdentity else { return }
         directStage = .reading
         currentTitle = "Measuring ambient light"
+        currentAmbientReading = nil
         error = nil
         let slit = slitProfiles[.ambient]?.function
         runDirectOperation {
@@ -1854,6 +1962,7 @@ final class StudioModel: ObservableObject {
             encoder.dateEncodingStrategy = .iso8601
             try encoder.encode(session).write(to: directory.appendingPathComponent("ambient.json"), options: .atomic)
             self.ambientReadings = readings
+            self.currentAmbientReading = reading
             self.currentTitle = "Ambient reading saved"
             self.directStage = .ready
         }
@@ -1861,6 +1970,7 @@ final class StudioModel: ObservableObject {
 
     func recalibrateAmbient() {
         guard ambientSession, directStage == .ready else { return }
+        currentAmbientReading = nil
         ambientDiffuserConfirmed = false
         directStage = .tile
         currentTitle = "Remove the diffuser and place the meter on its tile"
@@ -1875,7 +1985,7 @@ final class StudioModel: ObservableObject {
         }
         patch.update(rgb: directSpotRGB)
         patch.showForAlignment()
-        currentTitle = "Center the meter on the display patch"
+        currentTitle = "Ready · " + directPatchSettings.label
         directStage = .ready
     }
 
@@ -2941,13 +3051,25 @@ final class StudioModel: ObservableObject {
         }
         let profile = try SlitFunctionProfile(url: url)
         try profile.function.validate(mode: mode)
+        let changed = slitProfiles[mode]?.function.identifier != profile.function.identifier
         slitProfiles[mode] = profile
+        if changed { slitProfileChanged(mode) }
         error = nil
     }
 
     func clearSlitFunction(mode: SlitFunction.Mode = .emissive) {
         guard !running, !detecting else { return }
-        slitProfiles[mode] = nil
+        if slitProfiles.removeValue(forKey: mode) != nil { slitProfileChanged(mode) }
+    }
+
+    private func slitProfileChanged(_ mode: SlitFunction.Mode) {
+        switch mode {
+        case .emissive:
+            if directInstrument == .spectrometer { directSettingsChanged() }
+        case .ambient: currentAmbientReading = nil
+        default:
+            if mode == .init(condition: reflectiveCondition) { currentSwatch = nil }
+        }
     }
 
     func chooseObserver(directUSB: Bool = false) {
@@ -3007,13 +3129,29 @@ final class StudioModel: ObservableObject {
             do { try completeSessionLog.write(to: url, atomically: true, encoding: .utf8) } catch { self.error = error.localizedDescription }
         }
     }
-    func exportGreyscale() {
-        let rows = greyscaleReadings
+
+    var lastGreyscaleRows: [WhiteReading] {
+        if !greyscaleReadings.isEmpty { return greyscaleReadings.map(\.reading) }
+        guard let id = readings.last(where: { $0.greyscaleSequenceID != nil })?.greyscaleSequenceID else { return [] }
+        return readings.filter { $0.greyscaleSequenceID == id }
+    }
+
+    // History can lose individual levels to deletion or its 100-reading limit.
+    // Never substitute a different sequence or silently export a fragment as a full run.
+    var greyscaleExportRows: [WhiteReading] {
+        let rows = lastGreyscaleRows
+        guard rows.count == DirectPatchPlan.levels.count,
+              rows.compactMap(\.greyscalePercent) == DirectPatchPlan.levels else { return [] }
+        return rows
+    }
+
+    func exportGreyscale(partial: Bool = false) {
+        let rows = partial ? lastGreyscaleRows : greyscaleExportRows
         guard !rows.isEmpty else { return }
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "greyscale.csv"
+        panel.nameFieldStringValue = partial ? "greyscale-partial.csv" : "greyscale.csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try WhiteReading.csv(rows.map(\.reading)).write(to: url, atomically: true, encoding: .utf8) }
+        do { try WhiteReading.csv(rows).write(to: url, atomically: true, encoding: .utf8) }
         catch { self.error = error.localizedDescription }
     }
 

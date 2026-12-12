@@ -2097,10 +2097,13 @@ extension StudioModelTests {
         let spot = try XCTUnwrap(WhiteReading(output: "Yxy: 120 0.31 0.33"))
         try model.saveReading(spot)
         XCTAssertTrue(model.greyscaleReadings.isEmpty)
+        // Restore the archived spectrometer sequence with a different meter selected.
+        // Changing the meter after restoration now clears the current result.
+        model.directInstrument = .colorimeter
+        XCTAssertEqual(model.whitePointReading?.id, spot.id)
         model.deleteWhiteReadings([spot.id])
         XCTAssertEqual(model.greyscaleReadings.map(\.id), first.map(\.id))
         XCTAssertEqual(model.whitePointReading?.id, first.first?.id)
-        model.directInstrument = .colorimeter
         model.deleteWhiteReadings([first[0].id])
         XCTAssertEqual(model.whitePointReading?.greyscalePercent, 0)
         XCTAssertTrue(model.whiteReadoutNotice?.contains("0.2 cd/m²") == true)
@@ -2109,6 +2112,10 @@ extension StudioModelTests {
         XCTAssertEqual(reopened.greyscaleReadings.map(\.id), Array(first.dropFirst()).map(\.id))
         reopened.deleteWhiteReadings([first[8].id, first[9].id])
         XCTAssertNil(reopened.whiteReadoutNotice)
+        reopened.directInstrument = .colorimeter
+        XCTAssertNil(reopened.whitePointReading)
+        XCTAssertTrue(reopened.greyscaleReadings.isEmpty)
+        XCTAssertEqual(reopened.lastGreyscaleRows.count, 7)
     }
 
     func testLegacyGroupingRejectsIncompleteAndMixedHistory() throws {
@@ -2155,5 +2162,240 @@ extension StudioModelTests {
             XCTAssertNil(stored.isBelowMeterLuminanceRange)
             XCTAssertEqual(stored.chromaticityReliable, false)
         }
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testDirectSwitchBothWaysClearsSummaryAndKeepsEverySavedReading() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let m = f.model
+        m.measurementMode = .direct
+        try FileManager.default.createDirectory(at: f.output, withIntermediateDirectories: true)
+        m.currentDirectory = f.output
+        func sample(_ value: Double) -> WhiteReading {
+            let raw = NativeMeterReading(x: value, y: value, z: value, spectrum: [], minimumChromaticityLuminance: 0.2)
+            var record = WhiteReading(native: raw, instrument: m.directInstrument.rawValue, meterLuminanceMaximum: 5000)
+            record.method = m.directPatchSettings.method
+            return record
+        }
+        let white = sample(121)
+        try m.saveReading(white)
+        m.automaticGreyscale = true
+        XCTAssertNil(m.whitePointReading)
+        XCTAssertEqual(m.directPatchSettings.plan, .greyscale)
+        let samples = DirectPatchPlan.levels.map { sample(Double($0)) }
+        for (level, row) in zip(DirectPatchPlan.levels, samples) {
+            try m.saveReading(row, greyscalePercent: level)
+        }
+        XCTAssertEqual(m.whitePointReading?.id, samples[0].id)
+        XCTAssertEqual(m.greyscaleReadings.count, 10)
+        m.automaticGreyscale = false
+        XCTAssertNil(m.whitePointReading)
+        XCTAssertNil(m.whiteReadoutNotice)
+        XCTAssertTrue(m.greyscaleReadings.isEmpty)
+        XCTAssertEqual(m.directPatchSettings.plan, .single(level: 100, colour: .neutral))
+        let next = sample(119)
+        try m.saveReading(next)
+        XCTAssertEqual(m.whitePointReading, next)
+        XCTAssertEqual(m.readings.count, 12)
+        XCTAssertEqual(m.greyscaleExportRows.map(\.id), samples.map(\.id))
+        let data = try Data(contentsOf: f.output.appendingPathComponent("readings.json"))
+        XCTAssertEqual(try JSONDecoder().decode([WhiteReading].self, from: data), m.readings)
+        XCTAssertEqual(StudioModel(defaults: f.defaults).readings, m.readings)
+    }
+
+    @MainActor
+    func testDirectSettingsInvalidateOnlyAffectedMeasurements() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let m = f.model
+        m.measurementMode = .direct
+        let sample = try legacyGreyscale()[0]
+        func change(_ edit: () throws -> Void, file: StaticString = #filePath, line: UInt = #line) throws {
+            try m.saveReading(sample, greyscalePercent: 100)
+            let history = m.readings
+            try edit()
+            XCTAssertNil(m.whitePointReading, file: file, line: line)
+            XCTAssertTrue(m.greyscaleReadings.isEmpty, file: file, line: line)
+            XCTAssertEqual(m.readings, history, file: file, line: line)
+        }
+        try change { m.nativeDisplayExposure = .extendedDark }
+        try change { m.directSpectralGrid = .fine }
+        try change { m.bypassDirectCalibration = true }
+        try change { m.directPatchLevel = 35 }
+        let recorded = m.directPatchSettings
+        XCTAssertEqual(recorded.method, "Direct USB · Neutral 35% · 3.33 nm · Extended dark patches · Curves bypassed")
+        try change { m.automaticGreyscale = true }
+        try change { m.automaticGreyscale = false }
+        XCTAssertEqual(m.directPatchSettings, recorded)
+        try change { m.settings.observer = "1964_10" }
+        try change { m.directDisplayID = 4 }
+        try change { m.directInstrument = .colorimeter }
+        try change { m.settings.correction = "/fixture.ccmx" }
+        XCTAssertNil(m.directPatchSettings.grid)
+        XCTAssertNil(m.directPatchSettings.exposure)
+        try m.saveReading(sample)
+        m.nativeDisplayExposure = .standard
+        m.directSpectralGrid = .standard
+        m.bypassDirectCalibration = true
+        m.bypassProfileCalibration.toggle()
+        m.bypassCorrectionCalibration.toggle()
+        m.showI1ProfilerComparison.toggle()
+        m.settings.luminance = "90"
+        XCTAssertEqual(m.whitePointReading?.id, sample.id)
+        try change { m.measurementMode = .spot }
+        try change { m.settings.highResolution.toggle() }
+        try change { m.whiteExtra = "-Y a" }
+    }
+
+    @MainActor
+    func testSlitPatchSwitchRetainsManualColourAndForcesFineGrid() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let model = f.model
+        model.measurementMode = .direct
+        let url = f.root.appendingPathComponent("slit.json")
+        let json = """
+        {"version":1,"meterSerial":42,"offsetStepNanometers":3.3333333333333335,"lines":[
+            {"wavelengthNanometers":380,"response":[0.1,0.8,0.1]},
+            {"wavelengthNanometers":730,"response":[0.1,0.8,0.1]}]}
+        """
+        try Data(json.utf8).write(to: url)
+        let sample = try legacyGreyscale()[0]
+        try model.saveReading(sample)
+        try model.loadSlitFunction(url, mode: .emissive)
+        XCTAssertNil(model.whitePointReading)
+        XCTAssertEqual(model.directPatchSettings.grid, .fine)
+        try model.saveReading(sample)
+        model.slitComparisonPatch = .cyan
+        XCTAssertNil(model.whitePointReading)
+        model.directPatchLevel = 55
+        model.automaticGreyscale = true
+        XCTAssertEqual(model.directPatchSettings.plan.steps.first?.rgb, SIMD3(repeating: 1))
+        model.automaticGreyscale = false
+        XCTAssertEqual(model.directPatchSettings.plan.steps.first?.rgb, SIMD3(0, 0.55, 0.55))
+        try model.saveReading(sample)
+        model.clearSlitFunction()
+        XCTAssertNil(model.whitePointReading)
+        XCTAssertEqual(model.directPatchSettings.plan, .single(level: 55, colour: .neutral))
+        XCTAssertEqual(model.directPatchSettings.grid, .standard)
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    private func saveGreyscale(_ model: StudioModel, levels: [Int] = DirectPatchPlan.levels) throws {
+        for level in levels {
+            let value = Double(level)
+            let sample = NativeMeterReading(x: value, y: value, z: value, spectrum: [], minimumChromaticityLuminance: 0.2)
+            let row = WhiteReading(native: sample, instrument: model.directInstrument.rawValue, meterLuminanceMaximum: 5000)
+            try model.saveReading(row, greyscalePercent: level)
+        }
+    }
+
+    @MainActor
+    func testCalibrationSettingsClearDirectResultsAcrossLegacyWhitePointModes() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let model = f.model
+        model.page = .calibration
+        model.nativeWorkflowKind = .greyscale
+        for mode in [DisplayMeasurementMode.spot, .calibrated, .native] {
+            model.measurementMode = mode
+            try saveGreyscale(model)
+            let first = model.greyscaleReadings.map(\.id)
+            model.nativeDisplayExposure = model.nativeDisplayExposure == .standard ? .extendedDark : .standard
+            XCTAssertTrue(model.greyscaleReadings.isEmpty)
+            XCTAssertNil(model.whitePointReading)
+            XCTAssertEqual(model.greyscaleExportRows.map(\.id), first)
+
+            try saveGreyscale(model)
+            model.directSpectralGrid = model.directSpectralGrid == .standard ? .fine : .standard
+            XCTAssertTrue(model.greyscaleReadings.isEmpty)
+            XCTAssertNil(model.whitePointReading)
+            XCTAssertEqual(model.measurementMode, mode)
+        }
+        XCTAssertEqual(model.readings.count, 60)
+        model.measurementMode = .spot
+        var spot = try XCTUnwrap(WhiteReading(output: "Yxy: 120 .31 .33"))
+        spot.method = DisplayMeasurementMode.spot.rawValue
+        try model.saveReading(spot)
+        model.directDisplayID = 7
+        XCTAssertEqual(model.whitePointReading?.id, spot.id)
+    }
+
+    @MainActor
+    func testMeterAndDisplayChangesDuringOtherWorkOnlyClearTheDirectResult() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let model = f.model
+        model.measurementMode = .direct
+        model.automaticGreyscale = true
+        for changeMeter in [false, true] {
+            try saveGreyscale(model)
+            let history = model.readings
+            model.currentTitle = "Fit monitor correction"
+            model.running = true
+            XCTAssertNil(model.directStage)
+            if changeMeter { model.directInstrument = .colorimeter }
+            else { model.directDisplayID = 7 }
+            XCTAssertNil(model.whitePointReading)
+            XCTAssertTrue(model.greyscaleReadings.isEmpty)
+            XCTAssertEqual(model.currentTitle, "Fit monitor correction")
+            XCTAssertTrue(model.running)
+            model.running = false
+            XCTAssertNil(model.whitePointReading)
+            XCTAssertEqual(model.readings, history)
+        }
+    }
+
+    @MainActor
+    func testGreyscaleHistoryRolloverOnlyOffersPartialRowsAfterFirstLevelExpires() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let model = f.model
+        model.measurementMode = .direct
+        model.automaticGreyscale = true
+        try saveGreyscale(model)
+        let sequence = model.readings
+        model.automaticGreyscale = false
+        for index in 1...100 {
+            let spot = try XCTUnwrap(WhiteReading(output: "Yxy: 120 .31 .33"))
+            try model.saveReading(spot)
+            if index == 90 { XCTAssertEqual(model.greyscaleExportRows, sequence) }
+            if index > 90 {
+                XCTAssertTrue(model.greyscaleExportRows.isEmpty)
+                XCTAssertEqual(model.lastGreyscaleRows, Array(sequence.suffix(100 - index)))
+            }
+            if index == 99 {
+                let reopened = StudioModel(defaults: f.defaults)
+                XCTAssertTrue(reopened.greyscaleExportRows.isEmpty)
+                XCTAssertEqual(reopened.lastGreyscaleRows.map(\.greyscalePercent), [0])
+            }
+        }
+        XCTAssertEqual(model.readings.count, 100)
+    }
+
+    @MainActor
+    func testPartialGreyscaleNeverBorrowsFromAnOlderSequence() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let model = f.model
+        model.measurementMode = .direct
+        try saveGreyscale(model)
+        let first = model.greyscaleExportRows
+        try saveGreyscale(model)
+        let latest = model.greyscaleExportRows
+        XCTAssertEqual(latest.count, 10)
+        model.deleteWhiteReadings([latest[3].id])
+        let remaining = latest.filter { $0.id != latest[3].id }
+        XCTAssertTrue(model.greyscaleExportRows.isEmpty)
+        XCTAssertEqual(model.lastGreyscaleRows, remaining)
+        model.automaticGreyscale.toggle()
+        XCTAssertTrue(model.greyscaleExportRows.isEmpty)
+        XCTAssertEqual(model.lastGreyscaleRows, remaining)
+        model.deleteWhiteReadings(Set(remaining.map(\.id)))
+        XCTAssertEqual(model.greyscaleExportRows, first)
+        try saveGreyscale(model, levels: [100, 75])
+        XCTAssertTrue(model.greyscaleExportRows.isEmpty)
+        XCTAssertEqual(model.lastGreyscaleRows.map(\.greyscalePercent), [100, 75])
+        try saveGreyscale(model, levels: [100, 75, 50, 25, 10, 5, 3, 2, 2, 0])
+        XCTAssertEqual(model.lastGreyscaleRows.count, 10)
+        XCTAssertTrue(model.greyscaleExportRows.isEmpty)
     }
 }

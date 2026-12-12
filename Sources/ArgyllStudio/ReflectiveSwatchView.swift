@@ -31,14 +31,14 @@ struct ReflectiveSwatchView: View {
                 }
             }
         }
-        Panel(title: "Latest swatch", subtitle: "\(model.reflectiveReadings.last?.condition.rawValue ?? model.reflectiveCondition.rawValue) · Lab · D50 · \(model.reflectiveReadings.last?.observer.name ?? model.settings.observerLabel)", icon: "scope") {
-            if let identifier = model.reflectiveReadings.last?.slitFunctionID {
+        Panel(title: "Latest swatch", subtitle: "\(model.currentSwatch?.condition.rawValue ?? model.reflectiveCondition.rawValue) · Lab · D50 · \(model.currentSwatch?.observer.name ?? model.settings.observerLabel)", icon: "scope") {
+            if let identifier = model.currentSwatch?.slitFunctionID {
                 Text("Slit correction applied").font(.system(size: 11)).foregroundStyle(Palette.secondary).help(identifier)
             }
             HStack(spacing: 20) {
-                Metric(label: "L*", value: number(model.reflectiveReadings.last?.lab.x), unit: "")
-                Metric(label: "a*", value: number(model.reflectiveReadings.last?.lab.y), unit: "")
-                Metric(label: "b*", value: number(model.reflectiveReadings.last?.lab.z), unit: "")
+                Metric(label: "L*", value: number(model.currentSwatch?.lab.x), unit: "")
+                Metric(label: "a*", value: number(model.currentSwatch?.lab.y), unit: "")
+                Metric(label: "b*", value: number(model.currentSwatch?.lab.z), unit: "")
             }
             Hint(text: "Optically brightened papers can give different values across measurement conditions.")
         }
@@ -71,7 +71,7 @@ struct ReflectiveSwatchView: View {
 
     private var densityPanel: some View {
         Panel(title: "Reflective density", subtitle: "Status T estimates · 10 nm spectra", icon: "chart.bar.xaxis") {
-            if let reading = model.reflectiveReadings.last {
+            if let reading = model.currentSwatch {
                 if let absolute = ReflectiveDensity(swatch: reading) {
                     densityValues(absolute, label: "Absolute")
                 }

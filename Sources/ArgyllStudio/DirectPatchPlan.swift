@@ -9,6 +9,15 @@ enum DirectPatchPlan: Equatable {
     static let levels = [100, 75, 50, 25, 10, 5, 3, 2, 1, 0]
     static let levelList = levels.map { "\($0)%" }.joined(separator: " → ")
 
+    var label: String {
+        switch self {
+        case .greyscale: return "Automatic greyscale"
+        case .single(let level, let colour):
+            let name = colour == .neutral && level == 100 ? "White" : colour.rawValue
+            return "\(name) \(String(format: "%.0f", level))%"
+        }
+    }
+
     struct Step {
         let percent: Double
         let rgb: SIMD3<Double>
@@ -36,6 +45,30 @@ enum DirectPatchPlan: Equatable {
             try verify()
             try accept(step, sample)
         }
+    }
+}
+
+/// One snapshot drives both the requested exposure and the saved result labels.
+struct DirectPatchSettings: Equatable {
+    let plan: DirectPatchPlan
+    let bypass: Bool
+    let grid: NativeSpectralGrid?
+    let exposure: NativeDisplayExposure?
+
+    private var details: [String] {
+        var parts: [String] = []
+        if let grid { parts.append(grid == .standard ? "10 nm" : "3.33 nm") }
+        if let exposure { parts.append(exposure == .standard ? "Standard exposure" : exposure.title) }
+        if bypass { parts.append("Curves bypassed") }
+        return parts
+    }
+
+    var label: String { ([plan.label] + details).joined(separator: " · ") }
+
+    var method: String {
+        // GreyscaleReading adds the individual level when it commits each row.
+        let patch = plan == .greyscale ? [] : [plan.label]
+        return ([DisplayMeasurementMode.direct.rawValue] + patch + details).joined(separator: " · ")
     }
 }
 

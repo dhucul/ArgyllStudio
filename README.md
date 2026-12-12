@@ -18,6 +18,10 @@ Use **Import i1Profiler measurements** in that panel or in **Calibration → Dir
 
 The summary shows the 100% white patch. The table and CSV keep all ten measurements in capture order. Below 0.2 cd/m², i1Pro3 Plus readings carry a **Below range** flag. Y remains a raw estimate and can be negative near black. The app leaves x, y and CCT blank in the CSV for those patches. Extended exposure does not change this limit.
 
+**Switching settings during a White point session.** Change between a single patch and automatic greyscale, or adjust the patch level, colour, exposure, grid or curve bypass. The current result clears immediately. Choose **Show patch** if the patch is closed, then take the next measurement. The meter stays calibrated. Earlier readings remain in **Reading history**. The Calibration tab also clears its greyscale result when you change the meter, display, exposure or grid, even when White point uses a different measurement method.
+
+**Export last greyscale CSV** saves the latest sequence in history. If a run stopped early, you deleted levels or the 100-reading limit removed levels, **Export partial greyscale CSV** shows how many levels remain and suggests the filename `greyscale-partial.csv`.
+
 The black patch blends into the surround. Press Esc to stop early. The results table shows each measured level and offers **Export greyscale CSV**. A dash means colour data is unavailable. The session also saves the readings in history and the patch RGB values in **spectra.json**. Turn off the White point checkbox to return to your previous manual level and colour. The Calibration workflow measures the current display without changing curves or creating an ICC. The sequence stops if the display, preset or active ICC changes unexpectedly. Restore the original setup and start a new sequence to get a complete set.
 
 With an emissive slit profile loaded, **Calibration** reports the corrected values and retains the baseline below the meter’s usable range. **White point** reports the baseline for comparison. Both workflows keep both spectra in **spectra.json**. If the readings archive fails to save, choose **Retry saving readings**. The measured rows remain in history and the greyscale export during recovery.
@@ -47,7 +51,9 @@ Build the native `.pkg` installer with:
 bash scripts/build-installer.sh
 ```
 
-The current release is **1.3.46** (build 52). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.46-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+The current release is **1.3.47** (build 53). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.47-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+
+Version 1.3.47 clears the current result when you switch between a single patch and automatic greyscale or change measurement settings. You can keep the session open and retain previous readings in history. Partial greyscale exports show the number of levels available.
 
 Version 1.3.46 keeps 100% white in the greyscale summary and flags below-range i1Pro3 Plus readings in the table and CSV. It restores complete matching runs from earlier history and updates the summary and warnings when readings are deleted. A CCMX can still limit colour reporting without changing the measuring instrument’s range.
 

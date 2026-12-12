@@ -10,6 +10,24 @@ struct GreyscaleInstructions: View {
     }
 }
 
+struct GreyscaleExportButton: View {
+    @ObservedObject var model: StudioModel
+
+    var body: some View {
+        Group {
+            if !model.greyscaleExportRows.isEmpty {
+                Button(model.greyscaleReadings.isEmpty ? "Export last greyscale CSV…" : "Export greyscale CSV…") {
+                    model.exportGreyscale()
+                }
+            } else if !model.lastGreyscaleRows.isEmpty {
+                Button("Export partial greyscale CSV (\(model.lastGreyscaleRows.count)/\(DirectPatchPlan.levels.count))…") {
+                    model.exportGreyscale(partial: true)
+                }
+            }
+        }.buttonStyle(SmallButton()).disabled(model.running)
+    }
+}
+
 struct GreyscaleResults: View {
     @ObservedObject var model: StudioModel
 
@@ -68,8 +86,7 @@ struct GreyscaleResults: View {
                 } else if model.greyscaleReadings.contains(where: { $0.reading.chromaticityReliable == false }) {
                     Hint(text: "A dash indicates unavailable colour data.")
                 }
-                Button("Export greyscale CSV…") { model.exportGreyscale() }
-                    .buttonStyle(SmallButton()).disabled(model.running)
+                GreyscaleExportButton(model: model)
             }
         }
     }

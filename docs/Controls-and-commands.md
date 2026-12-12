@@ -1,4 +1,4 @@
-# Argyll Studio 1.3.46 controls and commands
+# Argyll Studio 1.3.47 controls and commands
 
 Command flags are case sensitive and belong to individual tools. A flag in one tool can mean something completely different in another.
 
@@ -91,6 +91,10 @@ The profile report and independent white report record `calibrationCurvesBypasse
 The summary shows the 100% white patch. The table and CSV keep all ten measurements in capture order. Below 0.2 cd/m², i1Pro3 Plus readings carry a **Below range** flag. Y remains a raw estimate and can be negative near black. The app leaves x, y and CCT blank in the CSV for those patches. Extended exposure does not change this limit.
 
 When reopening earlier history, the app groups ten consecutive matching levels into a sequence. Incomplete older runs remain in history as individual readings. Deleting a newer spot reading restores the preceding sequence if it is the latest remaining result. If you delete the white row, the summary shows the last remaining patch and its range warning when applicable.
+
+**Switching settings during a White point session.** Change between a single patch and automatic greyscale, or adjust the patch level, colour, exposure, grid or curve bypass. The current result clears immediately. Choose **Show patch** if the patch is closed, then take the next measurement. The meter stays calibrated. Earlier readings remain in **Reading history**. The Calibration tab also clears its greyscale result when you change the meter, display, exposure or grid, even when White point uses a different measurement method.
+
+**Export last greyscale CSV** saves the latest sequence in history. If a run stopped early, you deleted levels or the 100-reading limit removed levels, **Export partial greyscale CSV** shows how many levels remain and suggests the filename `greyscale-partial.csv`.
 
 The black patch blends into the surround. Press Esc to stop early. The results table shows each measured level and offers **Export greyscale CSV**. A dash means colour data is unavailable. The session also saves the readings in history and the patch RGB values in **spectra.json**. Turn off the White point checkbox to return to your previous manual level and colour. The Calibration workflow measures the current display without changing curves or creating an ICC. The sequence stops if the display, preset or active ICC changes unexpectedly. Restore the original setup and start a new sequence to get a complete set.
 

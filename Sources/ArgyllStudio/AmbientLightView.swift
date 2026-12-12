@@ -5,7 +5,7 @@ struct AmbientLightView: View {
     @ObservedObject var model: StudioModel
 
     private var stage: DirectMeasurementStage? { model.ambientSession ? model.directStage : nil }
-    private var latest: NativeAmbientReading? { model.ambientReadings.last }
+    private var latest: NativeAmbientReading? { model.currentAmbientReading }
 
     var body: some View {
         PageIntro(eyebrow: "Direct USB", title: "Ambient light", detail: "Measure illuminance and the colour of the light at your workspace.")

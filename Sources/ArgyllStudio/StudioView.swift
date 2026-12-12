@@ -27,6 +27,11 @@ struct StudioView: View {
                         .id("workspace-page-top").padding(30).frame(maxWidth: 1200)
                             .frame(maxWidth: .infinity)
                     }
+                    .onChange(of: model.directStage) { previous, current in
+                        if model.page == .measure, previous == .reading, current == .reviewing {
+                            scroll.scrollTo("workspace-page-top", anchor: .top)
+                        }
+                    }
                     .onChange(of: model.savedCorrectionURL) { _, url in
                         if url != nil && model.page == .corrections { scroll.scrollTo("workspace-page-top", anchor: .top) }
                     }
