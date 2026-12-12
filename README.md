@@ -37,7 +37,7 @@ Build the native `.pkg` installer with:
 bash scripts/build-installer.sh
 ```
 
-The current release is **1.3.36** (build 42). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.36-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+The current release is **1.3.40** (build 46). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.40-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
 
 The Direct USB **Spectrum grid** setting is shared by **White point**, **Calibration**, and **Corrections → CCMX → Direct USB**. Choose **Standard · 10 nm** or **Fine grid · 3.33 nm** with the i1Pro3 Plus. Calibration and Direct USB reference captures hold the selected grid for the whole session. A new CCMX records its reference grid and keeps the fitted matrix when you change the setting.
 
@@ -46,6 +46,14 @@ The fine grid reports wavelength samples every 3.33 nm. X-Rite specifies 10 nm o
 Direct USB display reads use a centered patch covering 10% of the selected screen with a black surround. Use the crossbar to place the meter. The app clears the crossbar and waits 300 ms before sampling each patch. Press Esc to stop an active chart or reading.
 
 **Experimental slit correction.** Load a measured slit profile for your i1Pro 3 Plus in **White point**, **Calibration**, or **Corrections → CCMX → Direct USB**. White point saves paired readings from one exposure. Calibration and CCMX captures with Direct USB reference colorimetry use corrected readings, and optical ICC verification uses the original profile. **Ambient light** and **Printed swatches** accept profiles measured for their own modes. See [profile format and Studio Display XDR verification](docs/Controls-and-commands.md#slit-function-comparison-direct-usb).
+
+In **White point → Direct USB**, leave **Bypass display calibration curves** off to measure the current calibration. Turn it on and set the neutral patch to 100% to check white with linear video curves. The meter first checks that a gray patch dims and returns to its starting brightness as the app changes the curves. Argyll Studio uses temporary ColorSync profiles on Studio Display XDR, including when the starting curves are linear. The hardware preset stays active. The requested reading uses any selected meter correction. The app restores the original calibration before saving.
+
+Argyll Studio reads both sampled calibration curves and the RGB formulas used by Studio Display XDR factory profiles. It checks the starting curves against the active profile before a temporary ColorSync change.
+
+The three **Bypass display calibration curves** checkboxes are independent and start off. Each bypassed spot reading, profiling run, and CCMX pass includes three extra gray measurements. If the optical check fails, the app stops without saving that pass. In **Calibration → Direct USB → Profile current response**, bypass measures the profiling and verification patches with linear curves and embeds those curves in the new ICC. Installing that ICC later loads linear curves. Calibrate only, Calibrate + profile, and installed profile verification keep their own curve handling.
+
+In **Corrections → CCMX → Direct USB**, bypass applies to the reference chart, independent white check, and colorimeter chart. The app restores the original curves after each pass. Both chart files and the CCMX record the selection.
 
 In **White point → Direct USB**, the patch hides after a reading is saved. Use **Show patch** for another reading or **Finish session** to release the meter. While the patch is visible, use **Close patch** or press Esc. The sidebar shows **Native monitor tools** in native workflows and reads the Homebrew ArgyllCMS version for workflows that use it.
 Choose or clear the measurement correction in **Corrections → Measurement correction**. Direct USB uses a CCMX fitted for the selected observer. An alternate observer requires an exact match to the table fingerprint recorded by Direct USB correlation. If an older file has no observer, confirm its CIE 1931 setup when binding it to the meter, display, and preset. Argyll Studio uses ColorSync factory preset information when available and uses the active profile as a fallback. If that identity changes, the app stops applying the correction. Results show **CCMX applied**, and spot session JSON retains the uncorrected XYZ.

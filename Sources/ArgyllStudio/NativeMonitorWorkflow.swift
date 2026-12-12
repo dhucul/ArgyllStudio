@@ -17,6 +17,7 @@ struct NativeMonitorOptions {
     let name: String
     let target: MonitorCalibrationTarget?
     let buildProfile: Bool
+    let bypassCurves: Bool
     let spectralGrid: NativeSpectralGrid?
     let slitFunction: SlitFunction?
     let observer: NativeObserver
@@ -50,6 +51,7 @@ struct NativeMonitorReport: Codable {
     let holdout: [MonitorPatchReading]
     let shadow: MonitorShadowCalibration.Report?
     var profileSHA256: String? = nil
+    var calibrationCurvesBypassed: Bool? = nil
 
     @MainActor func validateProfileData(_ data: Data) throws {
         guard let profileSHA256 else {
@@ -102,16 +104,17 @@ final class NativeMonitorWorkflow {
     private let verificationSlitFunctionID: String?
     private let lowLightLimit: Double
     private let observer: NativeObserver
-    private let read: @MainActor () async throws -> NativeMeterReading
+    private let read: @MainActor (DirectCurveBypass?) async throws -> NativeMeterReading
     private var originalGamma: MonitorGammaTable?
     private var gammaTouched = false
     private var colorSyncCalibration: NativeColorSyncCalibration?
+    private var profileBypass: DirectCurveBypass?
 
     init(screen: NSScreen, meter: String, correction: String?, spectralGrid: NativeSpectralGrid?,
          correctionReferenceSpectralGrid: NativeSpectralGrid?, correctionReferenceColorimetry: NativeCorrelationReferenceColorimetry?,
          verificationSlitFunctionID: String?, lowLightLimit: Double,
          observer: NativeObserver, onCancel: @escaping () -> Void,
-         read: @escaping @MainActor () async throws -> NativeMeterReading) throws {
+         read: @escaping @MainActor (DirectCurveBypass?) async throws -> NativeMeterReading) throws {
         let id = NativeDisplayPatch.id(of: screen)
         guard let uuid = NativeProfileAssignment.identifier(display: id) else {
             throw ArgumentError.invalid("Could not identify the selected display in ColorSync.")
@@ -136,17 +139,35 @@ final class NativeMonitorWorkflow {
         patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, onCancel: onCancel)
     }
 
-    func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, exposure: NativeDisplayExposure? = nil, directory: URL,
+    func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, bypassCurves: Bool,
+             exposure: NativeDisplayExposure? = nil, directory: URL, readGray: () async throws -> NativeMeterReading,
              progress: (String, Double?) -> Void) async throws -> (NativeMonitorReport, URL?) {
         do {
-            let (measured, profileData, table) = try await measure(name: name, target: target, profile: profile,
-                                                                 directory: directory, progress: progress)
+            try verifyStartingSetup()
+            let (measured, profileData, table): (NativeMonitorReport, Data?, MonitorGammaTable?)
+            if bypassCurves {
+                guard target == nil, profile else {
+                    throw ArgumentError.invalid("Curve bypass is only available when profiling without calibration.")
+                }
+                progress("Check display curves with three gray readings", nil)
+                let curves = try DirectCurveBypass.prepare(display: display, directory: directory)
+                (measured, profileData, table) = try await curves.measure(patch: patch, readGray: readGray) {
+                    profileBypass = curves
+                    defer { profileBypass = nil }
+                    return try await measure(name: name, target: nil, profile: true, directory: directory, progress: progress)
+                }
+                try verifyStartingSetup()
+            } else {
+                (measured, profileData, table) = try await measure(name: name, target: target, profile: profile,
+                                                                  directory: directory, progress: progress)
+            }
             try await restore()
             try Task.checkCancellation()
             if let table {
                 try JSONEncoder().encode(table).write(to: directory.appendingPathComponent("calibrated-gamma.json"), options: .atomic)
             }
             var report = measured
+            if target == nil && profile { report.calibrationCurvesBypassed = bypassCurves }
             report.profileSHA256 = profileData.map(NativeProfileAssignment.fingerprint)
             report.displayExposure = exposure
             let reportURL = directory.appendingPathComponent("monitor-report.json")
@@ -178,13 +199,12 @@ final class NativeMonitorWorkflow {
 
     private func measure(name: String, target: MonitorCalibrationTarget?, profile: Bool, directory: URL,
                          progress: (String, Double?) -> Void) async throws -> (NativeMonitorReport, Data?, MonitorGammaTable?) {
-        try verifyStartingSetup()
         var plan: MonitorCalibrationPlan?
         var calibrationChart: [MonitorPatchReading] = []
         var unavailable: String?
         // The uncorrected i1Display Pro has a lower black measurement limit than the spectrometer.
         let minimumBlackLuminance = max(0.1, lowLightLimit)
-        if let table = try? NativeDisplayGamma.read(display),
+        if profileBypass == nil, let table = try? NativeDisplayGamma.read(display),
            (try? NativeDisplayGamma.validateForWriting(table)) != nil {
             originalGamma = table
         }
@@ -215,7 +235,9 @@ final class NativeMonitorWorkflow {
             if let unavailable, !profile { throw ArgumentError.invalid(unavailable) }
         }
 
-        var captured = try await Self.chart(MonitorCharacterization.chart, label: plan == nil ? "Measure current RGB ramps" : "Measure calibrated RGB ramps", measure: measure, progress: progress)
+        let label = profileBypass != nil ? "Measure RGB ramps with linear curves"
+            : (plan == nil ? "Measure current RGB ramps" : "Measure calibrated RGB ramps")
+        var captured = try await Self.chart(MonitorCharacterization.chart, label: label, measure: measure, progress: progress)
         var characterization = try MonitorCharacterization(readings: captured, minimumBlackLuminance: minimumBlackLuminance)
         var table = plan?.table
         var shadow: MonitorShadowCalibration.Report?
@@ -246,11 +268,13 @@ final class NativeMonitorWorkflow {
                 throw ArgumentError.invalid("Building the ICC requires CIE 1931 XYZ for every profiling patch.")
             }
             progress("Build the ICC and evaluate its ColorSync transform", nil)
-            let existingTable = unavailable == nil ? originalGamma : nil
+            // An ICC must load the same curves that were active for the characterization and holdout patches.
+            let existingTable = unavailable == nil ? (profileBypass?.linear ?? originalGamma) : nil
             let pcs = try MonitorCharacterization(readings: captured.map {
                 MonitorPatchReading(rgb: $0.rgb, xyz: $0.standardXYZ ?? $0.xyz)
             }, minimumBlackLuminance: minimumBlackLuminance)
             let data = try NativeMonitorProfile.make(name: name, display: pcs, calibration: table ?? existingTable)
+            try profileBypass?.verifyProfile(data)
             predicted = try NativeMonitorProfile.predict(holdout.map(\.rgb), using: data, whiteY: pcs.white.y)
             evaluatedHoldout = holdout.map { $0.standardXYZ ?? $0.xyz }
             profileData = data
@@ -313,11 +337,8 @@ final class NativeMonitorWorkflow {
         let attenuated = try await measure(gray)
         try await restore()
         let restored = try await measure(gray)
-        guard baseline.xyz.y > 1, abs(restored.xyz.y - baseline.xyz.y) <= 0.08 * baseline.xyz.y else {
-            throw ArgumentError.invalid("The baseline patch changed during the gamma check. Keep the meter and display settings fixed.")
-        }
-        return attenuated.xyz.y <= 0.92 * baseline.xyz.y ? nil
-            : "macOS read back the requested gamma change, but the meter detected no corresponding luminance change."
+        return try NativeDisplayGamma.opticalCheckFailure(baseline: baseline.xyz.y, attenuated: attenuated.xyz.y,
+                                                          restored: restored.xyz.y)
     }
 
     private func verifyStartingSetup() throws {
@@ -329,7 +350,9 @@ final class NativeMonitorWorkflow {
     }
 
     private func verifyMeasurementSetup() throws {
-        if let colorSyncCalibration {
+        if let profileBypass {
+            try profileBypass.verify()
+        } else if let colorSyncCalibration {
             try colorSyncCalibration.verifyCurrentAssignment()
         } else {
             try verifyStartingSetup()
@@ -372,7 +395,7 @@ final class NativeMonitorWorkflow {
         try verifyMeasurementSetup()
         let reading = try await patch.measure(rgb: rgb) {
             try verifyMeasurementSetup()
-            return try await read()
+            return try await read(profileBypass)
         }
         try verifyMeasurementSetup()
         try Task.checkCancellation()

@@ -262,6 +262,12 @@ final class StudioModel: ObservableObject {
     var installedProfileCheckObserver: String? { pendingNativeProfileCheck?.observer.identity.name }
     var installedProfileCheckSlitFunctionID: String? { pendingNativeProfileCheck?.session.verificationSlitFunctionID }
     @Published var directSpectralGrid: NativeSpectralGrid = .standard { didSet { persist() } }
+    @Published var bypassDirectCalibration = false
+    @Published var bypassCorrectionCalibration = false
+    @Published var bypassProfileCalibration = false
+    var useProfileCurveBypass: Bool {
+        nativeWorkflowKind == .profile && !checkingInstalledProfile && bypassProfileCalibration
+    }
     @Published var directPatchLevel = 100.0 {
         didSet { directPatch?.update(rgb: directSpotRGB) }
     }
@@ -398,6 +404,7 @@ final class StudioModel: ObservableObject {
     private struct DirectReading: Encodable {
         let date: Date
         let patchPercent: Double
+        let calibrationCurvesBypassed: Bool
         let meter: String
         let meterSerial: String?
         let measurement: NativeMeterReading
@@ -638,7 +645,8 @@ final class StudioModel: ObservableObject {
             let directory = try newSession(kind: "Direct USB correction", root: measurementChartsDirectory, name: screen.localizedName)
             try slit?.archive(in: directory)
             let capture = try NativeCorrelationCapture(screen: screen, directory: directory, colorimeterName: correlationColorimeter.rawValue,
-                                                       settings: correctionSettings, reference: directMeter, referenceGrid: grid,
+                                                       settings: correctionSettings, bypassCurves: bypassCorrectionCalibration,
+                                                       reference: directMeter, referenceGrid: grid,
                                                        slitFunction: slit?.function, observer: observer,
                                                        colorimeter: directColorimeter, onCancel: { [weak self] in self?.stop() })
             resetCorrectionProgress()
@@ -652,6 +660,8 @@ final class StudioModel: ObservableObject {
             stageIndex = 0; stageCount = 0
             let logURL = directory.appendingPathComponent("correlation.log")
             openSessionLog(logURL)
+            appendLog(bypassCorrectionCalibration ? "CCMX capture requested linear display curves for all three passes.\n"
+                                                  : "CCMX capture uses the current display calibration.\n")
             if modeled { appendLog("CCMX reference: i1Profiler model · Standard 10 nm · CIE 1931 2°\n") }
             awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
                                                                reason: "Capture paired monitor charts")
@@ -722,6 +732,8 @@ final class StudioModel: ObservableObject {
         runNativeCorrelationCapture {
             do {
                 try await capture.measureColorimeter { self.updateNativeCorrelationProgress("Colorimeter", completed: $0, total: $1) }
+            } catch let failure as NativeDisplayRestoreError {
+                throw failure
             } catch {
                 await capture.closeColorimeter()
                 try Task.checkCancellation()
@@ -762,7 +774,11 @@ final class StudioModel: ObservableObject {
                 if Task.isCancelled, self.nativeCorrelationStage != nil {
                     await self.finishNativeCorrelationCapture()
                 }
-            } catch { await self.finishNativeCorrelationCapture(error: self.cancelled ? nil : error.localizedDescription) }
+            } catch {
+                self.recordDisplayRestoreFailure(error)
+                let message = self.cancelled && !(error is NativeDisplayRestoreError) ? nil : error.localizedDescription
+                await self.finishNativeCorrelationCapture(error: message)
+            }
         }
     }
 
@@ -1131,7 +1147,8 @@ final class StudioModel: ObservableObject {
             let grid = directInstrument == .spectrometer ? emissiveSpectralGrid : nil
             let slit = directInstrument == .spectrometer ? emissiveSlitProfile?.function : nil
             startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target,
-                                                                 buildProfile: nativeWorkflowKind.includesProfile, spectralGrid: grid,
+                                                                 buildProfile: nativeWorkflowKind.includesProfile,
+                                                                 bypassCurves: useProfileCurveBypass, spectralGrid: grid,
                                                                  slitFunction: slit, observer: observer, exposure: nativeDisplayExposure))
         } catch { self.error = error.localizedDescription }
     }
@@ -1396,8 +1413,8 @@ final class StudioModel: ObservableObject {
                                                      correctionReferenceColorimetry: directCorrection?.document.referenceColorimetry,
                                                      verificationSlitFunctionID: slit?.identifier ?? directCorrection?.document.referenceSlitFunctionID,
                                                      lowLightLimit: meter == .spectrometer || directCorrection != nil ? 0.2 : 0,
-                                                     observer: options.observer, onCancel: cancel) { [unowned self] in
-                let (reading, _) = try await self.readDirectMeter(grid: grid ?? .standard, slitFunction: slit, exposure: options.exposure)
+                                                     observer: options.observer, onCancel: cancel) { [unowned self] bypass in
+                let (reading, _) = try await self.readDirectMeter(grid: grid ?? .standard, slitFunction: slit, exposure: options.exposure, bypass: bypass)
                 return reading
             }
             nativeWorkflow = workflow
@@ -1458,6 +1475,7 @@ final class StudioModel: ObservableObject {
               let patch = directPatch, let directory = currentDirectory else { return }
         directStage = .reading; currentTitle = "Measure the display patch"
         let level = directPatchLevel
+        let bypass = bypassDirectCalibration
         let grid = directSpectralGrid
         let slit = directInstrument == .spectrometer ? emissiveSlitProfile?.function : nil
         let rgb = directSpotRGB
@@ -1467,24 +1485,42 @@ final class StudioModel: ObservableObject {
                 throw ArgumentError.invalid("The selected display is disconnected.")
             }
             let preset = try slit.map { _ in try NativeColorSyncCalibration.presetIdentifier(display: self.directDisplayID) }
-            let (reading, raw, comparison): (NativeMeterReading, NativeMeterReading?, SlitFunctionComparison?) =
+            typealias Sample = (NativeMeterReading, NativeMeterReading?, SlitFunctionComparison?)
+            let measure: @MainActor (DirectCurveBypass?) async throws -> Sample = { curves in
                 try await patch.measure(rgb: rgb) {
                     if let slit {
                         let pair = try await self.directMeter.measureSlitComparison(using: slit, observer: self.directObserver, exposure: exposure)
                         return (pair.baseline, nil, pair)
                     }
-                    let (reading, raw) = try await self.readDirectMeter(grid: grid, exposure: exposure)
+                    let (reading, raw) = try await self.readDirectMeter(grid: grid, exposure: exposure, bypass: curves)
                     return (reading, raw, nil)
                 }
+            }
+            let (reading, raw, comparison): Sample
+            if bypass {
+                self.appendLog("Checking display calibration curves for Direct USB bypass.\n")
+                let curves = try DirectCurveBypass.prepare(display: self.directDisplayID, directory: directory)
+                self.currentTitle = "Check display curves with three gray readings"
+                (reading, raw, comparison) = try await curves.measure(patch: patch, readGray: self.readDirectGray) {
+                    self.currentTitle = "Measure the display patch"
+                    return try await measure(curves)
+                }
+                try patch.refreshColorSpace()
+                self.appendLog("Optical curve check passed. Original calibration confirmed.\n")
+            } else {
+                (reading, raw, comparison) = try await measure(nil)
+            }
             if let preset, try preset != NativeColorSyncCalibration.presetIdentifier(display: self.directDisplayID) {
                 throw ArgumentError.invalid("The display preset changed during the slit-function reading.")
             }
             try Task.checkCancellation()
             let correction = self.directCorrection
             var record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue, observer: self.directObserver,
-                                      meterLuminanceMaximum: self.directInstrument.displayLuminanceRange?.upperBound)
+                                      meterLuminanceMaximum: self.directInstrument.displayLuminanceRange?.upperBound,
+                                      calibrationCurvesBypassed: bypass)
             record.correctionPath = correction?.url.path ?? ""
-            let sample = DirectReading(date: record.date, patchPercent: level, meter: self.directInstrument.rawValue,
+            let sample = DirectReading(date: record.date, patchPercent: level, calibrationCurvesBypassed: bypass,
+                                       meter: self.directInstrument.rawValue,
                                        meterSerial: self.directSpectrometerIdentity.map { String($0.serial) } ?? self.directColorimeterSerial,
                                        measurement: reading, uncorrectedMeasurement: raw, correctionPath: correction?.url.path,
                                        slitComparison: comparison, patchRGB: [rgb.x, rgb.y, rgb.z],
@@ -1763,9 +1799,16 @@ final class StudioModel: ObservableObject {
         directStage = .reviewing
     }
 
+    // Compare the same meter’s uncorrected luminance at all three probe levels.
+    private func readDirectGray() async throws -> NativeMeterReading {
+        if directInstrument == .spectrometer { return try await directMeter.measure() }
+        return try await directColorimeter.measure()
+    }
+
     private func readDirectMeter(grid: NativeSpectralGrid,
                                  slitFunction: SlitFunction? = nil,
-                                 exposure: NativeDisplayExposure = .standard) async throws -> (reading: NativeMeterReading, raw: NativeMeterReading?) {
+                                 exposure: NativeDisplayExposure = .standard,
+                                 bypass: DirectCurveBypass? = nil) async throws -> (reading: NativeMeterReading, raw: NativeMeterReading?) {
         if directInstrument == .spectrometer {
             return (try await directMeter.measure(grid: grid, slitFunction: slitFunction, observer: directObserver, exposure: exposure), nil)
         }
@@ -1773,9 +1816,13 @@ final class StudioModel: ObservableObject {
         guard let setup = directCorrectionSetup else {
             throw ArgumentError.invalid("The CCMX has no confirmed display setup.")
         }
-        try setup.validate(current: NativeCorrectionSetup.current(display: directDisplayID))
+        func validateSetup() throws {
+            if let bypass { try bypass.validateCorrection(setup, display: directDisplayID) }
+            else { try setup.validate(current: NativeCorrectionSetup.current(display: directDisplayID)) }
+        }
+        try validateSetup()
         let raw = try await directColorimeter.measure()
-        try setup.validate(current: NativeCorrectionSetup.current(display: directDisplayID))
+        try validateSetup()
         return (try correction.document.correctedReading(raw, observer: directObserver), raw)
     }
 
@@ -1789,14 +1836,17 @@ final class StudioModel: ObservableObject {
         directStage = .reading
         runDirectOperation {
             let (report, profile) = try await workflow.run(name: options.name, target: options.target, profile: options.buildProfile,
+                                                          bypassCurves: options.bypassCurves,
                                                           exposure: options.spectralGrid == nil ? nil : options.exposure,
-                                                          directory: directory) { title, progress in
+                                                          directory: directory, readGray: self.readDirectGray) { title, progress in
                 self.currentTitle = title; self.patchProgress = progress
             }
             self.nativeMonitorReport = report; self.nativeMonitorFolder = directory
             self.lastProfile = profile
             if let unavailable = report.calibrationUnavailable {
                 self.notice = "ICC profile created for the current display response. \(unavailable)"
+            } else if report.calibrationCurvesBypassed == true {
+                self.notice = "ICC saved with linear curves. Original display calibration restored."
             } else if report.targetsMet == false {
                 self.notice = "The measured calibration missed one or more targets."
             } else {
@@ -1894,7 +1944,8 @@ final class StudioModel: ObservableObject {
                 let opticallyVerifiable = report?.calibrated == true && report?.requested?.whitePoint == .d65
                     && NativeProfileAssignment.usesColorSyncGamma(display)
                 if let report, opticallyVerifiable, report.canVerifyWithCurrentPatchProtocol {
-                    _ = try NativeProfileAssignment.validatedProfile(at: url, calibrated: true, report: report)
+                    _ = try NativeProfileAssignment.validatedProfile(at: url, calibrated: true, report: report,
+                                                                      formulaSampleCount: NativeDisplayGamma.read(display).count)
                     try self.beginInstalledProfileCheck(source: url, report: report)
                 } else {
                     try await NativeProfileAssignment.install(url, display: display, report: report)

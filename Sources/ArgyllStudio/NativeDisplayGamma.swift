@@ -8,6 +8,15 @@ enum NativeDisplayGamma {
         var errorDescription: String? { "macOS rejected the display gamma table (Core Graphics \(status.rawValue))." }
     }
 
+    static func opticalCheckFailure(baseline: Double, attenuated: Double, restored: Double) throws -> String? {
+        guard baseline.isFinite, baseline > 1, attenuated.isFinite, attenuated > 0,
+              restored.isFinite, abs(restored - baseline) <= 0.08 * baseline else {
+            throw ArgumentError.invalid("The gray patch was too dim or unstable during the gamma check. Keep the meter and display settings fixed.")
+        }
+        return attenuated <= 0.92 * min(baseline, restored) ? nil
+            : "macOS read back the requested gamma change, but the meter detected no corresponding luminance change."
+    }
+
     static func read(_ display: CGDirectDisplayID) throws -> MonitorGammaTable {
         let capacity = CGDisplayGammaTableCapacity(display)
         guard (2...65_535).contains(capacity) else {
@@ -24,12 +33,18 @@ enum NativeDisplayGamma {
         return table
     }
 
-    static func apply(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws {
+    // Callers must verify the readback. Curve bypass also retains the returned
+    // hardware values to distinguish driver rounding from later changes.
+    static func write(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws {
         try validateForWriting(table)
         let result = CGSetDisplayTransferByTable(display, UInt32(table.count), table.channels[0], table.channels[1], table.channels[2])
         guard result == .success else {
             throw Rejected(status: result)
         }
+    }
+
+    static func apply(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws {
+        try write(table, display: display)
         guard try read(display).matches(table) else {
             throw ArgumentError.invalid("The display’s gamma table could not be verified after writing.")
         }

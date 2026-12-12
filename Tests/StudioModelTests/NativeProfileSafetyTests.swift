@@ -153,7 +153,7 @@ final class NativeProfileSafetyTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("icc")
         defer { try? FileManager.default.removeItem(at: url) }
         try data.write(to: url)
-        XCTAssertThrowsError(try NativeProfileAssignment.validatedProfile(at: url, calibrated: false))
+        XCTAssertThrowsError(try NativeProfileAssignment.validatedProfile(at: url, calibrated: false, formulaSampleCount: blackout.count))
     }
 
     @MainActor

@@ -16,6 +16,7 @@ struct NativeCalibrationView: View {
             if let display = model.installedProfileCheckDisplayName, let grid = model.installedProfileCheckSpectralGrid {
                 LabeledContent("Display", value: display)
                 LabeledContent("Reference meter", value: DirectInstrument.spectrometer.rawValue)
+                LabeledContent("Display curves", value: "Installed profile")
                 LabeledContent("Spectrum grid", value: grid.menuLabel)
                 if let observer = model.installedProfileCheckObserver {
                     LabeledContent("Observer / CMF", value: observer)
@@ -57,6 +58,13 @@ struct NativeCalibrationView: View {
             }
             TextField("Session or profile name", text: $model.settings.name)
                 .textFieldStyle(.roundedBorder)
+            if model.nativeWorkflowKind == .profile && !model.checkingInstalledProfile {
+                Toggle("Bypass display calibration curves", isOn: $model.bypassProfileCalibration)
+                    .toggleStyle(.checkbox)
+                Hint(text: model.bypassProfileCalibration
+                     ? "The meter checks three gray patches before profiling. The app saves the ICC with linear curves and restores your calibration. Installing the ICC loads linear curves."
+                     : "Measures the current display response and includes the current curves when available.")
+            }
             if model.nativeWorkflowKind.includesCalibration {
                 I1ProfilerTargetSourcePicker(useI1Profiler: $model.useI1ProfilerWhiteTarget)
                 HStack(alignment: .top, spacing: 18) {
@@ -190,6 +198,9 @@ struct NativeCalibrationView: View {
 
     private func results(_ report: NativeMonitorReport, folder: URL) -> some View {
         Panel(title: "Measured results", subtitle: report.displayName, icon: "checkmark.circle") {
+            if let bypass = report.calibrationCurvesBypassed {
+                LabeledContent("Display curves during profiling", value: bypass ? "Bypassed · linear ICC curves" : "Current calibration")
+            }
             if let observer = report.observer {
                 LabeledContent("Observer / CMF", value: observer.name).help(observer.sha256)
             }

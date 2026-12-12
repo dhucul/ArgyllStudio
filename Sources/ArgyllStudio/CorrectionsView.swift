@@ -113,6 +113,9 @@ struct CorrectionsView: View {
                         .font(.system(size: 12))
                 }
                 if let result = model.correlationResult {
+                    if let bypass = result.calibrationCurvesBypassed {
+                        LabeledContent("Display curves during capture", value: bypass ? "Bypassed" : "Current calibration")
+                    }
                     if result.referenceColorimetry == .i1ProfilerModel {
                         LabeledContent("Fitted reference", value: result.referenceColorimetry.rawValue).font(.system(size: 12))
                     }
@@ -173,6 +176,11 @@ struct CorrectionsView: View {
                     Text(screen.localizedName).tag(NativeDisplayPatch.id(of: screen))
                 }
             }
+            Toggle("Bypass display calibration curves", isOn: $model.bypassCorrectionCalibration)
+                .toggleStyle(.checkbox)
+            Hint(text: model.bypassCorrectionCalibration
+                 ? "The meter checks three gray patches before each chart and the white check. Each pass uses linear curves, then restores your calibration."
+                 : "Both charts and the white check use the current display calibration.")
             LabeledContent("Reference meter (used first)", value: DirectInstrument.spectrometer.rawValue)
             Picker("Reference colorimetry", selection: $model.correctionSettings.referenceColorimetry) {
                 ForEach(NativeCorrelationReferenceColorimetry.allCases, id: \.self) { mode in
@@ -204,6 +212,7 @@ struct CorrectionsView: View {
     private var nativeCaptureGuide: some View {
         Panel(title: "Direct USB capture", icon: "scope") {
             Text(model.currentTitle).font(.system(size: 13, weight: .semibold))
+            LabeledContent("Display curves during capture", value: model.bypassCorrectionCalibration ? "Bypassed" : "Current calibration")
             switch model.nativeCorrelationStage {
             case .tile:
                 Button("Calibrate on tile") { model.calibrateNativeCorrelationMeter() }.buttonStyle(PrimaryButton())
@@ -381,6 +390,10 @@ struct CorrectionsView: View {
                 Text(url.path).font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.secondary).textSelection(.enabled)
                 ForEach(["DISPLAY", "TECHNOLOGY", "INSTRUMENT", "REFERENCE", "OBSERVER", "COLORIMETER_MEASUREMENT_ENGINE", "DISPLAY_TYPE_BASE_ID", "DISPLAY_TYPE_REFRESH", "CREATED"], id: \.self) { key in
                     if let value = document.metadata[key] { LabeledContent(key.replacingOccurrences(of: "_", with: " "), value: value).font(.system(size: 11)) }
+                }
+                if let mode = document.metadata[NativeCorrelationChart.bypassKeyword], ["YES", "NO"].contains(mode) {
+                    LabeledContent("Display curves during capture", value: mode == "YES" ? "Bypassed" : "Current calibration")
+                        .font(.system(size: 11))
                 }
                 if let grid = document.referenceSpectralGrid {
                     LabeledContent("Reference spectrum grid", value: grid.menuLabel).font(.system(size: 11))

@@ -29,11 +29,13 @@ enum NativeInstalledProfileVerification {
         guard let target = session.requested, target.whitePoint == .d65, session.calibrated else {
             throw ArgumentError.invalid("Choose a calibrated native D65 profile for the post-activation check.")
         }
-        let (baseProfile, embedded) = try NativeProfileAssignment.validatedProfile(at: source, calibrated: true, report: session)
+        let original = try NativeDisplayGamma.read(display)
+        let (baseProfile, embedded) = try NativeProfileAssignment.validatedProfile(at: source, calibrated: true, report: session,
+                                                                                   formulaSampleCount: original.count)
         guard let base = embedded else { throw ArgumentError.invalid("The calibrated ICC has no gamma table.") }
         try NativeProfileAssignment.verifyDisplayPreset(session, display: display,
                                                       allowedProfileHash: NativeProfileAssignment.fingerprint(baseProfile))
-        let control = try NativeColorSyncCalibration(display: display, original: NativeDisplayGamma.read(display), directory: directory)
+        let control = try NativeColorSyncCalibration(display: display, original: original, directory: directory)
         let black = session.black.y
         let targetY = black + (session.white.y - black) * target.tone.fraction(0.06, black: black, white: session.white.y)
         let d65White = target.unitWhiteXYZ(measured: session.white)

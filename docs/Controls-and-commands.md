@@ -1,10 +1,14 @@
-# Argyll Studio 1.3.1: controls and commands
+# Argyll Studio 1.3.40 controls and commands
 
 Command flags are case sensitive and belong to individual tools. A flag in one tool can mean something completely different in another.
 
 ## White point and brightness
 
-**White point → Native display → Measure display** runs `dispcal -R -v` with the selected instrument, monitor, and test-window options. This is the default method. Argyll creates the measurement patches, performs the monitor report, and exits. White brightness (cd/m²), x/y chromaticity, and classic correlated colour temperature (CCT) populate the result cards and reading history. Black level, gamma, contrast, daylight temperatures, and visual temperatures remain in the complete output.
+**White point → Direct USB** opens by default. To compare white with and without video calibration, set the neutral patch to 100%, take a reading, then select **Bypass display calibration curves** and repeat. The White point checkbox starts off and affects only Direct USB spot readings. The monitor’s hardware preset and selected meter corrections stay active.
+
+With bypass on, Argyll Studio checks the display response with the meter, verifies linear video curves before and after the measurement, and restores the previous calibration even if you stop the reading. Studio Display XDR uses temporary copies of the active ColorSync profile during the optical check, even when the starting curves are linear. If verification or restoration fails, the app reports the problem and discards the sample. History and CSV mark these readings **Curves bypassed**, and `spectra.json` records `calibrationCurvesBypassed`.
+
+**White point → Native display → Measure display** runs `dispcal -R -v` with the selected instrument, monitor, and test-window options. Argyll creates the measurement patches, performs the monitor report, and exits. White brightness (cd/m²), x/y chromaticity, and classic correlated colour temperature (CCT) populate the result cards and reading history. Black level, gamma, contrast, daylight temperatures, and visual temperatures remain in the complete output.
 
 | Method or command | Effect |
 | --- | --- |
@@ -57,6 +61,26 @@ The 2° and 10° refer to the visual field used to model colour matching. Two de
 Command lab also accepts a custom `.cmf` observer file, for example `-Q '/path/My observer.cmf'`. The Stiles–Burch and Judd–Vos names are display labels; the executable receives only `1955_2` or `1978_2`. Saved selections from older app versions are corrected automatically.
 
 References: [Argyll observer options and Y caveat](https://www.argyllcms.com/doc/dispcal.html#Q), [CIE standard observers and visual fields](https://www.cie.co.at/publications/colorimetry-part-1-cie-standard-colorimetric-observers-0), [ICC colorimetry assumptions](https://registry.color.org/colorimetry-data/), and [ICC recommendations on tristimulus calculation](https://color.org/technotes/ICC_TN-06-2025_Recommendations_on_calculation_of_tristimulus_values.pdf).
+
+## Calibration curve bypass (Direct USB)
+
+Each **Bypass display calibration curves** checkbox starts off and works independently. Studio Display XDR keeps its hardware preset throughout the measurement. The app checks the display curves during capture and restores the original calibration after each pass, including when you cancel.
+
+Before a spot reading, a profiling run, or each CCMX pass, the meter reads a 50% gray patch three times. The app starts with linear curves, scales them to 80%, then returns to linear curves. The middle reading must be at least 8% dimmer than both linear readings. The last must be within 8% of the first. Keep the meter in place until the requested measurement finishes. The three checks are excluded from your results.
+
+Argyll Studio samples ICC calibration formulas at the selected display’s gamma table size. Existing sampled ICC tables keep their original samples. On Core Graphics displays, the app checks whether a single hardware precision explains rounding across all three channels. It uses the confirmed readback to detect later changes.
+
+If XDR recovery is pending, select the original preset and choose **Refresh devices** to retry recovery. If another app changes the curves on a Core Graphics display or the app cannot confirm which curves are loaded, Argyll Studio stops and reports the location of the saved original curves. It leaves unrecognized curves in place.
+
+| Location | With bypass selected |
+| --- | --- |
+| White point | Uses linear curves for a single reading. You can change the setting between readings. |
+| Calibration → Profile current response | Measures the profiling chart and independent patches with linear curves. Checks the ICC for matching linear curves before saving. Installing that ICC loads linear curves. |
+| Corrections → CCMX | Uses linear curves for the spectrometer chart, all three independent white samples, and the colorimeter chart. Restores the original calibration between passes and locks the selection until capture ends. |
+
+The profile report and independent white report record `calibrationCurvesBypassed`. Both .ti3 charts and the saved CCMX record `ARGYLLSTUDIO_CALIBRATION_CURVES_BYPASSED`. The native fitter accepts two older charts without this field or two charts with the same setting. Keep the display preset and brightness fixed between meter passes.
+
+**Calibrate only** and **Calibrate + profile** manage the curves automatically. **Profiles** checks the installed calibration regardless of these options.
 
 ## Display patches (Direct USB)
 

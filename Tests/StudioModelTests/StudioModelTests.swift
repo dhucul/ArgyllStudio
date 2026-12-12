@@ -5,6 +5,30 @@ import Foundation
 @testable import ArgyllStudio
 
 final class StudioModelTests: XCTestCase {
+    @MainActor
+    func testCurveBypassSelectionsAreIndependentAndProfileOnly() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        XCTAssertFalse(model.bypassCorrectionCalibration)
+        XCTAssertFalse(model.bypassProfileCalibration)
+        XCTAssertFalse(model.bypassDirectCalibration)
+        model.nativeWorkflowKind = .profile
+        model.bypassCorrectionCalibration = true
+        XCTAssertFalse(model.useProfileCurveBypass)
+        XCTAssertFalse(model.bypassDirectCalibration)
+        model.bypassCorrectionCalibration = false
+        model.bypassProfileCalibration = true
+        XCTAssertTrue(model.useProfileCurveBypass)
+        XCTAssertFalse(model.bypassCorrectionCalibration)
+        XCTAssertFalse(model.bypassDirectCalibration)
+        for kind in [NativeMonitorWorkflowKind.calibrate, .calibrateAndProfile] {
+            model.nativeWorkflowKind = kind
+            XCTAssertFalse(model.useProfileCurveBypass)
+        }
+        model.nativeWorkflowKind = .profile
+        XCTAssertTrue(model.useProfileCurveBypass)
+    }
+
     func testNativeColorimeterCorrectionsStayWithTheirInstrumentModel() {
         let hl = "Calibrite Display Plus HL"
         let legacy = "X-Rite i1 DisplayPro, ColorMunki Display"

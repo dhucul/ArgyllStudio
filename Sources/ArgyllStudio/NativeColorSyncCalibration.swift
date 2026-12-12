@@ -39,6 +39,12 @@ final class NativeColorSyncCalibration {
     private var baseProfile: Data
     private var recovery: Recovery
 
+    static func requireNoPendingRecovery(at journal: URL) throws {
+        guard !FileManager.default.fileExists(atPath: journal.path) else {
+            throw ArgumentError.invalid("An interrupted ColorSync session is pending for this display. Select the original preset and refresh devices to recover it before changing calibration.")
+        }
+    }
+
     init(display: CGDirectDisplayID, original: MonitorGammaTable, directory: URL? = nil) throws {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue(),
               let profile = NativeProfileAssignment.activeProfile(display) else {
@@ -48,10 +54,8 @@ final class NativeColorSyncCalibration {
         let assignment = try Self.assignment(for: uuid)
         let root = try Self.recoveryRoot()
         let journal = root.appendingPathComponent(name).appendingPathExtension("json")
-        guard !FileManager.default.fileExists(atPath: journal.path) else {
-            throw ArgumentError.invalid("An interrupted ColorSync session is pending for this display. Recover it before changing calibration.")
-        }
-        let systemTable = try NativeProfileAssignment.transferTable(in: profile) ?? MonitorGammaTable.identity(count: original.count)
+        try Self.requireNoPendingRecovery(at: journal)
+        let systemTable = try NativeProfileAssignment.transferTable(in: profile, formulaSampleCount: original.count) ?? MonitorGammaTable.identity(count: original.count)
         guard original.matches(systemTable, tolerance: 0.0001) else {
             throw ArgumentError.invalid("Reload the installed profile’s calibration before starting an XDR calibration.")
         }
@@ -72,7 +76,7 @@ final class NativeColorSyncCalibration {
     }
 
     func apply(_ table: MonitorGammaTable) async throws {
-        if try NativeProfileAssignment.transferTable(in: baseProfile)?.channels == table.channels {
+        if try NativeProfileAssignment.transferTable(in: baseProfile, formulaSampleCount: recovery.originalTable.count)?.channels == table.channels {
             try await applyTemporary(baseProfile, table: table)
         } else {
             try await applyTemporary(NativeMonitorProfile.replacingCalibration(in: baseProfile, with: table), table: table)
@@ -86,7 +90,7 @@ final class NativeColorSyncCalibration {
 
     func activatePermanent(_ url: URL, table: MonitorGammaTable) async throws -> Data {
         guard let data = NativeProfileAssignment.activeProfile(display),
-              let active = try NativeProfileAssignment.transferTable(in: data),
+              let active = try NativeProfileAssignment.transferTable(in: data, formulaSampleCount: recovery.originalTable.count),
               active.matches(table, tolerance: 0.0001) else {
             throw ArgumentError.invalid("The final calibration does not match an active ColorSync trial.")
         }
@@ -177,6 +181,7 @@ final class NativeColorSyncCalibration {
 
     private func assign(_ profile: Data, table: MonitorGammaTable, to url: URL) async throws {
         try NativeDisplayGamma.validateForWriting(table)
+        if recovery.assignedTrials.isEmpty { try Self.requireNoPendingRecovery(at: journal) }
         try verifyCurrentAssignment()
         let pending = recovery.assignedTrials + [url]
         let encoded = try JSONEncoder().encode(Recovery(displayUUID: recovery.displayUUID, slot: recovery.slot,

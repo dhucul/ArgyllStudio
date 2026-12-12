@@ -133,7 +133,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     }
 
     public init(native reading: NativeMeterReading, instrument: String, observer selected: NativeObserver = .standard,
-                meterLuminanceMaximum: Double? = nil) {
+                meterLuminanceMaximum: Double? = nil, calibrationCurvesBypassed: Bool = false) {
         let chromaticity = reading.chromaticity
         luminance = reading.y
         if reading.photometricY.isFinite {
@@ -150,6 +150,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         chromaticityReliable = chromaticity != nil
         source = "Direct USB · " + instrument
         method = reading.spectralGrid == .fine ? "Direct USB · 3.33 nm" : DisplayMeasurementMode.direct.rawValue
+        if calibrationCurvesBypassed { method? += " · Curves bypassed" }
         let identity = reading.observer ?? selected.identity
         observer = identity.id
         observerName = identity.name

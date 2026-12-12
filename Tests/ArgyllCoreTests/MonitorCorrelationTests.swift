@@ -94,6 +94,40 @@ final class MonitorCorrelationTests: XCTestCase {
         }
     }
 
+    func testCCMXPreservesCurveModeAndRejectsMixedCharts() throws {
+        let samples = NativeCorrelationChart.patches.map { rgb in
+            NativeMeterReading(x: 50 * rgb.x + 35 * rgb.y + 25 * rgb.z,
+                               y: 24 * rgb.x + 90 * rgb.y + 7 * rgb.z,
+                               z: 2 * rgb.x + 12 * rgb.y + 120 * rgb.z,
+                               spectrum: [], minimumChromaticityLuminance: 0)
+        }
+        func chart(reference: Bool, bypass: Bool?) throws -> MonitorMeasurements {
+            let readings = reference ? samples.map {
+                NativeMeterReading(x: $0.x, y: $0.y, z: $0.z, spectrum: Array(repeating: 0.01, count: 36),
+                                   spectralGrid: .standard, minimumChromaticityLuminance: 0.2)
+            } : samples
+            var text = try NativeCorrelationChart.ti3(readings: readings, meter: reference ? "X-Rite i1Pro3 Plus" : "i1Display Pro",
+                serial: nil, display: "Studio Display XDR", displayUUID: "uuid", presetID: "preset", spectral: reference,
+                calibrationCurvesBypassed: bypass ?? false)
+            if bypass == nil {
+                text = text.components(separatedBy: .newlines).filter { !$0.contains(NativeCorrelationChart.bypassKeyword) }.joined(separator: "\n")
+            }
+            return try MonitorMeasurements(text: text)
+        }
+        for bypass in [true, false, nil] as [Bool?] {
+            let reference = try chart(reference: true, bypass: bypass)
+            let target = try chart(reference: false, bypass: bypass)
+            let fit = try MonitorCorrelation(reference: reference, colorimeter: target)
+            XCTAssertEqual(fit.calibrationCurvesBypassed, bypass)
+            let ccmx = try fit.ccmx(name: "Capture", display: "Studio Display XDR", technology: "LCD", refresh: "n",
+                                    reference: reference, colorimeter: target)
+            let metadata = try CorrectionDocument(text: ccmx).metadata
+            XCTAssertEqual(metadata[NativeCorrelationChart.bypassKeyword], bypass.map { $0 ? "YES" : "NO" })
+            let mixed = try chart(reference: false, bypass: bypass != true)
+            XCTAssertThrowsError(try MonitorCorrelation(reference: reference, colorimeter: mixed))
+        }
+    }
+
     func testDirectUSBChartsRoundTripThroughTheNativeFitterWithIndependentWhiteChecks() throws {
         let points = NativeCorrelationChart.patches
         XCTAssertEqual(points.count, 43)

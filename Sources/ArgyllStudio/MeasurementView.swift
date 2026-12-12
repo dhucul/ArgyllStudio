@@ -236,6 +236,12 @@ struct MeasurementView: View {
                     Text(screen.localizedName).tag(NativeDisplayPatch.id(of: screen))
                 }
             }.disabled(model.directStage != nil)
+            Toggle("Bypass display calibration curves", isOn: $model.bypassDirectCalibration)
+                .toggleStyle(.checkbox)
+                .disabled(!model.canAdjustDirectSpotPatch)
+            if model.bypassDirectCalibration {
+                Hint(text: "The meter checks three gray patches before each reading. Your display preset stays active. Studio Display XDR uses temporary ColorSync profiles, then restores your calibration.")
+            }
             if model.directInstrument == .spectrometer {
                 I1ProfilerExposurePicker(exposure: $model.nativeDisplayExposure)
                     .disabled(!model.canAdjustDirectSpotPatch)

@@ -21,6 +21,7 @@ final class NativeCorrelationCapture {
     private let slitFunction: SlitFunction?
     private let colorimeter: NativeI1DisplayPro
     private let settings: CorrectionSettings
+    private let bypassCurves: Bool
     private let filename: String
     private let onCancel: () -> Void
     private var patch: NativeDisplayPatch?
@@ -31,12 +32,13 @@ final class NativeCorrelationCapture {
 
     private struct WhiteReport: Encodable {
         let readings: [NativeMeterReading]
+        let calibrationCurvesBypassed: Bool
         let referenceCheck: NativeCorrelationChart.WhiteComparison
         let correctedCheck: NativeCorrelationChart.WhiteComparison?
         let referenceColorimetry: NativeCorrelationReferenceColorimetry?
     }
 
-    init(screen: NSScreen, directory: URL, colorimeterName: String, settings: CorrectionSettings,
+    init(screen: NSScreen, directory: URL, colorimeterName: String, settings: CorrectionSettings, bypassCurves: Bool,
          reference: NativeI1Pro3Plus, referenceGrid: NativeSpectralGrid, slitFunction: SlitFunction?, observer: NativeObserver,
          colorimeter: NativeI1DisplayPro, onCancel: @escaping () -> Void) throws {
         let display = NativeDisplayPatch.id(of: screen)
@@ -55,6 +57,7 @@ final class NativeCorrelationCapture {
         self.slitFunction = slitFunction
         self.colorimeter = colorimeter
         self.settings = settings
+        self.bypassCurves = bypassCurves
         self.onCancel = onCancel
         filename = try settings.outputName()
     }
@@ -88,7 +91,7 @@ final class NativeCorrelationCapture {
     }
 
     func measureReference(progress: (Int, Int) -> Void) async throws {
-        referenceReadings = try await measureChart(progress: progress, read: readReference)
+        referenceReadings = try await measurePass(points: NativeCorrelationChart.patches, progress: progress, read: readReference)
         await reference.close()
         try checkDisplay()
         try writeChart(referenceReadings, meter: DirectInstrument.spectrometer.rawValue, serial: referenceSerial.map { String($0) }, spectral: true, name: "reference.ti3")
@@ -96,13 +99,8 @@ final class NativeCorrelationCapture {
     }
 
     func verifyReferenceWhite() async throws -> NativeCorrelationChart.WhiteComparison {
-        guard let patch else { throw ArgumentError.invalid("The native test patch closed.") }
-        try checkDisplay()
-        var readings: [NativeMeterReading] = []
-        for _ in 0..<3 {
-            try checkDisplay()
-            readings.append(try await patch.measure(rgb: SIMD3(repeating: 1), read: readReference))
-        }
+        let readings = try await measurePass(points: Array(repeating: SIMD3(repeating: 1), count: 3),
+                                             progress: { _, _ in }, read: readReference)
         closePatch()
         await reference.close()
         try checkDisplay()
@@ -124,7 +122,7 @@ final class NativeCorrelationCapture {
         guard let serial = await colorimeter.serialNumber else {
             throw ArgumentError.invalid("The connected colorimeter did not report a serial number.")
         }
-        colorimeterReadings = try await measureChart(progress: progress) { try await self.colorimeter.measure() }
+        colorimeterReadings = try await measurePass(points: NativeCorrelationChart.patches, progress: progress) { try await self.colorimeter.measure() }
         await colorimeter.close()
         try checkDisplay()
         try writeChart(colorimeterReadings, meter: colorimeterName, serial: serial, spectral: false, name: "colorimeter.ti3")
@@ -159,7 +157,8 @@ final class NativeCorrelationCapture {
         let mode = settings.referenceColorimetry
         let referenceCheck = try NativeCorrelationChart.compareWhite(chart: referenceReadings, spot: whiteVerification,
                                                                      observer: observer, referenceColorimetry: mode)
-        let report = WhiteReport(readings: whiteVerification, referenceCheck: referenceCheck, correctedCheck: correctedCheck,
+        let report = WhiteReport(readings: whiteVerification, calibrationCurvesBypassed: bypassCurves,
+                                 referenceCheck: referenceCheck, correctedCheck: correctedCheck,
                                  referenceColorimetry: mode == .directUSB ? nil : mode)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -188,14 +187,33 @@ final class NativeCorrelationCapture {
         }
     }
 
-    private func measureChart(progress: (Int, Int) -> Void, read: () async throws -> NativeMeterReading) async throws -> [NativeMeterReading] {
+    // Restore after each chart and after the independent white check, before any meter swap.
+    private func measurePass(points: [SIMD3<Double>], progress: (Int, Int) -> Void,
+                             read: () async throws -> NativeMeterReading) async throws -> [NativeMeterReading] {
         guard let patch else { throw ArgumentError.invalid("The native test patch closed.") }
-        let points = NativeCorrelationChart.patches
-        var readings: [NativeMeterReading] = []
-        for (index, point) in points.enumerated() {
-            try checkDisplay()
-            progress(index, points.count)
-            readings.append(try await patch.measure(rgb: point, read: read))
+        try checkDisplay()
+        func capture(verify: () throws -> Void) async throws -> [NativeMeterReading] {
+            var readings: [NativeMeterReading] = []
+            for (index, point) in points.enumerated() {
+                try Task.checkCancellation()
+                progress(index, points.count)
+                let reading = try await patch.measure(rgb: point) {
+                    try verify()
+                    return try await read()
+                }
+                try verify()
+                readings.append(reading)
+            }
+            return readings
+        }
+        let readings: [NativeMeterReading]
+        if bypassCurves {
+            let curves = try DirectCurveBypass.prepare(display: display, directory: directory)
+            readings = try await curves.measure(patch: patch, readGray: read) {
+                return try await capture(verify: curves.verify)
+            }
+        } else {
+            readings = try await capture(verify: checkDisplay)
         }
         try checkDisplay()
         progress(points.count, points.count)
@@ -205,7 +223,8 @@ final class NativeCorrelationCapture {
     private func writeChart(_ readings: [NativeMeterReading], meter: String, serial: String?, spectral: Bool, name: String) throws {
         let text = try NativeCorrelationChart.ti3(readings: readings, meter: meter, serial: serial, display: displayName,
                                                   displayUUID: setup.display, presetID: setup.preset, spectral: spectral,
-                                                  referenceColorimetry: spectral ? settings.referenceColorimetry : .directUSB)
+                                                  referenceColorimetry: spectral ? settings.referenceColorimetry : .directUSB,
+                                                  calibrationCurvesBypassed: bypassCurves)
         try text.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
     }
 }

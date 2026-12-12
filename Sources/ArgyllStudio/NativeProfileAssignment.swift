@@ -19,7 +19,8 @@ enum NativeProfileAssignment {
     }
 
     static func install(_ source: URL, display: CGDirectDisplayID, report: NativeMonitorReport?) async throws {
-        let (data, gamma) = try validatedProfile(at: source, calibrated: report?.calibrated == true, report: report)
+        let (data, gamma) = try validatedProfile(at: source, calibrated: report?.calibrated == true, report: report,
+                                                       formulaSampleCount: NativeDisplayGamma.read(display).count)
         let useColorSyncGamma = usesColorSyncGamma(display)
         if let report { try verifyDisplayPreset(report, display: display, allowedProfileHash: fingerprint(data)) }
         if activeProfile(display) == data {
@@ -39,14 +40,15 @@ enum NativeProfileAssignment {
         try await installWithCoreGraphics(data, gamma: gamma, display: display)
     }
 
-    static func validatedProfile(at source: URL, calibrated: Bool, report: NativeMonitorReport? = nil) throws -> (Data, MonitorGammaTable?) {
+    static func validatedProfile(at source: URL, calibrated: Bool, report: NativeMonitorReport? = nil,
+                                 formulaSampleCount: @autoclosure () throws -> Int) throws -> (Data, MonitorGammaTable?) {
         let data = try Data(contentsOf: source)
         try report?.validateProfileData(data)
         guard data.count >= 128, data[12..<20].elementsEqual("mntrRGB ".utf8) else {
             throw ArgumentError.invalid("Choose an RGB monitor ICC profile.")
         }
         try NativeMonitorProfile.verify(data)
-        let gamma = try transferTable(in: data)
+        let gamma = try transferTable(in: data, formulaSampleCount: formulaSampleCount())
         if let gamma { try NativeDisplayGamma.validateForWriting(gamma) }
         if calibrated, gamma == nil {
             throw ArgumentError.invalid("The calibrated ICC profile is missing its embedded gamma table.")
@@ -163,13 +165,15 @@ enum NativeProfileAssignment {
         guard activeProfile(display) == data else {
             throw ArgumentError.invalid("This ICC profile is not active on the selected display.")
         }
-        if let table = try transferTable(in: data), try !NativeDisplayGamma.read(display).matches(table) {
+        if let table = try transferTable(in: data, formulaSampleCount: NativeDisplayGamma.read(display).count),
+           try !NativeDisplayGamma.read(display).matches(table) {
             throw ArgumentError.invalid("The active profile’s calibration curves do not match the display’s current gamma table.")
         }
     }
 
     static func restoreInstalledCurves(display: CGDirectDisplayID) async throws {
-        guard let data = activeProfile(display), let table = try transferTable(in: data) else {
+        guard let data = activeProfile(display),
+              let table = try transferTable(in: data, formulaSampleCount: NativeDisplayGamma.read(display).count) else {
             throw ArgumentError.invalid("The active display profile does not contain calibration curves.")
         }
         if usesColorSyncGamma(display) {
@@ -196,7 +200,7 @@ enum NativeProfileAssignment {
             try report.validateProfileData(data)
             try verifyDisplayPreset(report, display: display, allowedProfileHash: fingerprint(data))
         }
-        guard let table = try transferTable(in: data) else {
+        guard let table = try transferTable(in: data, formulaSampleCount: NativeDisplayGamma.read(display).count) else {
             throw ArgumentError.invalid("This profile does not contain calibration curves.")
         }
         if usesColorSyncGamma(display), activeProfile(display) == data {
@@ -231,16 +235,23 @@ enum NativeProfileAssignment {
         }
     }
 
-    static func transferTable(in data: Data) throws -> MonitorGammaTable? {
+    // Only formula tags need a sample grid. Leave embedded tables intact and avoid
+    // querying the display for profiles that do not contain calibration curves.
+    static func transferTable(in data: Data, formulaSampleCount: @autoclosure () throws -> Int) throws -> MonitorGammaTable? {
         guard let profile = ColorSyncProfileCreate(data as CFData, nil)?.takeRetainedValue() else {
             throw ArgumentError.invalid("ColorSync could not read the ICC profile.")
         }
         var count = 0
         guard let result = ColorSyncProfileCreateDisplayTransferTablesFromVCGT(profile, &count)?.takeRetainedValue() as Data? else {
-            if ColorSyncProfileCopyTag(profile, "vcgt" as CFString)?.takeRetainedValue() != nil {
+            guard let tag = ColorSyncProfileCopyTag(profile, "vcgt" as CFString)?.takeRetainedValue() as Data? else {
+                return nil
+            }
+            // Factory XDR profiles can encode vcgt as three formulas instead of sampled tables.
+            // ColorSync's table API returns nil for this valid representation.
+            guard tag.count == 48, tag.prefix(12).elementsEqual([0x76, 0x63, 0x67, 0x74, 0, 0, 0, 0, 0, 0, 0, 1]) else {
                 throw ArgumentError.invalid("The ICC profile’s calibration table could not be decoded.")
             }
-            return nil
+            return try formulaTable(profile, count: formulaSampleCount())
         }
         let size = MemoryLayout<Float>.size
         guard (2...65_535).contains(count), result.count == size * count * 3 else {
@@ -252,6 +263,29 @@ enum NativeProfileAssignment {
             }
         }
         return try MonitorGammaTable(channels: channels)
+    }
+
+    private static func formulaTable(_ profile: ColorSyncProfile, count: Int) throws -> MonitorGammaTable {
+        var rMin: Float = 0, rMax: Float = 0, rGamma: Float = 0
+        var gMin: Float = 0, gMax: Float = 0, gGamma: Float = 0
+        var bMin: Float = 0, bMax: Float = 0, bGamma: Float = 0
+        guard (2...65_535).contains(count),
+              ColorSyncProfileGetDisplayTransferFormulaFromVCGT(profile, &rMin, &rMax, &rGamma,
+                                                               &gMin, &gMax, &gGamma,
+                                                               &bMin, &bMax, &bGamma) else {
+            throw ArgumentError.invalid("ColorSync could not read the ICC display calibration formula.")
+        }
+        func channel(_ low: Float, _ high: Float, _ gamma: Float) throws -> [Float] {
+            guard low >= 0, low < high, high <= 1, gamma.isFinite, gamma > 0 else {
+                throw ArgumentError.invalid("The ICC display calibration formula has an invalid range or exponent.")
+            }
+            return (0..<count).map { index in
+                let x = Double(index) / Double(count - 1)
+                return Float(Double(low) + (Double(high) - Double(low)) * pow(x, Double(gamma)))
+            }
+        }
+        return try MonitorGammaTable(channels: [channel(rMin, rMax, rGamma), channel(gMin, gMax, gGamma),
+                                                channel(bMin, bMax, bGamma)])
     }
 
     static func activeProfile(_ display: CGDirectDisplayID) -> Data? {

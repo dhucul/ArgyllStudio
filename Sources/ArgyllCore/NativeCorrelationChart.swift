@@ -36,6 +36,8 @@ public enum NativeCorrelationReferenceColorimetry: String, CaseIterable, Codable
 }
 
 public enum NativeCorrelationChart {
+    public static let bypassKeyword = "ARGYLLSTUDIO_CALIBRATION_CURVES_BYPASSED"
+
     static let referenceGridKeyword = "REFERENCE_SPECTRAL_GRID"
 
     static func spectralFields(for grid: NativeSpectralGrid) -> [String] {
@@ -139,7 +141,8 @@ public enum NativeCorrelationChart {
 
     public static func ti3(readings: [NativeMeterReading], meter: String, serial: String?, display: String,
                            displayUUID: String, presetID: String, spectral: Bool,
-                           referenceColorimetry: NativeCorrelationReferenceColorimetry = .directUSB) throws -> String {
+                           referenceColorimetry: NativeCorrelationReferenceColorimetry = .directUSB,
+                           calibrationCurvesBypassed: Bool = false) throws -> String {
         let grid = spectral ? readings.first?.spectralGrid : nil
         let slitFunctionID = readings.first?.slitFunctionID
         let observer = readings.first?.observer ?? NativeObserver.standard.identity
@@ -177,6 +180,7 @@ public enum NativeCorrelationChart {
                      "TARGET_INSTRUMENT \"\(value(meter))\"", "KEYWORD \"OBSERVER\"", "OBSERVER \"\(observer.id)\"",
                      "INSTRUMENT_TYPE_SPECTRAL \"\(spectral ? "YES" : "NO")\"", "NORMALIZED_TO_Y_100 \"NO\"",
                      "DISPLAY_TYPE_BASE_ID \"1\"", "DISPLAY_TYPE_REFRESH \"NO\""]
+        lines += ["KEYWORD \"\(bypassKeyword)\"", "\(bypassKeyword) \"\(calibrationCurvesBypassed ? "YES" : "NO")\""]
         if let serial { lines += ["KEYWORD \"TARGET_INSTRUMENT_SERIAL\"", "TARGET_INSTRUMENT_SERIAL \"\(value(serial))\""] }
         if !observer.isStandard {
             let key = NativeObserver.hashKeyword

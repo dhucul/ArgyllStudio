@@ -155,6 +155,7 @@ public struct MonitorCorrelation {
     }
 
     public let matrix: [SIMD3<Double>]
+    public let calibrationCurvesBypassed: Bool?
     private let photometricYRow: SIMD3<Double>?
     public let referenceObserverID: String?
     public let referenceColorimetry: NativeCorrelationReferenceColorimetry
@@ -195,6 +196,11 @@ public struct MonitorCorrelation {
             if let a = reference.metadata[key], let b = colorimeter.metadata[key], a != b {
                 throw ArgumentError.invalid("Both charts must come from the same physical display and preset.")
             }
+        }
+        let curveKey = NativeCorrelationChart.bypassKeyword
+        let curves = reference.metadata[curveKey]
+        guard curves == colorimeter.metadata[curveKey], curves == nil || curves == "YES" || curves == "NO" else {
+            throw ArgumentError.invalid("Both charts must use the same display calibration curve setting. Capture a matched pair of charts.")
         }
         let patchKeyword = NativePatchProtocol.chartKeyword
         guard reference.metadata[patchKeyword] == colorimeter.metadata[patchKeyword] else {
@@ -262,6 +268,7 @@ public struct MonitorCorrelation {
             photometricYRow = try Self.solve(target: target, reference: physical)[1]
         }
         self.matrix = matrix
+        calibrationCurvesBypassed = curves.map { $0 == "YES" }
         self.photometricYRow = photometricYRow
         self.referenceObserverID = referenceObserverID
         self.referenceColorimetry = reference.referenceColorimetry
@@ -338,7 +345,7 @@ public struct MonitorCorrelation {
             }
             lines += ["KEYWORD \"\(slitKey)\"", "\(slitKey) \"\(slit)\""]
         }
-        for key in ["DISPLAY_UUID", "DISPLAY_PRESET_ID", NativePatchProtocol.chartKeyword] {
+        for key in ["DISPLAY_UUID", "DISPLAY_PRESET_ID", NativePatchProtocol.chartKeyword, NativeCorrelationChart.bypassKeyword] {
             if let confirmed = reference.metadata[key], !confirmed.isEmpty, colorimeter.metadata[key] == confirmed {
                 lines += ["KEYWORD \"\(key)\"", "\(key) \"\(value(confirmed))\""]
             }
