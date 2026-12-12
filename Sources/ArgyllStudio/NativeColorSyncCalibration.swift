@@ -21,6 +21,11 @@ final class NativeColorSyncCalibration {
             return assignedTrials.contains { $0.standardizedFileURL == url.standardizedFileURL }
         }
 
+        func matchesFinal(slot currentSlot: String, url: URL?, expected: URL) -> Bool {
+            currentSlot == slot && assignedTrials.last?.standardizedFileURL == expected.standardizedFileURL &&
+                url?.standardizedFileURL == expected.standardizedFileURL
+        }
+
         func action(slot currentSlot: String, url: URL?) -> Action {
             guard currentSlot == slot else { return .waitForPreset }
             if owns(url) { return .restore }
@@ -100,7 +105,9 @@ final class NativeColorSyncCalibration {
     func finishPermanent(_ url: URL, profile: Data, table: MonitorGammaTable) async throws {
         try confirmDisplay()
         try await Self.confirmProfile(NativeProfileAssignment.fingerprint(profile), table: table, display: display)
-        guard try Self.assignment(for: uuid).url?.standardizedFileURL == url.standardizedFileURL else {
+        try confirmDisplay()
+        let current = try Self.assignment(for: uuid)
+        guard recovery.matchesFinal(slot: current.slot, url: current.url, expected: url) else {
             throw ArgumentError.invalid("ColorSync did not keep the final library profile assigned.")
         }
         try Task.checkCancellation()

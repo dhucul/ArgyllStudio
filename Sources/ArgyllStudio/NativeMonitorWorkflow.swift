@@ -114,6 +114,7 @@ final class NativeMonitorWorkflow {
     private let read: @MainActor (DirectCurveBypass?) async throws -> NativeMeterReading
     private var originalGamma: MonitorGammaTable?
     private var gammaTouched = false
+    private var pendingGamma: MonitorGammaTable?
     private var expectedGamma: MonitorGammaTable?
     private var colorSyncCalibration: NativeColorSyncCalibration?
     private var profileBypass: DirectCurveBypass?
@@ -203,14 +204,14 @@ final class NativeMonitorWorkflow {
             } else {
                 try verifyStartingSetup()
                 // A verified write establishes ownership only while that readback still matches.
-                if let expectedGamma {
-                    let current = try NativeDisplayGamma.read(display)
-                    guard current.matches(expectedGamma, tolerance: DirectCurveBypass.tolerance)
-                            || current.matches(originalGamma, tolerance: DirectCurveBypass.tolerance) else {
-                        throw ArgumentError.invalid("Display curves changed externally. The new curves were left in place.")
-                    }
+                let current = try NativeDisplayGamma.read(display)
+                if try NativeDisplayGamma.needsRestore(current: current, original: originalGamma,
+                                                       confirmed: expectedGamma, pending: pendingGamma) {
+                    expectedGamma = try NativeDisplayGamma.apply(originalGamma, display: display)
+                } else {
+                    expectedGamma = current
                 }
-                expectedGamma = try NativeDisplayGamma.apply(originalGamma, display: display)
+                pendingGamma = nil
             }
             gammaTouched = false
             if colorSyncCalibration != nil { try patch.refreshColorSpace() }
@@ -359,8 +360,14 @@ final class NativeMonitorWorkflow {
         let attenuated = try await measure(gray)
         try await restore()
         let restored = try await measure(gray)
-        return try NativeDisplayGamma.opticalCheckFailure(baseline: baseline.xyz.y, attenuated: attenuated.xyz.y,
-                                                          restored: restored.xyz.y)
+        return try Self.opticalCheck(baseline, attenuated, restored)
+    }
+
+    static func opticalCheck(_ baseline: MonitorPatchReading, _ attenuated: MonitorPatchReading,
+                             _ restored: MonitorPatchReading) throws -> String? {
+        try NativeDisplayGamma.opticalCheckFailure(baseline: baseline.photometricY,
+                                                  attenuated: attenuated.photometricY,
+                                                  restored: restored.photometricY)
     }
 
     private func verifyStartingSetup() throws {
@@ -399,11 +406,13 @@ final class NativeMonitorWorkflow {
         }
         do {
             // If a write succeeds but its readback fails, still attempt rollback.
-            expectedGamma = nil
+            pendingGamma = table
             expectedGamma = try NativeDisplayGamma.apply(table, display: display)
+            pendingGamma = nil
         } catch let rejection as NativeDisplayGamma.Rejected {
             if !previouslyTouched, let originalGamma, let measured = try? NativeDisplayGamma.read(display),
-               measured.matches(originalGamma) {
+               measured.matches(originalGamma, tolerance: DirectCurveBypass.tolerance) {
+                pendingGamma = nil
                 gammaTouched = false
                 expectedGamma = measured
             }

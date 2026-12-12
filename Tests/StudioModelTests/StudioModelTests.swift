@@ -3039,3 +3039,135 @@ extension StudioModelTests {
         XCTAssertTrue(csv[4].hasSuffix(",25,5000"))
     }
 }
+
+extension StudioModelTests {
+    @MainActor
+    func testEngineeringArchiveRejectsChangedFileAndRetries() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let url = f.root.appendingPathComponent("readings.json")
+        var archive = SessionReadingArchive()
+        let reading = try XCTUnwrap(WhiteReading(output: "Yxy: 95 .32 .33"))
+        archive.record(reading)
+        var second = reading
+        second.id = UUID()
+        archive.record(second)
+        try archive.save(to: url)
+        let good = try Data(contentsOf: url)
+        second.cct = 6500
+        archive.record(second)
+        for bad in [Data("[]".utf8), good.dropLast() + Data("!".utf8)] {
+            try bad.write(to: url)
+            let rejected: Bool
+            do { try archive.save(to: url); rejected = false } catch { rejected = true }
+            let disk = try Data(contentsOf: url)
+            print("ARCHIVE bytes=\(bad.count) rejected=\(rejected) preserved=\(disk == bad) decodable=\((try? JSONDecoder().decode([WhiteReading].self, from: disk)) != nil)")
+            XCTAssertTrue(rejected && disk == bad)
+        }
+        try good.write(to: url)
+        try archive.save(to: url)
+        XCTAssertEqual(try JSONDecoder().decode([WhiteReading].self, from: Data(contentsOf: url)), [reading,second])
+    }
+
+    @MainActor
+    func testEngineeringLateTemperatureBeforeReference() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        f.model.showWhitePatch = false
+        try f.executable("spotread", """
+        print("Result is Yxy: 112 .31 .33")
+        print("CCT = 6504K, Reference CCT = 5003K")
+        print("Result is Yxy: 97 .31 .33")
+        print("Reference CCT = 4500K")
+        """)
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.readings.map(\.cct), [6504,nil])
+        let folder = try XCTUnwrap(f.model.currentDirectory)
+        let bytes = try Data(contentsOf: folder.appendingPathComponent("readings.json"))
+        XCTAssertEqual(try JSONDecoder().decode([WhiteReading].self, from: bytes).map(\.cct), [6504,nil])
+    }
+
+    @MainActor
+    func testEngineeringDetailedToolAvailability() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        f.model.available = [.dispcal]
+        f.model.settings.workflow = .quick
+        XCTAssertTrue(f.model.canStart)
+        f.model.settings.workflow = .detailed
+        XCTAssertFalse(f.model.canStart)
+        f.model.available = [.dispcal, .targen, .dispread, .colprof]
+        XCTAssertTrue(f.model.canStart)
+
+        // The discovery result can outlive the executables.
+        f.model.startCalibration()
+        XCTAssertTrue(f.model.error?.contains("colprof") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.output.path))
+    }
+
+    @MainActor
+    func testEngineeringLogCost() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let chunk = String(repeating: "w",count:256)
+        for n in [256,512,1024,2048] {
+            var times: [Double] = []
+            for _ in 0..<3 {
+                f.model.clearOutput()
+                let t = ProcessInfo.processInfo.systemUptime
+                for _ in 0..<n { f.model.appendLog(chunk) }
+                times.append(1000 * (ProcessInfo.processInfo.systemUptime - t))
+            }
+            print("LOG chunks=\(n) retained=\(f.model.log.utf8.count) median_ms=\(times.sorted()[1])")
+            XCTAssertTrue(f.model.log.hasSuffix(chunk))
+            XCTAssertLessThanOrEqual(f.model.log.utf8.count, 300000)
+        }
+        f.model.clearOutput()
+        f.model.appendLog(String(repeating: "光", count: 110001))
+        XCTAssertLessThanOrEqual(f.model.log.utf8.count,300000)
+        XCTAssertFalse(f.model.log.contains("�"))
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testEngineeringRollbackOwnership() throws {
+        let original = try MonitorGammaTable.identity(count: 256)
+        let previous = try original.scaled(by: 0.95)
+        let pending = try original.scaled(by: 0.8)
+        func decide(_ current: MonitorGammaTable) throws -> Bool {
+            try NativeDisplayGamma.needsRestore(current: current, original: original,
+                                                 confirmed: previous, pending: pending)
+        }
+        XCTAssertFalse(try decide(original))
+        XCTAssertTrue(try decide(previous))
+        XCTAssertTrue(try decide(pending))
+        let rounded = try MonitorGammaTable(channels: pending.channels.map { $0.map { ($0 * 255).rounded() / 255 } })
+        XCTAssertTrue(try decide(rounded))
+        XCTAssertThrowsError(try decide(original.scaled(by: 0.61)))
+        XCTAssertThrowsError(try decide(original.scaled(by: 0.999)))
+        XCTAssertThrowsError(try NativeDisplayGamma.needsRestore(current: previous, original: original, confirmed: nil, pending: nil))
+    }
+
+    @MainActor
+    func testEngineeringFinalAssignmentIdentity() throws {
+        let url = URL(fileURLWithPath: "/tmp/fixture-final.icc")
+        let other = URL(fileURLWithPath: "/tmp/fixture-first.icc")
+        let record = NativeColorSyncCalibration.Recovery(displayUUID:"fixture", slot:"A", originalURL:nil,
+            originalHash:"original", originalTable:try .identity(count:2), temporaryFolder:url.deletingLastPathComponent(),
+            assignedTrials:[other,url])
+        XCTAssertTrue(record.matchesFinal(slot:"A",url:url,expected:url))
+        XCTAssertFalse(record.matchesFinal(slot:"B",url:url,expected:url))
+        XCTAssertFalse(record.matchesFinal(slot:"A",url:nil,expected:url))
+        XCTAssertFalse(record.matchesFinal(slot:"A",url:other,expected:other))
+    }
+
+    @MainActor
+    func testEngineeringOpticalCheckUsesPhotometricY() throws {
+        func sample(_ y: Double, _ photometric: Double) -> MonitorPatchReading {
+            MonitorPatchReading(rgb: SIMD3(repeating:0.5),xyz: SIMD3(repeating:y),photometricY:photometric)
+        }
+        let base = sample(0.5,20)
+        XCTAssertNil(try NativeMonitorWorkflow.opticalCheck(base,sample(0.3,12),base))
+        let high = sample(50,20)
+        XCTAssertNotNil(try NativeMonitorWorkflow.opticalCheck(high,sample(30,20),high))
+        XCTAssertThrowsError(try NativeMonitorWorkflow.opticalCheck(high,sample(30,12),sample(50,10)))
+    }
+}

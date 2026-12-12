@@ -321,7 +321,7 @@ public enum OutputParser {
         return WhiteReading(output: String(result[..<(end ?? result.endIndex)]))
     }
     public static func progress(in text: String) -> Double? {
-        let pattern = #"(?:patch|sample)\s+(\d+)\s+(?:of|/)\s*(\d+)"#
+        let pattern = #"\b(?:patch|sample)\s+(\d+)(?:\s+of\s+|\s*/\s*)(\d+)\b"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
               let match = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).last,
               let a = Range(match.range(at: 1), in: text), let b = Range(match.range(at: 2), in: text),

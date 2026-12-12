@@ -131,7 +131,7 @@ struct DirectCurveBypass {
 
     // Only accept a rounded write if a single hardware precision explains every
     // sample in all three channels. A small arbitrary change is not a rounding pattern.
-    private static func matchesWrite(_ actual: MonitorGammaTable, requested: MonitorGammaTable) -> Bool {
+    static func matchesWrite(_ actual: MonitorGammaTable, requested: MonitorGammaTable) -> Bool {
         if actual.matches(requested, tolerance: tolerance) { return true }
         guard actual.count == requested.count else { return false }
         return (8...12).contains { bits in

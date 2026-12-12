@@ -227,7 +227,12 @@ enum NativeProfileAssignment {
         try NativeDisplayGamma.validateForWriting(previous)
         do { try NativeDisplayGamma.apply(table, display: display) }
         catch let failure {
-            do { try NativeDisplayGamma.apply(previous, display: display) }
+            do {
+                let current = try NativeDisplayGamma.read(display)
+                if try NativeDisplayGamma.needsRestore(current: current, original: previous, confirmed: nil, pending: table) {
+                    try NativeDisplayGamma.apply(previous, display: display)
+                }
+            }
             catch { throw NativeDisplayRestoreError(message: "Could not restore the previous gamma table. \(error.localizedDescription)") }
             throw failure
         }

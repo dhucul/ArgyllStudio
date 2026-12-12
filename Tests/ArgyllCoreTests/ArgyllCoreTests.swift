@@ -72,6 +72,12 @@ final class ArgyllCoreTests: XCTestCase {
         XCTAssertEqual(discovery.preferredInstrument, 3)
     }
 
+    func testProgressRecognizesCompactAndSpacedFractions() {
+        XCTAssertEqual(OutputParser.progress(in: "Patch 1 of 4\rPatch 2/4"), 0.5)
+        XCTAssertEqual(OutputParser.progress(in: "Sample 3 / 4"), 0.75)
+        XCTAssertNil(OutputParser.progress(in: "Sample 3/0"))
+    }
+
     func testReadoutParsingAndNoStaleTemperature() throws {
         let first = "Result is XYZ: 114.2 120.8 131.5, Yxy: 120.800000 0.31271 0.32902\nCCT = 6504K (Delta E 0.2)"
         let reading = try XCTUnwrap(OutputParser.latestWhite(in: first))

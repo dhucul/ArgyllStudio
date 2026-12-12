@@ -125,11 +125,7 @@ public struct ObserverFile: Codable, Equatable, Sendable {
     }
 
     private static func read(_ url: URL) throws -> Data {
-        let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard attributes.isRegularFile == true, let size = attributes.fileSize, (1...1_048_576).contains(size) else {
-            throw ArgumentError.invalid("Choose a regular observer data file smaller than 1 MB.")
-        }
-        return try Data(contentsOf: url)
+        try MeasurementFile.read(url, maximum: 1_048_576, label: "observer")
     }
     private static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 }

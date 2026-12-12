@@ -51,7 +51,7 @@ Settings detects ArgyllCMS in `/opt/homebrew/bin`, `/usr/local/bin`, or PATH. Se
 
 ## macOS installer
 
-The current release is **1.3.53** (build 59) for macOS 14 or later. This packaging update retains the calibration and verification behavior of 1.3.52.
+The current release is **1.3.54** (build 60) for macOS 14 or later. This release checks saved readings before updating them, validates measurement imports more strictly and checks for missing ArgyllCMS tools before starting calibration. It also improves display curve restoration, ColorSync preset verification and progress reporting.
 
 Build the installer from the repository root for the architecture of your Mac.
 
@@ -62,10 +62,12 @@ bash scripts/build-installer.sh
 On Apple Silicon, verify the package using the checksum generated alongside it. Run this command from the repository root.
 
 ```sh
-(cd installer && shasum -a 256 -c ArgyllStudio-1.3.53-arm64.pkg.sha256)
+(cd installer && shasum -a 256 -c ArgyllStudio-1.3.54-arm64.pkg.sha256)
 ```
 
-If the result is `ArgyllStudio-1.3.53-arm64.pkg: OK`, quit Argyll Studio and open `installer/ArgyllStudio-1.3.53-arm64.pkg`. The installer updates `/Applications/Argyll Studio.app`. The app is signed locally. The installer has no Developer ID Installer signature or Apple notarization.
+If the result is `ArgyllStudio-1.3.54-arm64.pkg: OK`, quit Argyll Studio and open `installer/ArgyllStudio-1.3.54-arm64.pkg`. The installer updates `/Applications/Argyll Studio.app`. The app is signed locally. The installer has no Developer ID Installer signature or Apple notarization.
+
+Version 1.3.53 updated the installer while retaining the calibration and verification behaviour of 1.3.52.
 
 Version 1.3.52 checks the time needed for optical ICC verification before changing the display. It warns when a selected CCMX uses different patch settings and identifies a damaged factory wavelength reference when the i1Pro 3 Plus connects.
 

@@ -24,6 +24,19 @@ final class I1ProfilerMeasurementTests: XCTestCase {
         XCTAssertThrowsError(try I1ProfilerDisplayReference(data: xml([target("Target1", codes: (0, 0, 0))])))
     }
 
+    func testReferenceRequiresNamedObjectsAndOneVectorPerObject() throws {
+        let rgb = target("Target1", codes: (255, 255, 255))
+        let xyz = measurement("Measurement1", values: (90, 100, 105))
+        let splitXYZ = xyz.replacingOccurrences(of: "</cc:X>", with: "</cc:X></cc:ColorCIEXYZ><cc:ColorCIEXYZ>")
+        let splitRGB = rgb.replacingOccurrences(of: "</cc:R>", with: "</cc:R></cc:ColorRGB><cc:ColorRGB>")
+        XCTAssertThrowsError(try I1ProfilerDisplayReference(data: xml([rgb, splitXYZ])))
+        XCTAssertThrowsError(try I1ProfilerDisplayReference(data: xml([splitRGB, xyz])))
+        let unnamed = #"<cc:Object ObjectType="Measurement"/>"#
+        XCTAssertThrowsError(try I1ProfilerDisplayReference(data: xml([rgb, xyz, unnamed])))
+        let unrelated = #"<cc:Object ObjectType="Note"/>"#
+        XCTAssertNoThrow(try I1ProfilerDisplayReference(data: xml([rgb, xyz, unrelated])))
+    }
+
     func testReferenceRejectsChildElementsInsideNumericComponents() throws {
         let rgb = target("Target1", codes: (255, 255, 255))
         let xyz = measurement("Measurement1", values: (90, 100, 105))

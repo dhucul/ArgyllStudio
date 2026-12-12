@@ -124,6 +124,7 @@ private final class DisplayReferenceXML: NSObject, XMLParserDelegate {
     private var path: [String] = []
     private var object: (key: String, fields: [String], isRGB: Bool)?
     private var values: [String: Double] = [:]
+    private var foundVector = false
     private var contents = ""
     private(set) var pairs: [String: Pair] = [:]
     private(set) var invalid = false
@@ -141,13 +142,22 @@ private final class DisplayReferenceXML: NSObject, XMLParserDelegate {
         if inColor { invalid = true; parser.abortParsing(); return }
         path.append(namespaceURI == namespace ? element : "")
         if path.count > 64 { invalid = true; parser.abortParsing(); return }
+        if path.count == 6, let object,
+           path[4] == (object.isRGB ? "DeviceColorValues" : "ColorValues"),
+           path[5] == (object.isRGB ? "ColorRGB" : "ColorCIEXYZ") {
+            // Components must belong to a single vector, even in a partial export.
+            guard !foundVector else { invalid = true; parser.abortParsing(); return }
+            foundVector = true
+        }
         guard path == ["CxF", "Resources", "ObjectCollection", "Object"],
-              let name = attributes["Name"], let type = attributes["ObjectType"], let format = types[type] else { return }
+              let type = attributes["ObjectType"], let format = types[type] else { return }
+        guard let name = attributes["Name"] else { invalid = true; parser.abortParsing(); return }
         let suffix = name.dropFirst(type.count)
         guard name.hasPrefix(type), let number = Int(suffix), number > 0 else {
             invalid = true; parser.abortParsing(); return
         }
         object = (format.prefix + String(number), format.fields, format.isRGB)
+        foundVector = false
         values = [:]
     }
 

@@ -789,7 +789,13 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    var canStart: Bool { canBeginSession && available.contains(.dispcal) && calibrationPreviewError == nil }
+    var missingCalibrationTools: [ArgyllTool] {
+        plannedCommands.map(\.tool).filter { !available.contains($0) }
+    }
+    var canStart: Bool {
+        guard canBeginSession, let plan = try? legacyCalibrationPlan() else { return false }
+        return plan.allSatisfy { available.contains($0.tool) }
+    }
     var canStartMeasurement: Bool {
         if measurementMode == .direct {
             return canBeginSession
@@ -1315,6 +1321,7 @@ final class StudioModel: ObservableObject {
         guard canStart else { return }
         do {
             let plan = try legacyCalibrationPlan()
+            guard checkRequiredTools(for: plan) else { return }
             let directory = try newSession(kind: "Calibration")
             try JSONEncoder().encode(settingsForLegacyCalibration).write(to: directory.appendingPathComponent("settings.json"))
             try plan.map(\.preview).joined(separator: "\n").write(to: directory.appendingPathComponent("commands.txt"), atomically: true, encoding: .utf8)
@@ -1325,9 +1332,8 @@ final class StudioModel: ObservableObject {
 
     func importI1ProfilerReference(_ url: URL) {
         do {
-            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size <= 16 * 1024 * 1024 else { throw ArgumentError.invalid("The i1Profiler measurement file is too large.") }
-            i1ProfilerReference = try I1ProfilerDisplayReference(data: Data(contentsOf: url))
+            let data = try MeasurementFile.read(url, maximum: 16_777_216, label: "i1Profiler measurement")
+            i1ProfilerReference = try I1ProfilerDisplayReference(data: data)
             i1ProfilerReferenceName = url.lastPathComponent
             error = nil
         } catch {
@@ -2645,11 +2651,19 @@ final class StudioModel: ObservableObject {
         run([Command(.dispwin, ["-v", "-d\(settings.display)", "-L"], title: "Reload installed profile calibration")], directory: FileManager.default.homeDirectoryForCurrentUser)
     }
 
+    private func checkRequiredTools(for plan: [Command]) -> Bool {
+        let missing = plan.map(\.tool).filter { !ToolLocator.isExecutable(binURL.appendingPathComponent($0.rawValue)) }
+        guard missing.isEmpty else {
+            error = "Missing tools: " + missing.map(\.rawValue).joined(separator: ", ")
+            return false
+        }
+        return true
+    }
+
     private func run(_ plan: [Command], directory: URL, white: Bool = false, correctionOutput: URL? = nil,
                      printedStrip: PrintedStripOperation? = nil) {
         guard canBeginSession else { return }
-        let missing = plan.map(\.tool).filter { !ToolLocator.isExecutable(binURL.appendingPathComponent($0.rawValue)) }
-        guard missing.isEmpty else { error = "Missing tools: " + missing.map(\.rawValue).joined(separator: ", "); return }
+        guard checkRequiredTools(for: plan) else { return }
         queue = plan; stageIndex = 0; stageCount = plan.count
         cancelled = false; sessionFailure = nil; running = true; whiteSession = white
         pendingCorrectionURL = correctionOutput; correctionSession = correctionOutput != nil
@@ -2924,7 +2938,8 @@ final class StudioModel: ObservableObject {
             whiteRecordID = end == nil && reading.cct == nil ? reading.id : nil
             return true
         }
-        if end != nil { whiteRecordID = nil }
+        // A late CCT can precede a reference on this same line.
+        defer { if end != nil { whiteRecordID = nil } }
         if let id = whiteRecordID, var last = sessionArchive.latestReading, last.id == id,
                   measurement.range(of: #"^\s*,?\s*(?:CCT|Correlated\s+color\s+temperature)\s*[:=]"#,
                                     options: [.regularExpression, .caseInsensitive]) != nil,
@@ -3224,7 +3239,11 @@ final class StudioModel: ObservableObject {
             } catch { logWriteError = error }
         }
         log += value
-        if log.count > 300000 { log = String(log.suffix(250000)) }
+        // Bound the visible tail in bytes. Keep the on-disk session log intact.
+        if log.utf8.count > 300_000 {
+            let tail = log.utf8.suffix(250_000).drop(while: { $0 & 0xc0 == 0x80 })
+            log = String(decoding: tail, as: UTF8.self)
+        }
     }
 
     private func newSession(kind: String, root: URL? = nil, name: String? = nil) throws -> URL {

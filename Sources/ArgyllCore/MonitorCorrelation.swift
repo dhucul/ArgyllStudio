@@ -24,11 +24,11 @@ public struct MonitorMeasurements {
     let roles: [SIMD3<Double>: PatchRole]?
 
     public init(url: URL) throws {
-        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard info.isRegularFile == true, (1...16_777_216).contains(info.fileSize ?? 0) else {
-            throw ArgumentError.invalid("Choose a display measurement file smaller than 16 MB.")
+        let data = try MeasurementFile.read(url, maximum: 16_777_216, label: "monitor measurement")
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ArgumentError.invalid("Display measurements must be UTF-8 text.")
         }
-        try self.init(text: String(contentsOf: url, encoding: .utf8))
+        try self.init(text: text)
     }
 
     public init(text: String) throws {

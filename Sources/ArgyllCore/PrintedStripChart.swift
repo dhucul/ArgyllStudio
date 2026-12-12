@@ -7,11 +7,7 @@ public enum PrintedStripChart {
     }
 
     private static func layoutIDs(at url: URL) throws -> Set<String> {
-        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard (1...8_388_608).contains(size) else {
-            throw ArgumentError.invalid("Choose a nonempty chart layout (.ti2) up to 8 MB.")
-        }
-        let table = try readTable(at: url, signature: "CTI2", context: "Chart layout")
+        let table = try readTable(at: url, signature: "CTI2", context: "Chart layout", maximum: 8_388_608)
         guard let steps = table.metadata["STEPS_IN_PASS"].flatMap(Int.init), steps > 1,
               table.metadata["PASSES_IN_STRIPS2"] != nil || table.metadata["PASSES_IN_STRIPS"] != nil,
               let locations = table.fields.firstIndex(of: "SAMPLE_LOC"),
@@ -82,8 +78,18 @@ public enum PrintedStripChart {
         return seen
     }
 
-    private static func readTable(at url: URL, signature: String, context: String) throws -> CGATSTable {
-        let text = try String(contentsOf: url, encoding: .utf8)
+    private static func readTable(at url: URL, signature: String, context: String,
+                                  maximum: Int? = nil) throws -> CGATSTable {
+        let text: String
+        if let maximum {
+            let data = try MeasurementFile.read(url, maximum: maximum, label: context)
+            guard let decoded = String(data: data, encoding: .utf8) else {
+                throw ArgumentError.invalid("Chart layout must be UTF-8 text.")
+            }
+            text = decoded
+        } else {
+            text = try String(contentsOf: url, encoding: .utf8)
+        }
         // Argyll may append a CAL table after the chart's primary table.
         guard let end = text.range(of: #"(?m)^[ \t]*END_DATA[ \t]*(?:#[^\r\n]*)?(?=\r?$)"#, options: .regularExpression) else {
             throw ArgumentError.invalid("\(context) has an incomplete data table.")

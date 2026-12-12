@@ -53,6 +53,18 @@ enum NativeDisplayGamma {
         return observed
     }
 
+    // A failed readback is ambiguous. Only restore over our own confirmed or
+    // pending write, never over an unrelated change made by another application.
+    @MainActor static func needsRestore(current: MonitorGammaTable, original: MonitorGammaTable,
+                             confirmed: MonitorGammaTable?, pending: MonitorGammaTable?) throws -> Bool {
+        if current.matches(original, tolerance: DirectCurveBypass.tolerance) { return false }
+        guard confirmed.map({ current.matches($0, tolerance: DirectCurveBypass.tolerance) }) == true
+                || pending.map({ DirectCurveBypass.matchesWrite(current, requested: $0) }) == true else {
+            throw ArgumentError.invalid("Display curves changed externally. The new curves were left in place.")
+        }
+        return true
+    }
+
     static func validateForWriting(_ table: MonitorGammaTable) throws {
         try validate(table)
         guard table.channels.allSatisfy({ channel in zip(channel, channel.dropFirst()).allSatisfy { $0 <= $1 } }) else {

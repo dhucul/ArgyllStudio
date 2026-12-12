@@ -282,6 +282,10 @@ struct CalibrationView: View {
         }
         Panel(title: "Commands to run", subtitle: "Exact flags from these controls", icon: "terminal") {
             CommandPreviewView(commands: model.plannedCommands, error: model.calibrationPreviewError)
+            let missing = model.missingCalibrationTools
+            if !missing.isEmpty {
+                Text("Missing tools: " + missing.map(\.rawValue).joined(separator: ", ")).foregroundStyle(.red)
+            }
         }
         Panel(title: "Advanced calibration", subtitle: "Instrument, patch, and extra flags") {
             DisclosureGroup("Show advanced controls", isExpanded: $advanced) {

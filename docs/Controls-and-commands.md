@@ -1,4 +1,4 @@
-# Argyll Studio 1.3.49 controls and commands
+# Argyll Studio controls and commands
 
 Command flags are case sensitive and belong to individual tools. A flag in one tool can mean something completely different in another.
 

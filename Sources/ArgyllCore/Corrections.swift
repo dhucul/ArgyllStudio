@@ -245,9 +245,8 @@ public struct CorrectionDocument {
     }
 
     public init(url: URL) throws {
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard values.isRegularFile == true, (1...8_388_608).contains(values.fileSize ?? 0) else { throw ArgumentError.invalid("Choose a correction file smaller than 8 MB.") }
-        guard let text = String(data: try Data(contentsOf: url), encoding: .utf8) else { throw ArgumentError.invalid("Correction files must be UTF-8 text.") }
+        let data = try MeasurementFile.read(url, maximum: 8_388_608, label: "correction")
+        guard let text = String(data: data, encoding: .utf8) else { throw ArgumentError.invalid("Correction files must be UTF-8 text.") }
         try self.init(text: text)
     }
 

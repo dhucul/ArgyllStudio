@@ -6,6 +6,7 @@ import Foundation
 struct SessionReadingArchive {
     private var pending: [WhiteReading] = []
     private var lastRecordOffset: UInt64?
+    private var committedLength: UInt64?
 
     var latestReading: WhiteReading? { pending.last }
 
@@ -31,9 +32,18 @@ struct SessionReadingArchive {
         } else {
             try Data("[".utf8).write(to: temporary)
         }
-        let handle = try FileHandle(forWritingTo: temporary)
+        let handle = try FileHandle(forUpdating: temporary)
         var offset = lastRecordOffset ?? 1
+        let newLength: UInt64
         do {
+            if let committedLength {
+                guard try handle.seekToEnd() == committedLength,
+                      offset < committedLength else { throw CocoaError(.fileReadCorruptFile) }
+                try handle.seek(toOffset: committedLength - 1)
+                guard try handle.read(upToCount: 1) == Data("]".utf8) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+            }
             try handle.seek(toOffset: offset)
             let encoder = JSONEncoder()
             for (index, reading) in pending.enumerated() {
@@ -42,7 +52,8 @@ struct SessionReadingArchive {
                 try handle.write(contentsOf: encoder.encode(reading))
             }
             try handle.write(contentsOf: Data("]".utf8))
-            try handle.truncate(atOffset: handle.offset())
+            newLength = try handle.offset()
+            try handle.truncate(atOffset: newLength)
             try handle.close()
         } catch {
             try? handle.close()
@@ -56,6 +67,7 @@ struct SessionReadingArchive {
         }
         pending = [latest]
         lastRecordOffset = offset
+        committedLength = newLength
     }
 }
 

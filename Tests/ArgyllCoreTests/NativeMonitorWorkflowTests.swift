@@ -504,3 +504,72 @@ final class NativeMonitorWorkflowTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode(MonitorGammaTable.self, from: Data(#"{"channels":[[]]}"#.utf8)))
     }
 }
+
+extension NativeMonitorWorkflowTests {
+    func testEngineeringSerializedDirectory() throws {
+        let model = try MonitorCharacterization(readings: MonitorCharacterization.chart.map {
+            MonitorPatchReading(rgb: $0, xyz: measured($0))
+        })
+        let data = try NativeMonitorProfile.make(name: "Fixture 白", display: model,
+                                                calibration: .identity(count: 256))
+        func word(_ p: Int) -> Int {
+            data[p..<(p+4)].reduce(0) { ($0 << 8) | Int($1) }
+        }
+        XCTAssertEqual(word(0), data.count)
+        XCTAssertEqual(word(8), 0x04300000)
+        XCTAssertEqual(word(36), 0x61637370)
+        XCTAssertEqual(word(128),12)
+        for i in 0..<word(128) {
+            let offset = word(136 + 12*i)
+            let length = word(140 + 12*i)
+            XCTAssertEqual(offset % 4,0)
+            XCTAssertGreaterThanOrEqual(offset,132 + 12*word(128))
+            XCTAssertLessThanOrEqual(offset + length, data.count)
+        }
+        print("ICC bytes=\(data.count) tags=\(word(128))")
+    }
+
+    func testEngineeringBoundariesAndLifetime() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let csv = dir.appendingPathComponent("observer.csv")
+        let body = Data("380,1,1,1\n390,1,1,1\n400,1,1,1\n410,1,1,1\n#".utf8)
+        let limit = body + Data(repeating: 32, count: 1_048_576 - body.count)
+        try limit.write(to:csv)
+        XCTAssertEqual(try ObserverFile.importFile(csv, directory:dir).bands,4)
+        try (limit + Data([32])).write(to:csv)
+        XCTAssertThrowsError(try ObserverFile.importFile(csv,directory:dir))
+        XCTAssertThrowsError(try I1ProfilerDisplayReference(data:Data(repeating:32,count:16_777_217)))
+        XCTAssertNoThrow(try MonitorGammaTable.identity(count:65_535))
+        XCTAssertThrowsError(try MonitorGammaTable.identity(count:65_536))
+        let bytes = [UInt8](repeating:0,count:268)
+        let invalid = Data("<CxF>".utf8)
+        let gamma = Data(#"{"channels":[[0,1],[0,1],[0,1]]}"#.utf8)
+        let truncated = Data(gamma.dropLast())
+        func resident() throws -> UInt64 {
+            var info = mach_task_basic_info()
+            var count = mach_msg_type_number_t(MemoryLayout.size(ofValue:info) / MemoryLayout<integer_t>.size)
+            let code = withUnsafeMutablePointer(to:&info) { p in
+                p.withMemoryRebound(to:integer_t.self,capacity:Int(count)) {
+                    task_info(mach_task_self_,task_flavor_t(MACH_TASK_BASIC_INFO),$0,&count)
+                }
+            }
+            guard code == KERN_SUCCESS else { throw CocoaError(.fileReadUnknown) }
+            return info.resident_size
+        }
+        var accepted = 0
+        for n in 0..<6 {
+            try autoreleasepool {
+                for _ in 0..<1000 {
+                    accepted += try NativeI1Pro3Plus.decodeSensorFrame(bytes,offset:0).count == 129 ? 1 : 0
+                    accepted += try JSONDecoder().decode(MonitorGammaTable.self,from:gamma).count == 2 ? 1 : 0
+                    if (try? JSONDecoder().decode(MonitorGammaTable.self,from:truncated)) != nil { XCTFail("Truncated JSON accepted") }
+                    if (try? I1ProfilerDisplayReference(data:invalid)) != nil { XCTFail("Truncated XML accepted") }
+                }
+            }
+            print("LIFETIME cycles=\((n+1)*1000) resident_bytes=\(try resident())")
+        }
+        XCTAssertEqual(accepted,12000)
+    }
+}
