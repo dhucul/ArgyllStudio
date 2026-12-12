@@ -19,8 +19,11 @@ enum NativeInstalledProfileVerification {
         guard session.verificationSlitFunctionID == slitFunction?.identifier else {
             throw ArgumentError.invalid("ICC verification requires the slit profile recorded by the original session.")
         }
-        guard session.canVerifyWithCurrentPatchProtocol else {
-            throw ArgumentError.invalid("Optical verification requires a calibration measured with the current L10 patch setup.")
+        guard let recorded = session.recordedPatchProtocol, patch.measurementProtocol == recorded else {
+            throw ArgumentError.invalid("Optical verification requires the patch area and settling time recorded during calibration.")
+        }
+        if let warning = recorded.installedVerificationWarning {
+            throw ArgumentError.invalid(warning)
         }
         guard observer.matches(session.observer ?? NativeObserver.standard.identity) else {
             throw ArgumentError.invalid("Optical verification needs the observer recorded by the original calibration.")

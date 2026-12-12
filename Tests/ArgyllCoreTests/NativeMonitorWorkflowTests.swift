@@ -361,6 +361,32 @@ final class NativeMonitorWorkflowTests: XCTestCase {
     }
 
     @MainActor
+    func testInstalledCheckReservesTimeForAllCorrectionAttempts() async throws {
+        let base = try MonitorGammaTable.identity(count: 1024)
+        let targetY = 120 * pow(0.06, 2.2)
+        var active = base
+        var reads = 0
+        func read(_ rgb: SIMD3<Double>) -> SIMD3<Double> {
+            reads += 1
+            return shadowReading(rgb, table: active)
+        }
+        let trial = try await MonitorShadowCalibration.refine(
+            base: base, targetY: targetY, minimumY: 0.2, phase: .installedD65,
+            read: read, apply: { active = $0 }, progress: { _ in })
+        XCTAssertEqual(trial.report.outcome, .applied)
+        let verified = try await MonitorShadowCalibration.verifyInstalledD65(
+            trial.report, targetY: targetY, minimumY: 0.2, read: read)
+        XCTAssertTrue(verified.passed)
+        XCTAssertEqual(reads, 55)
+        XCTAssertEqual(MonitorShadowCalibration.maximumInstalledReadings, 70)
+        let slow = DirectPatchProtocol(area: .quarter, delay: .minute)
+        XCTAssertGreaterThanOrEqual(slow.delay.duration * reads, NativeI1Pro3Plus.calibrationLifetime)
+        XCTAssertNotNil(slow.installedVerificationWarning)
+        XCTAssertNil(DirectPatchProtocol.automatic(displayName: "Studio Display XDR").installedVerificationWarning)
+        XCTAssertNil(DirectPatchProtocol.legacy.installedVerificationWarning)
+    }
+
+    @MainActor
     func testInstalledShadowRequiresIndependentGrayAndD65Checks() async throws {
         let base = try MonitorGammaTable.identity(count: 1024)
         let targetY = 120 * pow(0.06, 2.2)

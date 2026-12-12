@@ -65,7 +65,7 @@ final class NativeDisplayPatchTests: XCTestCase {
     func testInterruptedPresentationStaysInvalidAfterVisibilityReturnsAndRestoresCursorOnce() throws {
         var hidden = 0
         var restored = 0
-        var presentation = NativePatchPresentation(hideCursor: { hidden += 1 }, restoreCursor: { restored += 1 })
+        let presentation = NativePatchPresentation(hideCursor: { hidden += 1 }, restoreCursor: { restored += 1 })
         presentation.begin()
         presentation.begin()
         XCTAssertEqual(hidden, 1)
@@ -88,6 +88,48 @@ final class NativeDisplayPatchTests: XCTestCase {
 
 
     @MainActor
+    func testInterruptAndCloseWakeSettlingAndRestoreBypassOnce() async throws {
+        for close in [false, true] {
+            var balance = 0, restores = 0, reads = 0
+            let target = NativePatchPresentation(hideCursor: { balance += 1 }, restoreCursor: { balance -= 1 })
+            let bypass = DirectCurveBypass(linear: try .identity(count: 256), apply: { _ in },
+                                           verifyTable: { _ in }, restore: { restores += 1 })
+            target.begin()
+            let start = ContinuousClock.now
+            do {
+                try await bypass.measure(gray: { _ in
+                    Task { @MainActor in
+                        if close { target.end() } else { _ = target.interrupt() }
+                    }
+                    try await target.settle(for: .seconds(60))
+                    reads += 1
+                    return 10
+                }, { reads += 1 })
+                XCTFail("An interrupted delay must abort the read")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("interrupted"))
+            }
+            target.end()
+            XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+            XCTAssertEqual(restores, 1)
+            XCTAssertEqual(balance, 0)
+            XCTAssertEqual(reads, 0)
+        }
+    }
+
+    @MainActor
+    func testParentCancellationStillCancelsSettling() async throws {
+        let target = NativePatchPresentation(hideCursor: {}, restoreCursor: {})
+        target.begin()
+        defer { target.end() }
+        let task = Task { @MainActor in try await target.settle(for: .seconds(60)) }
+        await Task.yield()
+        task.cancel()
+        do { try await task.value; XCTFail("Expected cancellation") }
+        catch { XCTAssertTrue(error is CancellationError) }
+    }
+
+    @MainActor
     private func render(_ patch: NativePatchView) throws -> NSBitmapImageRep {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(patch.bounds.width),
                                                    pixelsHigh: Int(patch.bounds.height), bitsPerSample: 8,
@@ -104,5 +146,49 @@ final class NativeDisplayPatchTests: XCTestCase {
     private func red(_ bitmap: NSBitmapImageRep, x: Int, y: Int) throws -> Double {
         let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
         return Double(color.redComponent)
+    }
+}
+
+extension NativeDisplayPatchTests {
+    @MainActor
+    func testCrosshairClearsBeforeSamplingAtEveryArea() throws {
+        let view = NativePatchView(frame: NSRect(x: 0, y: 0, width: 401, height: 201))
+        for area in DirectPatchProtocol.Area.allCases {
+            view.area = area
+            view.showsSurround = false
+            view.showsAlignmentTarget = true
+            let guide = try render(view)
+            for (dx, dy) in [(0, 0), (6, 0), (-6, 0), (0, 6), (0, -6)] {
+                XCTAssertLessThan(try red(guide, x: 200 + dx, y: 100 + dy), 0.1)
+            }
+            view.showsAlignmentTarget = false
+            view.showsSurround = true
+            let sample = try render(view)
+            for y in 88...112 {
+                for x in 188...212 {
+                    XCTAssertGreaterThan(try red(sample, x: x, y: y), 0.99)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testMeasurementAreaChangesWithoutChangingLevelOrPosition() throws {
+        let frame = NSRect(x: -1920, y: 300, width: 1920, height: 1080)
+        let view = NativePatchView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        view.showsSurround = true
+        view.rgb = SIMD3(repeating: 0.6)
+        for area in DirectPatchProtocol.Area.allCases {
+            view.area = area
+            let rect = NativeDisplayPatch.centeredPatch(in: frame, area: area)
+            XCTAssertEqual(rect.midX, frame.midX, accuracy: 1e-9)
+            XCTAssertEqual(rect.midY, frame.midY, accuracy: 1e-9)
+            XCTAssertEqual(rect.width * rect.height / (frame.width * frame.height), area.fraction, accuracy: 1e-10)
+            let image = try render(view)
+            for x in [0, 40, 75, 120, 150, 200, 250, 280, 325, 360, 399] {
+                let inside = abs(Double(x) + 0.5 - 200) < 200 * sqrt(area.fraction)
+                XCTAssertEqual(try red(image, x: x, y: 100), inside ? 0.6 : 0, accuracy: 0.005)
+            }
+        }
     }
 }

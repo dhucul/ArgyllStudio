@@ -51,13 +51,29 @@ Settings detects ArgyllCMS in `/opt/homebrew/bin`, `/usr/local/bin`, or PATH. Se
 
 ## macOS installer
 
-Build the native `.pkg` installer with:
+The current release is **1.3.53** (build 59) for macOS 14 or later. This packaging update retains the calibration and verification behavior of 1.3.52.
+
+Build the installer from the repository root for the architecture of your Mac.
 
 ```sh
 bash scripts/build-installer.sh
 ```
 
-The current release is **1.3.48** (build 54). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.48-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+On Apple Silicon, verify the package using the checksum generated alongside it. Run this command from the repository root.
+
+```sh
+(cd installer && shasum -a 256 -c ArgyllStudio-1.3.53-arm64.pkg.sha256)
+```
+
+If the result is `ArgyllStudio-1.3.53-arm64.pkg: OK`, quit Argyll Studio and open `installer/ArgyllStudio-1.3.53-arm64.pkg`. The installer updates `/Applications/Argyll Studio.app`. The app is signed locally. The installer has no Developer ID Installer signature or Apple notarization.
+
+Version 1.3.52 checks the time needed for optical ICC verification before changing the display. It warns when a selected CCMX uses different patch settings and identifies a damaged factory wavelength reference when the i1Pro 3 Plus connects.
+
+Version 1.3.51 applies the shared patch settings to native calibration, profiling and CCMX capture. Installed-profile checks use the recorded area and delay. Interrupted measurements promptly end the settling wait. A failed spectrometer reconnect during the CCMX white check can be retried without repeating the chart. The tile check accepts the exact six-step wavelength limit, rejects invalid factory data and distinguishes storage failures from a poor reference signal.
+
+Version 1.3.50 adds patch area and settling time to Direct USB white point and greyscale readings. Automatic uses 25% and 5 seconds on Studio Display XDR. Reading history and CSV exports retain the measured settings. The white repeat check flags changes to either setting.
+
+Version 1.3.49 checks each i1Pro3 Plus wavelength reference against the factory curve. If any of the three normalized RMS errors exceeds 3%, reseat the meter and calibrate again. The session folder retains the raw dark and LED captures for diagnosis. The 3% cutoff is an application quality check based on replay tests with one meter. Accuracy across other meters and accessories still needs optical validation.
 
 Version 1.3.48 compares consecutive Direct USB white readings and flags changes in measurement settings, profiles and available display curves. Calibration and reference checks reject unstable groups of whites. White point and Calibration use the same in-range slit correction. The ArgyllCMS spot workflow waits for the white patch to settle before starting the meter.
 
@@ -75,7 +91,19 @@ The Direct USB **Spectrum grid** setting is shared by **White point**, **Calibra
 
 The fine grid reports wavelength samples every 3.33 nm. X-Rite specifies 10 nm optical resolution and a luminance range of 0.2–5,000 cd/m² on a typical LCD. In **White point → Direct USB**, the app withholds i1Pro 3 Plus chromaticity and CCT outside this range and flags readings above the maximum. The flag stays with the reading in history and in the CSV’s **Over range** column. A blank cell indicates that range status is unavailable. [X-Rite i1Pro 3 Plus specification](https://www.caldera.com/wp-content/uploads/2023/10/X-Rite_i1Pro3_Plus.pdf)
 
-Direct USB display reads use a centered patch covering 10% of the selected screen with a black surround. Use the crossbar to place the meter. The app clears the crossbar and waits 300 ms before sampling each patch. Press Esc to stop an active chart or reading.
+**Patch area and settling time.** For new Direct USB white point, greyscale, calibration, profile and CCMX captures, Automatic uses 25% area and a 5-second wait on Studio Display XDR. Other displays default to 10% and 300 ms. You can select 10%, 25%, 50% or full screen and wait 300 ms, 2, 5, 10 or 60 seconds. Manual choices persist across displays and sessions. Select Automatic to follow the display again.
+
+The compact crosshair is for placement. During measurement it disappears and the centered patch covers the chosen area, with black outside it. A 25% area window fills half the width and half the height. Leave the white signal at 100% to measure white. The wait applies before every reading, including each greyscale level and curve bypass probe. Press Esc to stop. A long delay can add several minutes to a sequence.
+
+Give the screen and meter time to stabilize. The delay does not guarantee a steady first reading. Compare repeated readings with the same area, wait and display settings. History, CSV exports and session data record area and settling time. Older readings show those settings only when the recorded protocol identifies them.
+
+Each chart keeps one area and delay for all ramps, probes and verification patches. Both CCMX charts and the independent reference white check share these settings. The app records them in the session report or paired TI3 charts and the resulting CCMX. Choose a shorter wait if the chart delays alone would consume the spectrometer’s 30-minute tile calibration.
+
+When a selected CCMX records a different area or delay, the Direct USB measurement and calibration panels show both settings. The app keeps your selection. For a closer comparison, match the settings or capture a new CCMX. Files without recognizable patch settings cannot be compared.
+
+Installed-profile verification reuses the settings recorded during calibration, including 10% and 300 ms for earlier tagged profiles. When the original settings are missing or unsupported, the app can install the profile but skips the optical check and explains why.
+
+On Studio Display XDR, optical verification of a calibrated D65 ICC uses the i1Pro 3 Plus, even for profiles created with a colorimeter. A full check can take up to 70 readings. A 60-second delay can exhaust the 30-minute tile calibration. Studio warns before capture and offers **Cancel** or **Install without verification** before changing the display. To run the full check, create a new profile with a shorter delay. Automatic uses five seconds on this display. Meter acquisition and placement add time to each run.
 
 **Experimental slit correction.** Load a measured slit profile for your i1Pro 3 Plus in **White point**, **Calibration**, or **Corrections → CCMX → Direct USB**. White point saves paired readings from one exposure. Calibration and CCMX captures with Direct USB reference colorimetry use corrected readings, and optical ICC verification uses the original profile. **Ambient light** and **Printed swatches** accept profiles measured for their own modes. See [profile format and Studio Display XDR verification](docs/Controls-and-commands.md#slit-function-comparison-direct-usb).
 
@@ -109,7 +137,7 @@ New correction files are available in **Documents → ArgyllStudio → Correctio
 
 ArgyllCMS is optional. The app discovers compatible Homebrew installs for the ArgyllCMS workflow. In Settings you can select the `bin` folder for a custom installation.
 
-The package is a local development installer without a Developer ID Installer signature or Apple notarization. The bundled app has a local ad-hoc signature. Installer resources, the dependency rules, and preinstall source are in `installer/`; generation and packaging scripts are in `scripts/`.
+Installer resources, dependency rules and preinstall source are in `installer/`. The packaging scripts are in `scripts/`.
 
 Test the installer checks without installing anything:
 

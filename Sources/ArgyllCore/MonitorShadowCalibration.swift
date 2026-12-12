@@ -2,7 +2,14 @@ import simd
 
 /// Refines the 6% neutral patch using the response measured under the base calibration.
 public enum MonitorShadowCalibration {
-    public enum Phase { case calibration, installedD65 }
+    public enum Phase {
+        case calibration, installedD65
+
+        fileprivate var baselineReads: Int { self == .installedD65 ? 6 : 3 }
+        fileprivate var responseRepeats: Int { self == .installedD65 ? 2 : 1 }
+        fileprivate var attempts: Int { self == .installedD65 ? 4 : 2 }
+        fileprivate var trialReads: Int { self == .installedD65 ? 5 : 4 }
+    }
 
     public enum Outcome: String, Codable, Sendable {
         case applied
@@ -45,6 +52,19 @@ public enum MonitorShadowCalibration {
     private static let lower = 0.04
     private static let upper = 0.078
     private static let neighbors = [lower, 0.08, 0.12, 0.18]
+    private static let whiteReads = 3
+    private static let neighborReads = 2
+    private static let finalShadowReads = 7
+
+    // Budget for all correction attempts, the surrounding gray checks and the final ICC check.
+    package static var maximumInstalledReadings: Int {
+        let phase = Phase.installedD65
+        let surrounding = whiteReads + neighbors.count * neighborReads
+        let response = 3 * 2 * phase.responseRepeats
+        return surrounding + phase.baselineReads + response + phase.attempts * phase.trialReads
+            + surrounding + finalShadowReads + whiteReads
+    }
+
     private static let responseStep = 0.012
     private static let maximumShift = 0.011
     private static let neutralTolerance = 0.003
@@ -64,11 +84,11 @@ public enum MonitorShadowCalibration {
         }
 
         progress("Measure white and nearby grays before shadow correction")
-        let white = try await capture(1, count: 3)
-        let before = try await capture(shadow, count: phase == .installedD65 ? 6 : 3)
+        let white = try await capture(1, count: whiteReads)
+        let before = try await capture(shadow, count: phase.baselineReads)
         var nearby: [[MonitorPatchReading]] = []
         for level in neighbors {
-            nearby.append(try await capture(level, count: 2))
+            nearby.append(try await capture(level, count: neighborReads))
         }
         let baseline = white + before + nearby.flatMap { $0 }
         let reference = mean(white)
@@ -101,7 +121,7 @@ public enum MonitorShadowCalibration {
             var minus = plus
             plus[channel] += responseStep
             minus[channel] -= responseStep
-            let repeats = phase == .installedD65 ? 2 : 1
+            let repeats = phase.responseRepeats
             let high = try await mean(collect(rgb: plus, count: repeats, read: read))
             let low = try await mean(collect(rgb: minus, count: repeats, read: read))
             let highUsable = usable(high, minimumY: minimumY)
@@ -125,7 +145,7 @@ public enum MonitorShadowCalibration {
         do {
             var best: (table: MonitorGammaTable, readings: [MonitorPatchReading], error: Double)?
             var lastTrial: MonitorGammaTable?
-            let attempts = phase == .installedD65 ? 4 : 2
+            let attempts = phase.attempts
             for attempt in 1...attempts {
                 guard let trial = try correctedTable(base, shift: shift) else { break }
                 try Task.checkCancellation()
@@ -133,7 +153,7 @@ public enum MonitorShadowCalibration {
                 try await apply(trial)
                 lastTrial = trial
                 progress("Verify 6% gray correction · attempt \(attempt) of \(attempts)")
-                let after = try await capture(shadow, count: phase == .installedD65 ? 5 : 4)
+                let after = try await capture(shadow, count: phase.trialReads)
                 candidate = after
                 let measured = mean(after)
                 let withinRange = after.allSatisfy { usable($0.xyz, minimumY: minimumY) }
@@ -158,9 +178,9 @@ public enum MonitorShadowCalibration {
                 progress("Check nearby grays and confirm the white point")
                 var verifiedNeighbors: [[MonitorPatchReading]] = []
                 for level in neighbors {
-                    verifiedNeighbors.append(try await capture(level, count: 2))
+                    verifiedNeighbors.append(try await capture(level, count: neighborReads))
                 }
-                let newWhite = try await capture(1, count: 3)
+                let newWhite = try await capture(1, count: whiteReads)
                 candidate += verifiedNeighbors.flatMap { $0 } + newWhite
                 let verifiedWhite = mean(newWhite)
                 whiteShift = monitorChromaticityError(verifiedWhite, reference)
@@ -199,8 +219,8 @@ public enum MonitorShadowCalibration {
     ) async throws -> InstalledCheck {
         let whiteDrive = SIMD3<Double>(repeating: 1)
         let baselineWhite = trial.baseline.filter { $0.rgb == whiteDrive }
-        let shadowReadings = try await collect(rgb: SIMD3(repeating: shadow), count: 7, read: read)
-        let whiteReadings = try await collect(rgb: whiteDrive, count: 3, read: read)
+        let shadowReadings = try await collect(rgb: SIMD3(repeating: shadow), count: finalShadowReads, read: read)
+        let whiteReadings = try await collect(rgb: whiteDrive, count: whiteReads, read: read)
         let shadowXYZ = mean(shadowReadings)
         let white = mean(whiteReadings)
         let oldWhite = baselineWhite.isEmpty ? nil : mean(baselineWhite)

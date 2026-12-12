@@ -56,6 +56,7 @@ struct AmbientLightView: View {
         switch stage {
         case nil: return "Connect the i1Pro 3 Plus. Have its matching white tile and round ambient-light diffuser ready."
         case .opening: return "Connecting to the i1Pro 3 Plus…"
+        case .tile where model.error != nil: return model.currentTitle
         case .tile: return "Remove the diffuser and polarizer. Seat the meter with its standard aperture on the matching white tile."
         case .calibrating: return "Keep the meter on the white tile until calibration completes."
         case .ready:

@@ -52,12 +52,16 @@ extension NativeSpectralGrid {
 
 struct MeasurementCorrectionStatus: View {
     @ObservedObject var model: StudioModel
+    var showPatchWarning = false
 
     var body: some View {
         Text(model.settings.correction.isEmpty ? "Measurement correction: none"
              : "Measurement correction: " + URL(fileURLWithPath: model.settings.correction).lastPathComponent)
             .font(.system(size: 12)).foregroundStyle(Palette.secondary).lineLimit(1)
             .help("Change the selection in Corrections → Measurement correction.")
+        if showPatchWarning, let warning = model.correctionPatchWarning {
+            Hint(icon: "exclamationmark.triangle", text: warning)
+        }
     }
 }
 

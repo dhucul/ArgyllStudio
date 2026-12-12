@@ -316,10 +316,10 @@ final class MonitorCorrelationTests: XCTestCase {
             NativeMeterReading(x: $0.x / 1.04, y: $0.y / 1.02, z: $0.z / 0.99,
                                spectrum: [], minimumChromaticityLuminance: 0)
         }
-        func chart(_ readings: [NativeMeterReading], spectral: Bool) throws -> String {
+        func chart(_ readings: [NativeMeterReading], spectral: Bool, id: String = NativePatchProtocol.identifier) throws -> String {
             try NativeCorrelationChart.ti3(readings: readings,
                     meter: spectral ? "X-Rite i1Pro3 Plus" : "i1Display Pro", serial: nil, display: "Fixture",
-                    displayUUID: "display", presetID: "preset", spectral: spectral)
+                    displayUUID: "display", presetID: "preset", spectral: spectral, patchProtocolID: id)
         }
 
         let referenceText = try chart(fine, spectral: true)
@@ -341,6 +341,17 @@ final class MonitorCorrelationTests: XCTestCase {
         XCTAssertEqual(document.referenceSpectralGrid, .fine)
         XCTAssertEqual(document.referenceSlitFunctionID, slit)
         XCTAssertEqual(document.referencePatchProtocolID, NativePatchProtocol.identifier)
+        let xdr = DirectPatchProtocol.automatic(displayName: "Studio Display XDR")
+        let spectrum = try MonitorMeasurements(text: chart(fine, spectral: true, id: xdr.id))
+        let detector = try MonitorMeasurements(text: chart(raw, spectral: false, id: xdr.id))
+        let paired = try MonitorCorrelation(reference: spectrum, colorimeter: detector)
+        let matrix = try paired.ccmx(name: "XDR", display: "Fixture", technology: "LCD",
+                                     refresh: "n", reference: spectrum, colorimeter: detector)
+        XCTAssertEqual(try CorrectionDocument(text: matrix).referencePatchProtocolID, "L25_BLACK_5000MS")
+        XCTAssertThrowsError(try MonitorCorrelation(reference: spectrum, colorimeter: colorimeter))
+        let fast = try MonitorMeasurements(text: chart(raw, spectral: false, id: "L25_BLACK_300MS"))
+        XCTAssertThrowsError(try MonitorCorrelation(reference: spectrum, colorimeter: fast))
+        XCTAssertThrowsError(try chart(raw, spectral: false, id: "UNKNOWN"))
         let corrected = try document.correctedReading(raw[0])
         XCTAssertEqual(corrected.x, fine[0].x, accuracy: 1e-10)
         XCTAssertEqual(corrected.y, fine[0].y, accuracy: 1e-10)

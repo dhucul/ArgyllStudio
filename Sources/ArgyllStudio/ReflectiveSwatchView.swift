@@ -156,6 +156,7 @@ struct ReflectiveSwatchView: View {
         let aperture = model.reflectiveCondition.apertureName
         switch stage {
         case nil: return "Connect the meter, fit the \(aperture), and have the matching white calibration tile ready."
+        case .tile where model.error != nil: return model.currentTitle
         case .tile: return "Fit the \(aperture) and seat the meter on its matching white tile until calibration completes."
         case .ready, .reading: return "With the \(aperture) fitted, hold the meter flat on one colour of the printed swatch."
         case .opening: return "Connecting to the i1Pro 3 Plus…"

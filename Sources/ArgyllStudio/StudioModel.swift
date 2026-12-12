@@ -166,6 +166,7 @@ final class StudioModel: ObservableObject {
                 currentAmbientReading = nil
             }
             let correctionChanged = oldValue.correction != settings.correction
+            if correctionChanged { refreshSelectedCorrectionPatch() }
             if measurementMode == .direct {
                 if observerChanged || (directInstrument.isColorimeter && correctionChanged) {
                     directSettingsChanged()
@@ -189,6 +190,7 @@ final class StudioModel: ObservableObject {
     }
     @Published private(set) var correctionDocument: CorrectionDocument?
     @Published private(set) var inspectedCorrectionURL: URL?
+    @Published private var selectedCorrectionPatchID: String?
     @Published private(set) var savedCorrectionURL: URL?
     @Published private(set) var correctionSession = false
     @Published private(set) var correctionMenuReady = false
@@ -309,6 +311,7 @@ final class StudioModel: ObservableObject {
     var checkingInstalledProfile: Bool { pendingNativeProfileCheck != nil }
     var installedProfileCheckDisplayName: String? { pendingNativeProfileCheck?.session.displayName }
     var installedProfileCheckSpectralGrid: NativeSpectralGrid? { pendingNativeProfileCheck?.session.verificationSpectralGrid }
+    var installedProfileCheckPatch: DirectPatchProtocol? { pendingNativeProfileCheck?.session.recordedPatchProtocol }
     var installedProfileCheckObserver: String? { pendingNativeProfileCheck?.observer.identity.name }
     var installedProfileCheckSlitFunctionID: String? { pendingNativeProfileCheck?.session.verificationSlitFunctionID }
     @Published var directSpectralGrid: NativeSpectralGrid = .standard {
@@ -332,6 +335,20 @@ final class StudioModel: ObservableObject {
     }
     @Published private(set) var greyscaleReadings: [GreyscaleReading] = []
     @Published private(set) var calibrationGreyscaleActive = false
+    @Published var directPatchArea: DirectPatchProtocol.Area? {
+        didSet {
+            guard oldValue != directPatchArea else { return }
+            persist()
+            directSettingsChanged()
+        }
+    }
+    @Published var directPatchDelay: DirectPatchProtocol.Delay? {
+        didSet {
+            guard oldValue != directPatchDelay else { return }
+            persist()
+            directSettingsChanged()
+        }
+    }
     @Published var directPatchLevel = 100.0 {
         didSet { if !automaticGreyscale && oldValue != directPatchLevel { directSettingsChanged() } }
     }
@@ -381,7 +398,14 @@ final class StudioModel: ObservableObject {
         if setup.exposure != old.exposure { differences.append("exposure mode") }
         if setup.slit != old.slit { differences.append("slit profile") }
         if setup.correction != old.correction { differences.append("CCMX") }
-        if setup.patchProtocol != old.patchProtocol { differences.append("patch protocol") }
+        if setup.patchProtocol != old.patchProtocol {
+            if let before = previous.recordedPatch, let after = current.recordedPatch {
+                if before.area != after.area { differences.append("patch area") }
+                if before.delay != after.delay { differences.append("settling time") }
+            } else {
+                differences.append("patch protocol")
+            }
+        }
         if !differences.isEmpty {
             return "Compared with the previous Direct USB white, these settings changed — " + differences.joined(separator: ", ") + "."
         }
@@ -394,7 +418,12 @@ final class StudioModel: ObservableObject {
         let relativeY = (setup.photometricY - old.photometricY) / old.photometricY
         guard delta.isFinite, relativeY.isFinite else { return nil }
         var message = String(format: "Previous Direct USB white · Δu′v′ %.6f · luminance %+.2f%%", delta, relativeY * 100)
-        if setup.tileCalibration != old.tileCalibration { message += " · new tile calibration" }
+        if setup.tileCalibration != old.tileCalibration {
+            message += " · new tile calibration"
+            if let before = old.wavelengthShift, let after = setup.wavelengthShift {
+                message += String(format: " · wavelength offset %+.2f → %+.2f detector samples", before, after)
+            }
+        }
         if delta > 0.0008 || abs(relativeY) > 0.03 { message += " · outside the repeat limits" }
         return message
     }
@@ -569,7 +598,9 @@ final class StudioModel: ObservableObject {
         let startingGammaSHA256: String?
         let correctionSHA256: String?
         let displayExposure: NativeDisplayExposure?
-        let patchProtocolID = NativePatchProtocol.identifier
+        let patchProtocolID: String
+        let patchAreaPercent: Int
+        let patchSettlingMilliseconds: Int
     }
 
     private struct SwatchSession: Encodable {
@@ -607,6 +638,8 @@ final class StudioModel: ObservableObject {
         if let raw = defaults.string(forKey: "correlationColorimeter"), let meter = DirectInstrument(rawValue: raw), meter.isColorimeter {
             correlationColorimeter = meter
         }
+        directPatchArea = defaults.string(forKey: "directPatchArea").flatMap(Int.init).flatMap(DirectPatchProtocol.Area.init(rawValue:))
+        directPatchDelay = defaults.string(forKey: "directPatchDelay").flatMap(Int.init).flatMap(DirectPatchProtocol.Delay.init(rawValue:))
         if let raw = defaults.string(forKey: "directSpectralGrid"), let grid = NativeSpectralGrid(rawValue: raw) {
             directSpectralGrid = grid
         }
@@ -633,6 +666,7 @@ final class StudioModel: ObservableObject {
         savedCorrectionURL = validatedCorrectionURL(defaults.string(forKey: "lastSavedCorrectionPath"))
         let correctionPath = defaults.string(forKey: "lastCorrectionPath") ?? settings.correction
         if !correctionPath.isEmpty { try? loadCorrection(URL(fileURLWithPath: correctionPath)) }
+        refreshSelectedCorrectionPatch()
         refreshProfiles()
     }
 
@@ -642,6 +676,8 @@ final class StudioModel: ObservableObject {
         defaults.set(try? JSONEncoder().encode(correctionSettings), forKey: "correctionSettings")
         defaults.set(correlationColorimeter.rawValue, forKey: "correlationColorimeter")
         defaults.set(directSpectralGrid.rawValue, forKey: "directSpectralGrid")
+        defaults.set(directPatchArea.map { String($0.rawValue) }, forKey: "directPatchArea")
+        defaults.set(directPatchDelay.map { String($0.rawValue) }, forKey: "directPatchDelay")
         defaults.set(binaryPath, forKey: "binaryPath")
         defaults.set(outputPath, forKey: "outputPath")
     }
@@ -701,12 +737,23 @@ final class StudioModel: ObservableObject {
     }
     private var directSpotRGB: SIMD3<Double> { directPatchPlan.steps[0].rgb }
 
+    var automaticPatchProtocol: DirectPatchProtocol {
+        DirectPatchProtocol.automatic(displayName: try? selectedNativeDisplay().localizedName)
+    }
+
+    func resolvedPatchProtocol(displayName: String?) -> DirectPatchProtocol {
+        let automatic = DirectPatchProtocol.automatic(displayName: displayName)
+        return DirectPatchProtocol(area: directPatchArea ?? automatic.area, delay: directPatchDelay ?? automatic.delay)
+    }
+
     var directPatchSettings: DirectPatchSettings {
+        let presentation = resolvedPatchProtocol(displayName: try? selectedNativeDisplay().localizedName)
         let spectral = directInstrument == .spectrometer
         return DirectPatchSettings(plan: directPatchPlan,
                                    bypass: !calibrationGreyscaleActive && bypassDirectCalibration,
                                    grid: spectral ? emissiveSpectralGrid : nil,
-                                   exposure: spectral ? nativeDisplayExposure : nil)
+                                   exposure: spectral ? nativeDisplayExposure : nil,
+                                   presentation: presentation)
     }
 
     // Only reset the presentation. The session archive, meter calibration, and
@@ -841,9 +888,12 @@ final class StudioModel: ObservableObject {
             let grid = modeled ? NativeSpectralGrid.standard : emissiveSpectralGrid
             let slit = modeled ? nil : emissiveSlitProfile
             let screen = try selectedNativeDisplay()
+            let presentation = resolvedPatchProtocol(displayName: screen.localizedName)
+            try presentation.validateSpectrometerChart(minimumReadings: NativeCorrelationChart.patches.count)
             let directory = try newSession(kind: "Direct USB correction", root: measurementChartsDirectory, name: screen.localizedName)
             try slit?.archive(in: directory)
-            let capture = try NativeCorrelationCapture(screen: screen, directory: directory, colorimeterName: correlationColorimeter.rawValue,
+            let capture = try NativeCorrelationCapture(screen: screen, measurementProtocol: presentation,
+                                                       directory: directory, colorimeterName: correlationColorimeter.rawValue,
                                                        settings: correctionSettings, bypassCurves: bypassCorrectionCalibration,
                                                        reference: directMeter, referenceGrid: grid,
                                                        slitFunction: slit?.function, observer: observer,
@@ -854,23 +904,18 @@ final class StudioModel: ObservableObject {
             correlationChartsURL = directory
             nativeCorrelationCapture = capture
             running = true; cancelled = false; sessionFailure = nil
-            currentDirectory = directory; currentTitle = "Connect the i1Pro3 Plus"
+            currentDirectory = directory; currentTitle = "Connect the i1Pro3 Plus and place it on its calibration tile"
             status = "Running"; error = nil; notice = nil; log = ""; patchProgress = nil
             stageIndex = 0; stageCount = 0
             let logURL = directory.appendingPathComponent("correlation.log")
             openSessionLog(logURL)
+            appendLog("CCMX patch settings for both meters and the white check · \(presentation.id)\n")
             appendLog(bypassCorrectionCalibration ? "CCMX capture requested linear display curves for all three passes.\n"
                                                   : "CCMX capture uses the current display calibration.\n")
             if modeled { appendLog("CCMX reference: i1Profiler model · Standard 10 nm · CIE 1931 2°\n") }
             awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
                                                                reason: "Capture paired monitor charts")
-            nativeCorrelationStage = .opening
-            runNativeCorrelationCapture {
-                try await capture.connectReference()
-                try Task.checkCancellation()
-                self.currentTitle = "Place the i1Pro3 Plus on its calibration tile"
-                self.nativeCorrelationStage = .tile
-            }
+            nativeCorrelationStage = .tile
         } catch { self.error = error.localizedDescription }
     }
 
@@ -878,11 +923,22 @@ final class StudioModel: ObservableObject {
         let verifying = nativeCorrelationStage == .verificationTile
         guard nativeCorrelationStage == .tile || verifying, let capture = nativeCorrelationCapture else { return }
         nativeCorrelationStage = .calibrating
+        error = nil
         currentTitle = "Calibrate the i1Pro3 Plus"
         runNativeCorrelationCapture {
-            if verifying { try await capture.connectReference() }
-            let report = try await capture.calibrateReference()
+            let report: NativeI1Pro3Plus.CalibrationReport
+            do {
+                try await capture.connectReference()
+                report = try await capture.calibrateReference()
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                self.retryTileCalibration(error, correlation: verifying ? .verificationTile : .tile)
+                return
+            }
+            try Task.checkCancellation()
             self.appendLog(report.summary + "\n")
+            try capture.showAlignment()
             self.currentTitle = "Center the i1Pro3 Plus on the white patch"
             self.nativeCorrelationStage = verifying ? .verificationReady : .referenceReady
         }
@@ -1101,7 +1157,8 @@ final class StudioModel: ObservableObject {
               let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else { return }
         // Argyll places its positioning window at screen-saver level.
         let level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
-        correctionAlignmentPatch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, windowLevel: level)
+        correctionAlignmentPatch = NativeDisplayPatch(screen: screen, level: 1, measurementProtocol: .legacy,
+                                                      showsAlignmentTarget: true, windowLevel: level)
     }
 
     private func clearCorrectionAlignment() {
@@ -1315,6 +1372,34 @@ final class StudioModel: ObservableObject {
         canStartNativeMeasurement && (!nativeWorkflowKind.includesCalibration || !i1ProfilerWhiteTargetNeedsStandardObserver)
     }
 
+    var profileTimingWarning: String? {
+        guard nativeWorkflowKind == .calibrateAndProfile, directInstrument.isColorimeter,
+              !checkingInstalledProfile, let screen = try? selectedNativeDisplay(),
+              NativeProfileAssignment.usesColorSyncGamma(NativeDisplayPatch.id(of: screen)) else { return nil }
+        let d65 = useI1ProfilerWhiteTarget ? i1ProfilerWhiteTarget == .d65 : nativeWhitePoint == .d65
+        return d65 ? resolvedPatchProtocol(displayName: screen.localizedName).installedVerificationWarning : nil
+    }
+
+    // The file open in Corrections can differ from the one selected for measurement.
+    // Read metadata when the selection changes, never on each SwiftUI redraw.
+    private func refreshSelectedCorrectionPatch() {
+        let url = URL(fileURLWithPath: settings.correction).standardizedFileURL
+        guard !settings.correction.isEmpty, url.pathExtension.lowercased() == "ccmx" else {
+            selectedCorrectionPatchID = nil
+            return
+        }
+        let document = url == inspectedCorrectionURL ? correctionDocument : try? CorrectionDocument(url: url)
+        selectedCorrectionPatchID = document?.referencePatchProtocolID
+    }
+
+    var correctionPatchWarning: String? {
+        guard nativeCorrectionURL != nil, !checkingInstalledProfile, !ambientSession, !reflectiveSession,
+              let id = selectedCorrectionPatchID, let reference = DirectPatchProtocol(id: id) else { return nil }
+        let current = nativeOptions?.measurementProtocol ?? directPatchSettings.presentation
+        guard reference != current else { return nil }
+        return "The CCMX was measured at \(reference.label). This run uses \(current.label). Match the patch settings or capture a new CCMX for a closer comparison."
+    }
+
     var nativeCorrectionURL: URL? {
         guard directInstrument.isColorimeter, !settings.correction.isEmpty else { return nil }
         return URL(fileURLWithPath: settings.correction)
@@ -1350,7 +1435,14 @@ final class StudioModel: ObservableObject {
             }
             let grid = directInstrument == .spectrometer ? emissiveSpectralGrid : nil
             let slit = directInstrument == .spectrometer ? emissiveSlitProfile?.function : nil
-            startDirectMeasurement(options: NativeMonitorOptions(name: name, target: target,
+            let screen = try selectedNativeDisplay()
+            let presentation = resolvedPatchProtocol(displayName: screen.localizedName)
+            if directInstrument == .spectrometer {
+                try presentation.validateSpectrometerChart(minimumReadings: MonitorCharacterization.chart.count
+                                                            + MonitorCharacterization.holdout.count)
+            }
+            startDirectMeasurement(options: NativeMonitorOptions(displayID: NativeDisplayPatch.id(of: screen),
+                                                                 measurementProtocol: presentation, name: name, target: target,
                                                                  buildProfile: nativeWorkflowKind.includesProfile,
                                                                  bypassCurves: useProfileCurveBypass, spectralGrid: grid,
                                                                  slitFunction: slit, observer: observer, exposure: nativeDisplayExposure))
@@ -1492,6 +1584,7 @@ final class StudioModel: ObservableObject {
                 try profile?.archive(in: directory)
             }
             directCorrection = correction
+            if let correction { selectedCorrectionPatchID = correction.document.referencePatchProtocolID }
             directObserver = observer
             nativeOptions = options
             calibrationGreyscaleActive = calibrationGreyscale
@@ -1553,65 +1646,80 @@ final class StudioModel: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
+    func retryTileCalibration(_ failure: Error, correlation: NativeCorrelationStage? = nil) {
+        error = failure.localizedDescription
+        appendLog("Calibration rejected. \(failure.localizedDescription)\n")
+        switch failure {
+        case TileCalibrationError.storage:
+            currentTitle = "Check session folder access and free disk space, then retry"
+        case TileCalibrationError.configuration:
+            currentTitle = "Check the meter and its calibration settings before retrying"
+        case TileCalibrationError.connection:
+            currentTitle = "Reconnect the original spectrometer and retry"
+        case TileCalibrationError.reference, is ReflectiveCalibrationRequired:
+            currentTitle = "Reseat the meter and calibrate again"
+        default:
+            currentTitle = "Check the calibration error and retry"
+        }
+        if let correlation {
+            nativeCorrelationStage = correlation
+        } else {
+            directStage = .tile
+        }
+    }
+
     func calibrateDirectMeter() {
-        guard directStage == .tile else { return }
+        guard directStage == .tile, let directory = currentDirectory else { return }
         if ambientSession { ambientLiftedFromTile = false; ambientDiffuserConfirmed = false }
         directStage = .calibrating
         currentTitle = reflectiveSession ? "Measure the white calibration tile" : "Calibrate wavelength and dark reference"
         error = nil
         let condition = reflectiveCondition
         runDirectOperation {
-            if self.ambientSession {
-                do {
-                    let report = try await self.directMeter.calibrateAmbient()
-                    try Task.checkCancellation()
-                    self.appendLog(report.summary + " Ambient dark and wavelength calibration complete.\n")
-                    self.currentTitle = "Lift the meter off the tile before attaching the diffuser"
-                    self.directStage = .ready
-                } catch let failure as ArgumentError {
-                    try Task.checkCancellation()
-                    self.error = failure.localizedDescription
-                    self.currentTitle = "Place the spectrometer on its calibration tile"
-                    self.directStage = .tile
+            let report: NativeI1Pro3Plus.CalibrationReport
+            do {
+                if self.ambientSession {
+                    report = try await self.directMeter.calibrateAmbient(diagnosticsDirectory: directory)
+                } else if self.reflectiveSession {
+                    report = try await self.directMeter.calibrateReflection(condition: condition, diagnosticsDirectory: directory)
+                } else {
+                    if self.checkingInstalledProfile {
+                        let meter: NativeI1Pro3Plus.Identity
+                        do { meter = try await self.directMeter.connect() }
+                        catch {
+                            if error is CancellationError || error is TileCalibrationError { throw error }
+                            throw TileCalibrationError.connection(error.localizedDescription)
+                        }
+                        do { try self.pendingNativeProfileCheck?.slitFunction?.validate(meterSerial: meter.serial) }
+                        catch { throw TileCalibrationError.configuration(error.localizedDescription) }
+                    }
+                    report = try await self.directMeter.calibrate(diagnosticsDirectory: directory)
                 }
-                return
-            }
-            if self.reflectiveSession {
-                do {
-                    let report = try await self.directMeter.calibrateReflection(condition: condition)
-                    try Task.checkCancellation()
-                    self.appendLog(report.summary + " Reflective white calibration complete for \(condition.usesPolarizer ? "M3" : "M0–M2").\n")
-                    self.currentTitle = "Place the meter on a printed swatch"
-                    self.directStage = .ready
-                } catch let failure where failure is ArgumentError || failure is ReflectiveCalibrationRequired {
-                    try Task.checkCancellation()
-                    self.error = failure.localizedDescription
-                    self.currentTitle = "Place the spectrometer on its calibration tile"
-                    self.directStage = .tile
-                }
-                return
-            }
-            if self.checkingInstalledProfile {
-                do {
-                    let meter = try await self.directMeter.connect()
-                    try self.pendingNativeProfileCheck?.slitFunction?.validate(meterSerial: meter.serial)
-                    try await self.directMeter.calibrate()
-                } catch {
-                    await self.directMeter.close()
-                    try Task.checkCancellation()
-                    self.error = error.localizedDescription
-                    self.currentTitle = "Connect the i1Pro3 Plus and place it on its calibration tile"
-                    self.directStage = .tile
-                    return
-                }
-            } else {
-                let report = try await self.directMeter.calibrate()
+            } catch {
+                if self.checkingInstalledProfile { await self.directMeter.close() }
                 try Task.checkCancellation()
-                self.appendLog(report.summary + "\n")
+                if error is CancellationError { throw error }
+                guard self.checkingInstalledProfile || error is ArgumentError || error is TileCalibrationError
+                        || error is ReflectiveCalibrationRequired else {
+                    throw error
+                }
+                self.retryTileCalibration(error)
+                return
             }
             try Task.checkCancellation()
-            self.appendLog("Dark and wavelength calibration complete.\n")
-            try self.showDirectPatch()
+            self.appendLog(report.summary + "\n")
+            if self.ambientSession {
+                self.appendLog("Ambient dark and wavelength calibration complete.\n")
+                self.currentTitle = "Lift the meter off the tile before attaching the diffuser"
+                self.directStage = .ready
+            } else if self.reflectiveSession {
+                self.appendLog("Reflective white calibration complete for \(condition.usesPolarizer ? "M3" : "M0–M2").\n")
+                self.currentTitle = "Place the meter on a printed swatch"
+                self.directStage = .ready
+            } else {
+                self.appendLog("Dark and wavelength calibration complete.\n")
+                try self.showDirectPatch()
+            }
         }
     }
 
@@ -1622,14 +1730,23 @@ final class StudioModel: ObservableObject {
             guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else {
                 throw ArgumentError.invalid("The profiled display is disconnected.")
             }
-            directPatch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, onCancel: cancel)
+            guard let recorded = pending.session.recordedPatchProtocol else {
+                throw ArgumentError.invalid("The original patch settings are missing or unsupported.")
+            }
+            directPatch = NativeDisplayPatch(screen: screen, level: 1, measurementProtocol: recorded,
+                                             showsAlignmentTarget: true, onCancel: cancel)
+            appendLog("ICC verification using recorded patch settings · \(recorded.id)\n")
             currentTitle = "Center the i1Pro3 Plus on the white patch"
             directStage = .ready
             return
         }
 
         let screen = try selectedNativeDisplay()
-        directDisplayID = NativeDisplayPatch.id(of: screen)
+        let displayID = NativeDisplayPatch.id(of: screen)
+        if let options = nativeOptions, displayID != options.displayID {
+            throw ArgumentError.invalid("The selected display changed. Restart calibration on the intended display.")
+        }
+        directDisplayID = displayID
         if let correction = directCorrection {
             let label = correction.document.metadata["DISPLAY"] ?? ""
             let legacyManualLabel = TextMatch.first(#"^(Display \d+ · manual selection)$"#, in: label) != nil
@@ -1644,7 +1761,8 @@ final class StudioModel: ObservableObject {
             let meter = directInstrument
             let grid = options.spectralGrid
             let slit = options.slitFunction
-            let workflow = try NativeMonitorWorkflow(screen: screen, meter: meter.rawValue,
+            let workflow = try NativeMonitorWorkflow(screen: screen, measurementProtocol: options.measurementProtocol,
+                                                     meter: meter.rawValue,
                                                      correction: directCorrection?.url.lastPathComponent, spectralGrid: grid,
                                                      correctionReferenceSpectralGrid: directCorrection?.document.referenceSpectralGrid,
                                                      correctionReferenceColorimetry: directCorrection?.document.referenceColorimetry,
@@ -1654,6 +1772,8 @@ final class StudioModel: ObservableObject {
                 let (reading, _) = try await self.readDirectMeter(grid: grid ?? .standard, slitFunction: slit, exposure: options.exposure, bypass: bypass)
                 return reading
             }
+            if let warning = correctionPatchWarning { appendLog(warning + "\n") }
+            appendLog("Monitor chart patch settings · \(options.measurementProtocol.id)\n")
             nativeWorkflow = workflow
             directPatch = workflow.patch
         } else {
@@ -1662,7 +1782,9 @@ final class StudioModel: ObservableObject {
             if initialSpotGamma == nil {
                 appendLog("Gamma readback unavailable. Only display, preset and ICC identity can be checked.\n")
             }
-            directPatch = NativeDisplayPatch(screen: screen, level: directSpotRGB.x, showsAlignmentTarget: true, onCancel: cancel)
+            directPatch = NativeDisplayPatch(screen: screen, level: directSpotRGB.x,
+                                             measurementProtocol: resolvedPatchProtocol(displayName: screen.localizedName),
+                                             showsAlignmentTarget: true, onCancel: cancel)
             directPatch?.update(rgb: directSpotRGB)
         }
         appendLog("Test patch on \(screen.localizedName).\n")
@@ -1715,7 +1837,11 @@ final class StudioModel: ObservableObject {
     func takeDirectReading() {
         guard directStage == .ready, nativeOptions == nil, !checkingInstalledProfile,
               let patch = directPatch, let directory = currentDirectory else { return }
+        if let warning = correctionPatchWarning { appendLog(warning + "\n") }
         let captureSettings = directPatchSettings
+        let presentation = captureSettings.presentation
+        // Use the same snapshot for bypass probes, every patch and the archived results.
+        patch.measurementProtocol = presentation
         let plan = captureSettings.plan
         let fromCalibration = calibrationGreyscaleActive
         let bypass = captureSettings.bypass
@@ -1752,6 +1878,7 @@ final class StudioModel: ObservableObject {
                                           calibrationCurvesBypassed: bypass)
                 record.date = date
                 record.method = captureSettings.method
+                record.patchProtocolID = presentation.id
                 if let comparison {
                     record.method? += " · " + comparison.primaryLabel
                 }
@@ -1761,7 +1888,8 @@ final class StudioModel: ObservableObject {
                     record.directWhite = DirectWhiteConditions(
                         display: setup.display, preset: setup.preset, profile: setup.profileHash, gamma: gammaHash,
                         bypass: bypass, serial: serial, grid: captureSettings.grid, exposure: captureSettings.exposure,
-                        slit: slit?.identifier, correction: correctionHash, sample: reading)
+                        slit: slit?.identifier, correction: correctionHash, sample: reading,
+                        presentation: presentation)
                 }
                 let data = DirectReading(date: date, patchPercent: step.percent, calibrationCurvesBypassed: bypass,
                                          meter: self.directInstrument.rawValue,
@@ -1773,7 +1901,9 @@ final class StudioModel: ObservableObject {
                                          startingProfileHash: setup.profileHash,
                                          gammaReadbackAvailable: self.initialSpotGamma != nil,
                                          startingGammaSHA256: gammaHash, correctionSHA256: correctionHash,
-                                         displayExposure: captureSettings.exposure)
+                                         displayExposure: captureSettings.exposure,
+                                         patchProtocolID: presentation.id, patchAreaPercent: presentation.area.rawValue,
+                                         patchSettlingMilliseconds: presentation.delay.rawValue)
                 let results = directory.appendingPathComponent("spectra.json")
                 try self.spectraArchive.append(data, to: results)
                 try self.saveReading(record, greyscalePercent: plan == .greyscale ? Int(step.percent) : nil)
@@ -2276,10 +2406,28 @@ final class StudioModel: ObservableObject {
                                                                       formulaSampleCount: NativeDisplayGamma.read(display).count)
                     try self.beginInstalledProfileCheck(source: url, report: report)
                 } else {
+                    let timing = opticallyVerifiable ? report?.recordedPatchProtocol?.installedVerificationWarning : nil
+                    if let timing {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "Install on \(name) without optical verification?"
+                        alert.informativeText = timing + " Installing now applies the ICC and its curves without measuring the display."
+                        alert.addButton(withTitle: "Cancel")
+                        alert.addButton(withTitle: "Install without verification")
+                        guard alert.runModal() == .alertSecondButtonReturn else {
+                            self.cancelled = true
+                            throw CancellationError()
+                        }
+                        try Task.checkCancellation()
+                    }
                     try await NativeProfileAssignment.install(url, display: display, report: report)
-                    self.notice = opticallyVerifiable
-                        ? "ICC profile active on \(name). Optical verification requires a new L10 calibration."
-                        : "ICC profile active on \(name)"
+                    if timing != nil {
+                        self.notice = "ICC profile active on \(name). Installed without optical verification because of the recorded settling time."
+                    } else {
+                        self.notice = opticallyVerifiable
+                            ? "ICC profile active on \(name). Optical verification was skipped because the original patch settings are missing or unsupported."
+                            : "ICC profile active on \(name)"
+                    }
                     self.finish(success: true)
                 }
             } catch {
@@ -3139,6 +3287,9 @@ final class StudioModel: ObservableObject {
             updateSavedCorrectionLocation(url)
         }
         if apply { settings.correction = url.standardizedFileURL.path }
+        if settings.correction == url.standardizedFileURL.path {
+            selectedCorrectionPatchID = document.referencePatchProtocolID
+        }
     }
 
     func copySavedCorrectionPath() {

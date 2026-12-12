@@ -18,6 +18,9 @@ struct NativeCalibrationView: View {
                 LabeledContent("Reference meter", value: DirectInstrument.spectrometer.rawValue)
                 LabeledContent("Display curves", value: "Installed profile")
                 LabeledContent("Spectrum grid", value: grid.menuLabel)
+                if let patch = model.installedProfileCheckPatch {
+                    LabeledContent("Recorded patch", value: patch.label)
+                }
                 if let observer = model.installedProfileCheckObserver {
                     LabeledContent("Observer / CMF", value: observer)
                 }
@@ -45,9 +48,13 @@ struct NativeCalibrationView: View {
                     }
                     SlitFunctionControls(model: model, mode: .emissive)
                 } else {
-                    MeasurementCorrectionStatus(model: model)
+                    MeasurementCorrectionStatus(model: model, showPatchWarning: true)
                 }
                 CIEObserverPicker(model: model, native: true)
+                DirectPatchControls(model: model)
+                if let warning = model.profileTimingWarning {
+                    Hint(icon: "exclamationmark.triangle", text: warning)
+                }
             }
             Text("Keep the display preset, brightness, and ambient-light settings fixed throughout the run.")
                 .font(.system(size: 12)).foregroundStyle(Palette.secondary)
@@ -101,7 +108,7 @@ struct NativeCalibrationView: View {
         if model.nativeWorkflowActive {
             Panel(title: "Measurement", icon: "scope") {
                 Text(model.currentTitle)
-                if model.directStage == .tile {
+                if model.directStage == .tile, model.error == nil {
                     Hint(text: model.checkingInstalledProfile
                          ? "Seat the i1Pro3 Plus on its matching white calibration tile to prepare for ICC verification."
                          : "Place the i1Pro3 Plus on its matching white calibration tile.")
@@ -206,6 +213,9 @@ struct NativeCalibrationView: View {
 
     private func results(_ report: NativeMonitorReport, folder: URL) -> some View {
         Panel(title: "Measured results", subtitle: report.displayName, icon: "checkmark.circle") {
+            if let patch = report.recordedPatchProtocol {
+                LabeledContent("Measurement patch", value: patch.label)
+            }
             if let bypass = report.calibrationCurvesBypassed {
                 LabeledContent("Display curves during profiling", value: bypass ? "Bypassed · linear ICC curves" : "Current calibration")
             }

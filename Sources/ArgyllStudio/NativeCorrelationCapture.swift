@@ -3,8 +3,33 @@ import ArgyllCore
 import CoreGraphics
 
 enum NativeCorrelationStage {
-    case opening, tile, calibrating, referenceReady, readingReference, verificationTile, verificationReady
+    case tile, calibrating, referenceReady, readingReference, verificationTile, verificationReady
     case readingVerification, betweenMeters, colorimeterReady, readingColorimeter, fitting, stopping
+}
+
+@MainActor
+final class ReferenceConnection {
+    private(set) var serial: UInt32?
+
+    func connect(open: () async throws -> UInt32, validate: (UInt32) throws -> Void,
+                 close: () async -> Void) async throws {
+        do {
+            try Task.checkCancellation()
+            let candidate = try await open()
+            try Task.checkCancellation()
+            guard candidate != 0, serial == nil || serial == candidate else {
+                throw TileCalibrationError.connection("Reconnect the spectrometer used for the reference chart.")
+            }
+            do { try validate(candidate) }
+            catch { throw TileCalibrationError.configuration(error.localizedDescription) }
+            serial = candidate
+        } catch {
+            await close()
+            try Task.checkCancellation()
+            if error is CancellationError || error is TileCalibrationError { throw error }
+            throw TileCalibrationError.connection(error.localizedDescription)
+        }
+    }
 }
 
 @MainActor
@@ -13,6 +38,7 @@ final class NativeCorrelationCapture {
     let colorimeterName: String
     private let display: UInt32
     private let displayName: String
+    private let measurementProtocol: DirectPatchProtocol
     private let setup: NativeCorrectionSetup
     private let startingProfile: String
     private let startingGamma: MonitorGammaTable?
@@ -26,26 +52,28 @@ final class NativeCorrelationCapture {
     private let filename: String
     private let onCancel: () -> Void
     private var patch: NativeDisplayPatch?
-    private var referenceSerial: UInt32?
+    private let connection = ReferenceConnection()
     private var referenceReadings: [NativeMeterReading] = []
     private var colorimeterReadings: [NativeMeterReading] = []
     private var whiteVerification: [NativeMeterReading] = []
 
     private struct WhiteReport: Encodable {
         let readings: [NativeMeterReading]
+        let patchProtocolID: String
         let calibrationCurvesBypassed: Bool
         let referenceCheck: NativeCorrelationChart.WhiteComparison
         let correctedCheck: NativeCorrelationChart.WhiteComparison?
         let referenceColorimetry: NativeCorrelationReferenceColorimetry?
     }
 
-    init(screen: NSScreen, directory: URL, colorimeterName: String, settings: CorrectionSettings, bypassCurves: Bool,
+    init(screen: NSScreen, measurementProtocol: DirectPatchProtocol, directory: URL, colorimeterName: String, settings: CorrectionSettings, bypassCurves: Bool,
          reference: NativeI1Pro3Plus, referenceGrid: NativeSpectralGrid, slitFunction: SlitFunction?, observer: NativeObserver,
          colorimeter: NativeI1DisplayPro, onCancel: @escaping () -> Void) throws {
         let display = NativeDisplayPatch.id(of: screen)
         guard let startingProfile = NativeProfileAssignment.fingerprint(display: display) else {
             throw ArgumentError.invalid("ColorSync could not identify the display’s active profile.")
         }
+        self.measurementProtocol = measurementProtocol
         self.directory = directory
         self.colorimeterName = colorimeterName
         self.display = display
@@ -65,18 +93,17 @@ final class NativeCorrelationCapture {
     }
 
     func connectReference() async throws {
-        let meter = try await reference.connect()
-        guard meter.serial != 0, referenceSerial == nil || referenceSerial == meter.serial else {
-            throw ArgumentError.invalid("Reconnect the spectrometer used for the reference chart.")
-        }
-        try slitFunction?.validate(meterSerial: meter.serial)
-        referenceSerial = meter.serial
+        try await connection.connect(open: { try await reference.connect().serial },
+                                     validate: { try slitFunction?.validate(meterSerial: $0) },
+                                     close: { await reference.close() })
     }
 
     func calibrateReference() async throws -> NativeI1Pro3Plus.CalibrationReport {
-        let report = try await reference.calibrate()
-        try showAlignment()
-        return report
+        do { return try await reference.calibrate(diagnosticsDirectory: directory) }
+        catch {
+            await reference.close()
+            throw error
+        }
     }
 
     func showAlignment() throws {
@@ -88,7 +115,8 @@ final class NativeCorrelationCapture {
             guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == display }) else {
                 throw ArgumentError.invalid("The selected display disconnected.")
             }
-            patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, onCancel: onCancel)
+            patch = NativeDisplayPatch(screen: screen, level: 1, measurementProtocol: measurementProtocol,
+                                       showsAlignmentTarget: true, onCancel: onCancel)
         }
     }
 
@@ -96,7 +124,7 @@ final class NativeCorrelationCapture {
         referenceReadings = try await measurePass(points: NativeCorrelationChart.patches, progress: progress, read: readReference)
         await reference.close()
         try checkDisplay()
-        try writeChart(referenceReadings, meter: DirectInstrument.spectrometer.rawValue, serial: referenceSerial.map { String($0) }, spectral: true, name: "reference.ti3")
+        try writeChart(referenceReadings, meter: DirectInstrument.spectrometer.rawValue, serial: connection.serial.map { String($0) }, spectral: true, name: "reference.ti3")
         closePatch()
     }
 
@@ -164,7 +192,8 @@ final class NativeCorrelationCapture {
         let mode = settings.referenceColorimetry
         let referenceCheck = try NativeCorrelationChart.compareWhite(chart: referenceReadings, spot: whiteVerification,
                                                                      observer: observer, referenceColorimetry: mode)
-        let report = WhiteReport(readings: whiteVerification, calibrationCurvesBypassed: bypassCurves,
+        let report = WhiteReport(readings: whiteVerification, patchProtocolID: measurementProtocol.id,
+                                 calibrationCurvesBypassed: bypassCurves,
                                  referenceCheck: referenceCheck, correctedCheck: correctedCheck,
                                  referenceColorimetry: mode == .directUSB ? nil : mode)
         let encoder = JSONEncoder()
@@ -237,7 +266,7 @@ final class NativeCorrelationCapture {
         let text = try NativeCorrelationChart.ti3(readings: readings, meter: meter, serial: serial, display: displayName,
                                                   displayUUID: setup.display, presetID: setup.preset, spectral: spectral,
                                                   referenceColorimetry: spectral ? settings.referenceColorimetry : .directUSB,
-                                                  calibrationCurvesBypassed: bypassCurves)
+                                                  calibrationCurvesBypassed: bypassCurves, patchProtocolID: measurementProtocol.id)
         try text.write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
     }
 }

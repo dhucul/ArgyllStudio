@@ -53,6 +53,10 @@ struct MeasurementView: View {
             } else if let notice = model.whiteReadoutNotice {
                 Hint(text: notice)
             }
+            if let patch = model.whitePointReading?.recordedPatch {
+                Text("Measured patch · " + patch.label + " settling")
+                    .font(.caption).foregroundStyle(Palette.secondary)
+            }
             if let comparison = model.whiteRepeatNotice { Hint(text: comparison) }
             if model.whitePointReading != nil || (model.measurementMode != .direct && model.whiteReadoutNotice == nil) {
                 Text(model.whitePointReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
@@ -144,10 +148,13 @@ struct MeasurementView: View {
                         Text(reading.date.formatted(date: .omitted, time: .standard)).frame(maxWidth: .infinity, alignment: .leading)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(historyLabel(reading))
+                            if let patch = reading.recordedPatch {
+                                Text(patch.label).foregroundStyle(Palette.secondary)
+                            }
                             Text(reading.observerDescription).foregroundStyle(Palette.secondary)
                         }.frame(width: 170, alignment: .leading).lineLimit(1)
                             .help([
-                                reading.method ?? "Spot measurement", reading.instrumentName, reading.correctionDescription,
+                                reading.method ?? "Spot measurement", reading.recordedPatch?.label, reading.instrumentName, reading.correctionDescription,
                                 reading.observerDescription, reading.observerSHA256.map { "Observer SHA-256 " + $0 }
                             ].compactMap { $0 }.joined(separator: "\n"))
                         VStack(alignment: .trailing, spacing: 3) {
@@ -249,6 +256,8 @@ struct MeasurementView: View {
                     Text(screen.localizedName).tag(NativeDisplayPatch.id(of: screen))
                 }
             }.disabled(model.directStage != nil)
+            DirectPatchControls(model: model)
+                .disabled(!model.canAdjustDirectSpotPatch)
             Toggle("Automatic greyscale sequence", isOn: $model.automaticGreyscale)
                 .toggleStyle(.checkbox)
                 .disabled(!model.canAdjustDirectSpotPatch)
@@ -286,7 +295,7 @@ struct MeasurementView: View {
                 }
                 SlitFunctionControls(model: model, mode: .emissive)
             }
-            if model.directInstrument.isColorimeter { MeasurementCorrectionStatus(model: model) }
+            if model.directInstrument.isColorimeter { MeasurementCorrectionStatus(model: model, showPatchWarning: true) }
             if !model.automaticGreyscale {
                 HStack {
                     Slider(value: $model.directPatchLevel, in: 0...100, step: 1) {
@@ -296,7 +305,9 @@ struct MeasurementView: View {
                 }.disabled(!model.canAdjustDirectSpotPatch)
             }
             if !model.nativeWorkflowActive, !model.reflectiveSession, !model.ambientSession, model.directStage == .tile {
-                Text("Seat the spectrometer on its matching white calibration tile and click Calibrate on tile.")
+                Text(model.error == nil
+                     ? "Seat the spectrometer on its matching white calibration tile and click Calibrate on tile."
+                     : model.currentTitle)
             } else if model.directStage == .reviewing, model.whitePointReading == nil {
                 Hint(text: "Choose Show patch to measure with these settings. Previous readings stay in Reading history.")
             } else if !model.nativeWorkflowActive, !model.reflectiveSession, !model.ambientSession, model.directStage == .ready {
@@ -436,5 +447,26 @@ struct ProfilesView: View {
                 Button("Refresh library") { model.refreshProfiles() }.buttonStyle(SmallButton())
             }
         }
+    }
+}
+
+struct DirectPatchControls: View {
+    @ObservedObject var model: StudioModel
+
+    var body: some View {
+        let automatic = model.automaticPatchProtocol
+        Picker("Patch area", selection: $model.directPatchArea) {
+            Text("Automatic · " + automatic.area.label).tag(DirectPatchProtocol.Area?.none)
+            ForEach(DirectPatchProtocol.Area.allCases, id: \.self) { area in
+                Text(area.label).tag(Optional(area))
+            }
+        }
+        Picker("Settling time", selection: $model.directPatchDelay) {
+            Text("Automatic · " + automatic.delay.label).tag(DirectPatchProtocol.Delay?.none)
+            ForEach(DirectPatchProtocol.Delay.allCases, id: \.self) { delay in
+                Text(delay.label).tag(Optional(delay))
+            }
+        }
+        Hint(text: "These settings apply to new Direct USB readings, calibration charts and CCMX captures. The crosshair disappears before each measurement. Settling time applies to every patch.")
     }
 }

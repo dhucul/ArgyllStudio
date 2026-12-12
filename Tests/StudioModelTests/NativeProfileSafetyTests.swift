@@ -82,6 +82,17 @@ final class NativeProfileSafetyTests: XCTestCase {
         let withSlit = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(report))
         XCTAssertEqual(withSlit.verificationSlitFunctionID, report.verificationSlitFunctionID)
         XCTAssertTrue(withSlit.canVerifyWithCurrentPatchProtocol)
+        XCTAssertEqual(withSlit.recordedPatchProtocol, .legacy)
+        for area in DirectPatchProtocol.Area.allCases {
+            for delay in DirectPatchProtocol.Delay.allCases {
+                let recorded = DirectPatchProtocol(area: area, delay: delay)
+                report.patchProtocolID = recorded.id
+                let decoded = try JSONDecoder().decode(NativeMonitorReport.self, from: JSONEncoder().encode(report))
+                XCTAssertEqual(decoded.recordedPatchProtocol, recorded)
+                XCTAssertEqual(decoded.canVerifyWithCurrentPatchProtocol, delay != .minute)
+                XCTAssertEqual(decoded.recordedPatchProtocol?.installedVerificationWarning != nil, delay == .minute)
+            }
+        }
         report.patchProtocolID = "LEGACY_DESKTOP"
         XCTAssertFalse(report.canVerifyWithCurrentPatchProtocol)
     }

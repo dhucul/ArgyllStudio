@@ -15,6 +15,8 @@ enum NativeMonitorWorkflowKind: String, CaseIterable, Identifiable {
 }
 
 struct NativeMonitorOptions {
+    let displayID: UInt32
+    let measurementProtocol: DirectPatchProtocol
     let name: String
     let target: MonitorCalibrationTarget?
     let buildProfile: Bool
@@ -74,7 +76,11 @@ struct NativeMonitorReport: Codable {
     var observerFile: ObserverFile? = nil
     var displayExposure: NativeDisplayExposure? = nil
 
-    var canVerifyWithCurrentPatchProtocol: Bool { patchProtocolID == NativePatchProtocol.identifier }
+    var recordedPatchProtocol: DirectPatchProtocol? { patchProtocolID.flatMap(DirectPatchProtocol.init(id:)) }
+    var canVerifyWithCurrentPatchProtocol: Bool {
+        guard let recordedPatchProtocol else { return false }
+        return recordedPatchProtocol.installedVerificationWarning == nil
+    }
     var measurementYUnit: String { observer?.isStandard == false ? "Y · selected CMF" : "cd/m²" }
 
     var verificationSpectralGrid: NativeSpectralGrid {
@@ -112,7 +118,7 @@ final class NativeMonitorWorkflow {
     private var colorSyncCalibration: NativeColorSyncCalibration?
     private var profileBypass: DirectCurveBypass?
 
-    init(screen: NSScreen, meter: String, correction: String?, spectralGrid: NativeSpectralGrid?,
+    init(screen: NSScreen, measurementProtocol: DirectPatchProtocol, meter: String, correction: String?, spectralGrid: NativeSpectralGrid?,
          correctionReferenceSpectralGrid: NativeSpectralGrid?, correctionReferenceColorimetry: NativeCorrelationReferenceColorimetry?,
          verificationSlitFunctionID: String?, lowLightLimit: Double,
          observer: NativeObserver, onCancel: @escaping () -> Void,
@@ -139,7 +145,8 @@ final class NativeMonitorWorkflow {
         self.lowLightLimit = lowLightLimit
         self.observer = observer
         self.read = read
-        patch = NativeDisplayPatch(screen: screen, level: 1, showsAlignmentTarget: true, onCancel: onCancel)
+        patch = NativeDisplayPatch(screen: screen, level: 1, measurementProtocol: measurementProtocol,
+                                   showsAlignmentTarget: true, onCancel: onCancel)
     }
 
     func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, bypassCurves: Bool,
@@ -337,7 +344,7 @@ final class NativeMonitorWorkflow {
                                    correctionReferenceSpectralGrid: correctionReferenceSpectralGrid,
                                    correctionReferenceColorimetry: correctionReferenceColorimetry,
                                    verificationSlitFunctionID: verificationSlitFunctionID,
-                                   patchProtocolID: NativePatchProtocol.identifier,
+                                   patchProtocolID: patch.measurementProtocol.id,
                                    observer: observer.identity, observerFile: observer.file)
     }
 

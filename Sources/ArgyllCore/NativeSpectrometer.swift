@@ -82,6 +82,8 @@ public struct NativeMeterReading: Codable, Sendable {
 }
 
 public actor NativeI1Pro3Plus {
+    package static let calibrationLifetime = Duration.seconds(30 * 60)
+
     /// X-Rite's specified emissive measurement range on a typical LCD.
     public static let displayLuminanceRange = 0.2...5_000.0
 
@@ -91,12 +93,15 @@ public actor NativeI1Pro3Plus {
     }
 
     public struct CalibrationReport: Sendable {
+        public let calibrationID: UUID
         public let wavelengthShifts: [Double]
+        public let normalizedRMSErrors: [Double]
         public let temperature: Double
 
         public var summary: String {
             let shifts = wavelengthShifts.map { String(format: "%.2f", $0) }.joined(separator: ", ")
-            return "Tile wavelength offsets (detector samples): \(shifts). Board temperature: \(String(format: "%.2f", temperature)) °C."
+            let errors = normalizedRMSErrors.map { String(format: "%.2f%%", 100 * $0) }.joined(separator: ", ")
+            return "Tile wavelength offsets (detector samples): \(shifts). Board temperature: \(String(format: "%.2f", temperature)) °C. Reference RMS: \(errors). Calibration ID: \(calibrationID)."
         }
     }
 
@@ -126,13 +131,13 @@ public actor NativeI1Pro3Plus {
         let period = Double(Float(bitPattern: timing.little32(8)))
         guard (1...10_000).contains(ticks), (0.000001...0.001).contains(period),
               (0.001...0.020).contains(Double(ticks) * period) else {
-            throw invalid("Unsupported meter integration clock.")
+            throw TileCalibrationError.configuration("Unsupported meter integration clock.")
         }
         let request = Data([0, 0, 0, 0, 0, 0x40, 0, 0])
         let rawFactory = try transport.exchange(0x24, payload: request, length: 16_384, timeout: 5)
         let factory = try I1Pro3Factory(data: rawFactory)
         let chip = try transport.readControl(0x26, length: 8)
-        guard chip == factory.chipID else { throw invalid("Factory calibration belongs to a different meter.") }
+        guard chip == factory.chipID else { throw TileCalibrationError.configuration("Factory calibration belongs to a different meter.") }
         try Task.checkCancellation()
         self.usb = transport
         self.factory = factory
@@ -142,57 +147,98 @@ public actor NativeI1Pro3Plus {
     }
 
     @discardableResult
-    public func calibrate() throws -> CalibrationReport {
-        try calibrateWavelengthAndDark(tileSensor: 5)
+    public func calibrate(diagnosticsDirectory: URL? = nil) throws -> CalibrationReport {
+        try calibrateWavelengthAndDark(tileSensor: 5, diagnosticsDirectory: diagnosticsDirectory)
     }
 
-    private func calibrateWavelengthAndDark(tileSensor: UInt8) throws -> CalibrationReport {
+    private func calibrateWavelengthAndDark(tileSensor: UInt8, diagnosticsDirectory: URL?) throws -> CalibrationReport {
         calibration = nil
         reflectiveWhite = nil
         guard let usb, let factory else { throw invalid("Connect the i1Pro3 Plus first.") }
-        guard try adapter(usb) == tileSensor else { throw invalid("Place the meter on its matching white calibration tile.") }
+        guard try adapter(usb) == tileSensor else { throw TileCalibrationError.reference("Place the meter on its matching white calibration tile.") }
 
+        var trace = factory.tileTrace(sensor: tileSensor, clock: clock)
+        let result: DarkCalibration
+        do {
+            result = try acquireTile(usb, factory: factory, trace: &trace)
+            try Task.checkCancellation()
+        } catch {
+            let failure = error
+            trace.failure = failure.localizedDescription
+            do {
+                try trace.save(in: diagnosticsDirectory)
+            } catch {
+                if failure is CancellationError { throw failure }
+                throw TileCalibrationError.storage("\(failure.localizedDescription) \(error.localizedDescription)")
+            }
+            throw failure
+        }
+        trace.acceptedShift = result.shift
+        try trace.save(in: diagnosticsDirectory)
+        try Task.checkCancellation()
+        calibration = result
+        return CalibrationReport(calibrationID: result.id, wavelengthShifts: trace.fits.map(\.shift),
+                                 normalizedRMSErrors: trace.fits.map(\.normalizedRMS), temperature: result.temperature)
+    }
+
+    private func acquireTile(_ usb: MonitorUSB, factory: I1Pro3Factory,
+                             trace: inout TileCalibrationTrace) throws -> DarkCalibration {
         let shortTicks = minimumTicks
         let longTicks = ticks(for: 2)
         let referenceTicks = ticks(for: factory.referenceExposure)
         let shortCount = min(180, max(16, Int(0.35 / seconds(shortTicks))))
         // Test each dark capture independently. Averaging the two short
         // captures first could hide light entering during only one of them.
+        func tileBurst(ticks: UInt32, count: Int, led: Bool = false) throws -> [[Double]] {
+            try capture(usb, ticks: ticks, count: count, flags: led ? 0x40 : 0) { bytes in
+                trace.bursts.append(.init(ticks: ticks, count: count, led: led, frames: bytes))
+            }
+        }
         func darkBurst(ticks: UInt32, count: Int) throws -> [Double] {
-            let frames = try capture(usb, ticks: ticks, count: count)
+            let frames = try tileBurst(ticks: ticks, count: count)
             return try factory.darkLimits.average(frames, exposure: seconds(ticks),
                                                   placement: "Reseat the meter on its tile and calibrate again.")
         }
         let short = try darkBurst(ticks: shortTicks, count: shortCount)
         let long = try darkBurst(ticks: longTicks, count: 2)
         // Request separate single-frame LED exposures. The meter can truncate longer illuminated bursts.
-        let shifts = try (0..<3).map { _ in
+        for _ in 0..<3 {
             let dark = try darkBurst(ticks: referenceTicks, count: 4)
-            let illuminated = try capture(usb, ticks: referenceTicks, count: 1, flags: 0x40)[0]
-            guard !illuminated.contains(65_535) else { throw invalid("The wavelength reference clipped.") }
+            let illuminated = try tileBurst(ticks: referenceTicks, count: 1, led: true)[0]
+            guard !illuminated.contains(65_535) else { throw TileCalibrationError.reference("The wavelength reference clipped.") }
             let peak = zip(illuminated.dropFirst(), dark.dropFirst()).map(-)
-            return try factory.wavelengthShift(measured: peak)
+            let fit = try factory.wavelengthFit(measured: peak)
+            trace.fits.append(fit)
         }
-        let shift = try Self.stableWavelengthShift(shifts)
         let shortAfter = try darkBurst(ticks: shortTicks, count: shortCount)
-        guard try adapter(usb) == tileSensor else { throw invalid("Keep the spectrometer on the calibration tile until calibration completes.") }
+        guard try adapter(usb) == trace.sensor else { throw TileCalibrationError.reference("Keep the spectrometer on the calibration tile until calibration completes.") }
         let shortAverage = zip(short, shortAfter).map { ($0 + $1) / 2 }
         let elapsed = seconds(longTicks) - seconds(shortTicks)
         let slopes = zip(long, shortAverage).map { ($0 - $1) / elapsed }
         let offsets = zip(shortAverage, slopes).map { $0 - $1 * seconds(shortTicks) }
-        guard offsets[0] > 0 else { throw invalid("The dark reference has an invalid shield level.") }
+        guard offsets[0] > 0 else { throw TileCalibrationError.reference("The dark reference has an invalid shield level.") }
         let temperature = try temperature(usb)
         try Task.checkCancellation()
-        calibration = DarkCalibration(offsets: offsets, slopes: slopes, shift: shift, temperature: temperature,
-                                      created: ContinuousClock.now)
-        return CalibrationReport(wavelengthShifts: shifts, temperature: temperature)
+        trace.temperature = temperature
+        let shift = try Self.validatedShift(trace.fits)
+        return DarkCalibration(id: trace.calibrationID, offsets: offsets, slopes: slopes, shift: shift,
+                               temperature: temperature, created: ContinuousClock.now)
+    }
+
+    static func validatedShift(_ fits: [WavelengthFit]) throws -> Double {
+        // Repeated exposures can agree perfectly on the same distorted LED shape.
+        for fit in fits { try fit.validateShape() }
+        return try stableWavelengthShift(fits.map(\.shift))
     }
 
     static func stableWavelengthShift(_ shifts: [Double]) throws -> Double {
+        guard shifts.count == 3, shifts.allSatisfy(\.isFinite) else {
+            throw TileCalibrationError.reference("Expected three finite wavelength offsets.")
+        }
         let sorted = shifts.sorted()
-        // This permits several search steps of repeat variation while rejecting a subpixel jump.
-        guard sorted.count == 3, sorted.allSatisfy(\.isFinite), sorted[2] - sorted[0] <= 0.12 else {
-            throw invalid("The tile’s wavelength readings disagree. Reseat the spectrometer on its matching tile and calibrate again.")
+        // Six 0.02 steps can span slightly more than 0.12 in binary floating point.
+        guard sorted[2] - sorted[0] <= 0.12 + 8 * Double.ulpOfOne else {
+            throw TileCalibrationError.reference("The tile’s wavelength readings disagree. Reseat the spectrometer on its matching tile and calibrate again.")
         }
         return sorted[1]
     }
@@ -222,10 +268,12 @@ public actor NativeI1Pro3Plus {
     }
 
     @discardableResult
-    public func calibrateAmbient() throws -> CalibrationReport {
+    public func calibrateAmbient(diagnosticsDirectory: URL? = nil) throws -> CalibrationReport {
+        calibration = nil
+        reflectiveWhite = nil
         guard let factory else { throw invalid("Connect the i1Pro 3 Plus first.") }
         _ = try factory.ambientGains()
-        return try calibrate()
+        return try calibrate(diagnosticsDirectory: diagnosticsDirectory)
     }
 
     /// Fits the ambient correction after the operator has mounted the matched diffuser.
@@ -253,10 +301,15 @@ public actor NativeI1Pro3Plus {
     }
 
     @discardableResult
-    public func calibrateReflection(condition: ReflectiveCondition = .m2) throws -> CalibrationReport {
+    public func calibrateReflection(condition: ReflectiveCondition = .m2,
+                                     diagnosticsDirectory: URL? = nil) throws -> CalibrationReport {
+        calibration = nil
+        reflectiveWhite = nil
+        defer { if reflectiveWhite == nil { calibration = nil } }
         guard let usb, let factory else { throw invalid("Connect the i1Pro 3 Plus first.") }
         try checkAperture(usb, condition: condition, onTile: true)
-        let report = try calibrateWavelengthAndDark(tileSensor: condition.usesPolarizer ? 6 : 5)
+        let report = try calibrateWavelengthAndDark(tileSensor: condition.usesPolarizer ? 6 : 5,
+                                                    diagnosticsDirectory: diagnosticsDirectory)
         try factory.reflectanceModel.validate()
         guard let calibration else { throw ReflectiveCalibrationRequired() }
         var multiplier = 1
@@ -272,11 +325,11 @@ public actor NativeI1Pro3Plus {
         }
         let minimum = (white.ultraviolet.spectrum.max() ?? 0) * 0.001
         guard minimum > 0, white.ultraviolet.spectrum.allSatisfy({ $0.isFinite && $0 > minimum }) else {
-            throw invalid("The white tile gave too little signal. Check that it is clean and reseat the meter.")
+            throw TileCalibrationError.reference("The white tile gave too little signal. Check that it is clean and reseat the meter.")
         }
         if let visible = white.visible {
             guard visible.spectrum.indices.allSatisfy({ factory.reflectanceModel.visibleWhite[$0] <= 1 || visible.spectrum[$0] > minimum }) else {
-                throw invalid("The visible exposure on the white tile was too weak. Reseat the meter and try again.")
+                throw TileCalibrationError.reference("The visible exposure on the white tile was too weak. Reseat the meter and try again.")
             }
         }
         reflectiveWhite = ReflectiveWhiteCalibration(polarized: condition.usesPolarizer, multiplier: multiplier, capture: white)
@@ -287,7 +340,7 @@ public actor NativeI1Pro3Plus {
                                   slitFunction: SlitFunction? = nil, observer: NativeObserver = .standard) throws -> ReflectiveSwatchReading {
         guard let usb, let factory, let calibration, let reflectiveWhite,
               reflectiveWhite.polarized == condition.usesPolarizer,
-              calibration.created.duration(to: .now) < .seconds(30 * 60) else {
+              calibration.created.duration(to: .now) < Self.calibrationLifetime else {
             throw ReflectiveCalibrationRequired()
         }
         if let slitFunction { try validateSlitFunction(slitFunction, mode: .init(condition: condition)) }
@@ -464,7 +517,7 @@ public actor NativeI1Pro3Plus {
                                 displayExposure: NativeDisplayExposure = .standard) throws
         -> (standard: [Double], fine: [Double], acquisition: DisplayAcquisition) {
         guard let usb, let factory, let calibration else { throw invalid("Calibrate the meter on its tile first.") }
-        guard calibration.created.duration(to: .now) < .seconds(30 * 60) else {
+        guard calibration.created.duration(to: .now) < Self.calibrationLifetime else {
             throw invalid("The spectrometer calibration expired. Recalibrate on its tile.")
         }
         let expectedAdapter: UInt8 = ambient ? 5 : 1
@@ -531,12 +584,15 @@ public actor NativeI1Pro3Plus {
         usb = nil
     }
 
-    private func capture(_ usb: MonitorUSB, ticks: UInt32, count: Int, flags: UInt32 = 0) throws -> [[Double]] {
+    private func capture(_ usb: MonitorUSB, ticks: UInt32, count: Int, flags: UInt32 = 0,
+                         record: (Data) -> Void = { _ in }) throws -> [[Double]] {
         try Task.checkCancellation()
         let words = [UInt32(count), ticks, flags].map(\.littleEndian)
         let payload = words.withUnsafeBytes { Data($0) }
-        let bytes = [UInt8](try usb.exchange(0x27, payload: payload, length: UInt(count * 268),
-                                            timeout: 2 + Double(count) * seconds(ticks)))
+        let packet = try usb.exchange(0x27, payload: payload, length: UInt(count * 268),
+                                      timeout: 2 + Double(count) * seconds(ticks))
+        record(packet)
+        let bytes = [UInt8](packet)
         guard bytes.count == count * 268 else { throw invalid("The spectrometer returned an incomplete sample burst.") }
         try checkMeasurementStatus(usb)
         return try stride(from: 0, to: bytes.count, by: 268).map { try Self.decodeSensorFrame(bytes, offset: $0) }
@@ -585,7 +641,7 @@ public actor NativeI1Pro3Plus {
 }
 
 private struct DarkCalibration {
-    let id = UUID()
+    let id: UUID
     let offsets: [Double]
     let slopes: [Double]
     let shift: Double
@@ -668,14 +724,14 @@ struct I1Pro3Factory {
         let bytes = [UInt8](data)
         guard bytes.count == 16_384, bytes.big32(4) == 1,
               Self.checksum(bytes[4..<24]) == bytes.big32(0) else {
-            throw invalid("The meter reported unsupported or damaged calibration memory.")
+            throw TileCalibrationError.configuration("The meter reported unsupported or damaged calibration memory.")
         }
         let base = Int(bytes.big16(0x10))
         let end = base + 0x2c50
         guard base >= 24, end <= bytes.count,
               Self.checksum(bytes[base + 4..<base + 0x298] + bytes[base + 0x2b0..<end]) == bytes.big32(base),
               bytes.big32(base + 0x2b0) == 0x20, bytes.big32(base + 0x2c0) & 0x30 == 0x30 else {
-            throw invalid("This driver requires a revision-1 i1Pro3 Plus with intact factory calibration.")
+            throw TileCalibrationError.configuration("This driver requires a revision-1 i1Pro3 Plus with intact factory calibration.")
         }
         func number(_ offset: Int) -> Double { Double(Float(bitPattern: bytes.big32(base + offset))) }
         self.chipID = Data(bytes[base + 0x2b8..<base + 0x2c0])
@@ -715,11 +771,15 @@ struct I1Pro3Factory {
         guard (1_000...65_535).contains(saturation), (0.01...0.5).contains(referenceExposure),
               (0.1...10).contains(maximumWavelengthError), abs(thermalSlope) < 1,
               darkLimits.fixed.isFinite, darkLimits.variable.isFinite, scale.isFinite,
-              wavelengths.first! < 373, wavelengths.last! > 737,
+              referenceWidth.isFinite, referenceWidth > 0, widthTolerance.isFinite, widthTolerance >= 0,
+              reflectiveWavelengths.allSatisfy(\.isFinite),
+              zip(reflectiveWavelengths, reflectiveWavelengths.dropFirst()).allSatisfy({ $0 < $1 }),
+              wavelengths.allSatisfy(\.isFinite), wavelengths.first! < 373, wavelengths.last! > 737,
               zip(wavelengths, wavelengths.dropFirst()).allSatisfy({ $0 < $1 }),
               gains.allSatisfy({ $0.isFinite && $0 > 0 }), linearity.allSatisfy(\.isFinite) else {
-            throw invalid("The factory calibration contains invalid optical coefficients.")
+            throw TileCalibrationError.configuration("The factory calibration contains invalid optical coefficients.")
         }
+        _ = try Self.referencePeak(referenceSpectrum, maximumWavelengthError: maximumWavelengthError)
     }
 
     private static func checksum(_ values: some Sequence<UInt8>) -> UInt32 {
@@ -739,7 +799,7 @@ struct I1Pro3Factory {
         let currents = polarized ? polarizerCurrents : ledCurrents
         guard currents[0] > 0, currents.allSatisfy({ $0 <= UInt8.max }),
               tileReflectance.allSatisfy({ (0.2...1.1).contains($0) }) else {
-            throw invalid("The meter’s factory reflective calibration data is invalid.")
+            throw TileCalibrationError.configuration("The meter’s factory reflective calibration data is invalid.")
         }
         return currents.map(UInt8.init)
     }
@@ -747,7 +807,7 @@ struct I1Pro3Factory {
     func reflectiveSignal(counts: [Double], shift: Double, deltaTemperature: Double) throws -> [Double] {
         guard reflectiveWavelengths.first! < 380, reflectiveWavelengths.last! > 730,
               zip(reflectiveWavelengths, reflectiveWavelengths.dropFirst()).allSatisfy({ $0 < $1 }) else {
-            throw invalid("The meter’s factory reflective wavelength table is invalid.")
+            throw TileCalibrationError.configuration("The meter’s factory reflective wavelength table is invalid.")
         }
         let calibrated = reflectiveWavelengths.indices.map {
             Self.interpolate(reflectiveWavelengths, index: Double($0) + shift) + thermalSlope * deltaTemperature
@@ -758,8 +818,9 @@ struct I1Pro3Factory {
                                        includeFine: false).standard
     }
 
+    @discardableResult
     static func validateReferenceWidth(_ measured: [Double], wavelengths: [Double],
-                                       nominal: Double, tolerance: Double) throws {
+                                       nominal: Double, tolerance: Double) throws -> Double {
         // Calculate the full width at half maximum in nm. The factory width
         // is defined on the reflective wavelength scale, including in display mode.
         guard measured.count == 128, wavelengths.count == 128, wavelengths.allSatisfy(\.isFinite),
@@ -774,7 +835,7 @@ struct I1Pro3Factory {
               let peakIndex = measured.firstIndex(of: measuredMax),
               let left = measured[..<peakIndex].lastIndex(where: { $0 <= half }),
               let right = measured[peakIndex...].firstIndex(where: { $0 <= half }) else {
-            throw invalid("The wavelength reference has no valid half-height crossings.")
+            throw TileCalibrationError.reference("The wavelength reference has no valid half-height crossings.")
         }
         func crossing(_ outside: Int, _ inside: Int) -> Double {
             let fraction = (half - measured[outside]) / (measured[inside] - measured[outside])
@@ -783,26 +844,59 @@ struct I1Pro3Factory {
         }
         let width = crossing(left, left + 1) - crossing(right, right - 1)
         guard width > 0, abs(width - nominal) <= tolerance else {
-            throw invalid("The wavelength reference width is outside the factory tolerance. Reseat the meter and retry.")
+            throw TileCalibrationError.reference("The wavelength reference width is outside the factory tolerance. Reseat the meter and retry.")
         }
+        return width
     }
 
-    func wavelengthShift(measured raw: [Double]) throws -> Double {
+    func tileTrace(sensor: UInt8, clock: Double) -> TileCalibrationTrace {
+        TileCalibrationTrace(serial: serial, sensor: sensor, secondsPerTick: clock, reference: referenceSpectrum,
+                             linearity: linearity, reflectiveWavelengths: reflectiveWavelengths,
+                             emissiveWavelengths: wavelengths, nominalWidth: referenceWidth,
+                             widthTolerance: widthTolerance, maximumWavelengthError: maximumWavelengthError)
+    }
+
+    func wavelengthFit(measured raw: [Double]) throws -> WavelengthFit {
         guard raw.count == 128, raw.allSatisfy(\.isFinite), let rawMax = raw.max(),
               rawMax > 500, rawMax < saturation else {
-            throw invalid("The wavelength-reference signal was too weak or saturated.")
+            throw TileCalibrationError.reference("The wavelength-reference signal was too weak or saturated.")
         }
         let measured = raw.map(linearize)
-        let referenceMax = referenceSpectrum.max() ?? 0
         let measuredMax = measured.max() ?? 0
-        guard referenceMax > 500, measuredMax > 500, measuredMax < saturation else {
-            throw invalid("The wavelength-reference signal was too weak or saturated.")
+        guard measuredMax > 500, measuredMax < saturation else {
+            throw TileCalibrationError.reference("The wavelength-reference signal was too weak or saturated.")
         }
-        try Self.validateReferenceWidth(measured, wavelengths: reflectiveWavelengths,
-                                        nominal: referenceWidth, tolerance: widthTolerance)
-        let peakBins = referenceSpectrum.indices.filter { referenceSpectrum[$0] > referenceMax * 0.15 }
-        let measuredShape = measured.map { $0 / measuredMax }
+        let width = try Self.validateReferenceWidth(measured, wavelengths: reflectiveWavelengths,
+                                                    nominal: referenceWidth, tolerance: widthTolerance)
+        return try Self.fitReference(measured, referenceSpectrum: referenceSpectrum, width: width,
+                                     wavelengths: wavelengths, maximumWavelengthError: maximumWavelengthError)
+    }
+
+    // Only factory data determines the reference peak and the search margins.
+    // Reject a damaged table at connection, before asking the operator to use the tile.
+    private static func referencePeak(_ spectrum: [Double], maximumWavelengthError: Double) throws
+        -> (maximum: Double, bins: [Int], maxShift: Double) {
+        guard spectrum.count == 128, spectrum.allSatisfy(\.isFinite),
+              let maximum = spectrum.max(), maximum > 500, (0.1...10).contains(maximumWavelengthError) else {
+            throw TileCalibrationError.configuration("The meter’s stored factory wavelength reference is missing or invalid.")
+        }
+        let bins = spectrum.indices.filter { spectrum[$0] > maximum * 0.15 }
         let maxShift = min(maximumWavelengthError, 8) / 2.5
+        guard let first = bins.first, let last = bins.last, bins.count >= 3,
+              Double(first) >= maxShift, Double(last) + maxShift <= 127 else {
+            throw TileCalibrationError.configuration("The meter’s stored factory wavelength reference peak is incomplete.")
+        }
+        return (maximum, bins, maxShift)
+    }
+
+    static func fitReference(_ measured: [Double], referenceSpectrum: [Double], width: Double,
+                             wavelengths: [Double], maximumWavelengthError: Double) throws -> WavelengthFit {
+        guard measured.count == 128, measured.allSatisfy(\.isFinite), let measuredMax = measured.max(), measuredMax > 0,
+              wavelengths.count == 128, width.isFinite, width > 0 else {
+            throw invalid("Invalid wavelength reference data.")
+        }
+        let (referenceMax, peakBins, maxShift) = try referencePeak(referenceSpectrum, maximumWavelengthError: maximumWavelengthError)
+        let measuredShape = measured.map { $0 / measuredMax }
         let candidates = stride(from: -maxShift, through: maxShift, by: 0.02).map { shift in
             let error = peakBins.reduce(0.0) {
                 let expected = referenceSpectrum[$1] / referenceMax
@@ -812,15 +906,15 @@ struct I1Pro3Factory {
             return (shift, error / Double(peakBins.count))
         }
         guard let best = candidates.min(by: { $0.1 < $1.1 }),
-              abs(best.0) < maxShift - 0.03, best.1 < 0.02,
+              abs(best.0) < maxShift - 0.03, best.1.isFinite,
               let peak = referenceSpectrum.firstIndex(of: referenceMax) else {
-            throw invalid("The wavelength reference disagrees with factory calibration. Reseat the meter and retry.")
+            throw TileCalibrationError.reference("The wavelength reference disagrees with factory calibration. Reseat the meter and retry.")
         }
         let cell = Double(127 - peak)
         guard abs(Self.interpolate(wavelengths, index: cell - best.0) - wavelengths[Int(cell)]) <= maximumWavelengthError else {
-            throw invalid("The wavelength reference drift exceeds the factory limit.")
+            throw TileCalibrationError.reference("The wavelength reference drift exceeds the factory limit.")
         }
-        return best.0
+        return WavelengthFit(shift: best.0, normalizedRMS: sqrt(best.1), peak: measuredMax, widthNM: width)
     }
 
     func ambientGains() throws -> [Double] {
@@ -829,11 +923,11 @@ struct I1Pro3Factory {
 
     static func ambientGains(radianceGains: [Double], factors: [Double]) throws -> [Double] {
         guard radianceGains.count == NativeSpectralGrid.standard.sampleCount, factors.count == radianceGains.count else {
-            throw invalid("The meter’s factory ambient calibration is incomplete.")
+            throw TileCalibrationError.configuration("The meter’s factory ambient calibration is incomplete.")
         }
         let corrected = zip(radianceGains, factors).map(*)
         guard factors.allSatisfy({ $0.isFinite && $0 > 0 }), corrected.allSatisfy({ $0.isFinite && $0 > 0 }) else {
-            throw invalid("The meter’s factory ambient calibration is invalid.")
+            throw TileCalibrationError.configuration("The meter’s factory ambient calibration is invalid.")
         }
         return corrected
     }

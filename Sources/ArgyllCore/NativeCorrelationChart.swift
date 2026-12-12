@@ -150,7 +150,11 @@ public enum NativeCorrelationChart {
     public static func ti3(readings: [NativeMeterReading], meter: String, serial: String?, display: String,
                            displayUUID: String, presetID: String, spectral: Bool,
                            referenceColorimetry: NativeCorrelationReferenceColorimetry = .directUSB,
-                           calibrationCurvesBypassed: Bool = false) throws -> String {
+                           calibrationCurvesBypassed: Bool = false,
+                           patchProtocolID: String = NativePatchProtocol.identifier) throws -> String {
+        guard DirectPatchProtocol(id: patchProtocolID) != nil else {
+            throw ArgumentError.invalid("Unknown measurement patch settings for this chart.")
+        }
         let grid = spectral ? readings.first?.spectralGrid : nil
         let slitFunctionID = readings.first?.slitFunctionID
         let observer = readings.first?.observer ?? NativeObserver.standard.identity
@@ -184,7 +188,7 @@ public enum NativeCorrelationChart {
                      "DEVICE_CLASS \"DISPLAY\"", "COLOR_REP \"RGB_XYZ\"", "DISPLAY \"\(value(display))\"",
                      "KEYWORD \"DISPLAY_UUID\"", "DISPLAY_UUID \"\(value(displayUUID))\"",
                      "KEYWORD \"DISPLAY_PRESET_ID\"", "DISPLAY_PRESET_ID \"\(value(presetID))\"",
-                     "KEYWORD \"\(patchKeyword)\"", "\(patchKeyword) \"\(NativePatchProtocol.identifier)\"",
+                     "KEYWORD \"\(patchKeyword)\"", "\(patchKeyword) \"\(patchProtocolID)\"",
                      "TARGET_INSTRUMENT \"\(value(meter))\"", "KEYWORD \"OBSERVER\"", "OBSERVER \"\(observer.id)\"",
                      "INSTRUMENT_TYPE_SPECTRAL \"\(spectral ? "YES" : "NO")\"", "NORMALIZED_TO_Y_100 \"NO\"",
                      "DISPLAY_TYPE_BASE_ID \"1\"", "DISPLAY_TYPE_REFRESH \"NO\""]

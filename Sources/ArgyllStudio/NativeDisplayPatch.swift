@@ -12,12 +12,16 @@ final class NativeDisplayPatch {
     private let window: NativePatchPanel
     private let content: NativePatchView
     private weak var priorKeyWindow: NSWindow?
-    private var presentation = NativePatchPresentation()
+    private let presentation = NativePatchPresentation()
     private var presentationObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private var wasVisible = false
 
-    static func centeredPatch(in frame: NSRect) -> NSRect {
-        let scale = sqrt(NativePatchProtocol.windowAreaFraction)
+    // Keep the placement target compact so it never covers the measurement controls.
+    // The chosen area applies once the black surround replaces the desktop.
+    var measurementProtocol: DirectPatchProtocol
+
+    static func centeredPatch(in frame: NSRect, area: DirectPatchProtocol.Area = .ten) -> NSRect {
+        let scale = sqrt(area.fraction)
         let width = frame.width * scale
         let height = frame.height * scale
         return NSRect(x: frame.midX - width / 2, y: frame.midY - height / 2, width: width, height: height)
@@ -36,8 +40,10 @@ final class NativeDisplayPatch {
         return displays[number - 1]
     }
 
-    init(screen: NSScreen, level: Double, showsAlignmentTarget: Bool = false, windowLevel: NSWindow.Level = .floating,
+    init(screen: NSScreen, level: Double, measurementProtocol: DirectPatchProtocol,
+         showsAlignmentTarget: Bool = false, windowLevel: NSWindow.Level = .floating,
          onCancel: (() -> Void)? = nil) {
+        self.measurementProtocol = measurementProtocol
         displayID = Self.id(of: screen)
         displayFrame = screen.frame
         alignmentLevel = windowLevel
@@ -80,6 +86,8 @@ final class NativeDisplayPatch {
             try Task.checkCancellation()
             _ = try measurementScreen()
             if let rgb { update(rgb: rgb) }
+            let configuration = measurementProtocol
+            content.area = configuration.area
             content.showsAlignmentTarget = false
             if content.showsSurround {
                 try checkPresentation()
@@ -87,7 +95,7 @@ final class NativeDisplayPatch {
                 try beginPresentation()
             }
             window.displayIfNeeded()
-            try await Task.sleep(for: NativePatchProtocol.settlingTime)
+            try await presentation.settle(for: configuration.delay.duration)
             try checkPresentation()
             wasVisible = true
             let result = try await read()
@@ -182,7 +190,8 @@ final class NativeDisplayPatch {
 }
 
 @MainActor
-struct NativePatchPresentation {
+final class NativePatchPresentation {
+    private var pendingDelay: Task<Void, Error>?
     private enum State { case idle, presenting, interrupted }
     private var state = State.idle
     private let hideCursor: () -> Void
@@ -194,25 +203,43 @@ struct NativePatchPresentation {
         self.restoreCursor = restoreCursor
     }
 
-    mutating func begin() {
+    func begin() {
         guard state == .idle else { return }
         state = .presenting
         hideCursor()
     }
 
-    mutating func interrupt() -> Bool {
+    func interrupt() -> Bool {
         guard state == .presenting else { return false }
         state = .interrupted
+        pendingDelay?.cancel()
         restoreCursor()
         return true
     }
 
-    mutating func end() {
+    func end() {
         _ = interrupt()
         state = .idle
     }
 
-    func check(isVisible: Bool) throws {
+    func settle(for duration: Duration) async throws {
+        try Task.checkCancellation()
+        try check()
+        // Cancel only the wait on focus loss. The caller must still unwind any curve bypass.
+        let delay = Task { try await Task.sleep(for: duration) }
+        pendingDelay = delay
+        defer { pendingDelay = nil }
+        let result = await withTaskCancellationHandler {
+            await delay.result
+        } onCancel: {
+            delay.cancel()
+        }
+        try Task.checkCancellation()
+        try check()
+        try result.get()
+    }
+
+    func check(isVisible: Bool = true) throws {
         guard state == .presenting, isVisible else {
             throw ArgumentError.invalid("The measurement patch was interrupted. Keep it visible and take a fresh reading.")
         }
@@ -238,6 +265,7 @@ private final class NativePatchPanel: NSPanel {
 
 final class NativePatchView: NSView {
     var rgb = SIMD3<Double>(repeating: 1) { didSet { needsDisplay = true } }
+    var area: DirectPatchProtocol.Area = .ten { didSet { if oldValue != area { needsDisplay = true } } }
     var showsSurround = false {
         didSet { if showsSurround != oldValue { needsDisplay = true } }
     }
@@ -247,7 +275,7 @@ final class NativePatchView: NSView {
     override var isOpaque: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let patch = showsSurround ? NativeDisplayPatch.centeredPatch(in: bounds) : bounds
+        let patch = showsSurround ? NativeDisplayPatch.centeredPatch(in: bounds, area: area) : bounds
         if showsSurround {
             NSColor(deviceWhite: 0, alpha: 1).setFill()
             dirtyRect.fill()

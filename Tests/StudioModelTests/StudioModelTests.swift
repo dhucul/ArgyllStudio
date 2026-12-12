@@ -91,6 +91,86 @@ final class StudioModelTests: XCTestCase {
     }
 
     @MainActor
+    func testXDRProfileTimingWarningBeforeColorimeterCapture() throws {
+        guard ProcessInfo.processInfo.environment["ARGYLL_TEST_XDR_PREFLIGHT"] == "1" else {
+            throw XCTSkip("Requires a connected Studio Display XDR for read-only preflight.")
+        }
+        let screen = try XCTUnwrap(NSScreen.screens.first { $0.localizedName == "Studio Display XDR" })
+        let f = try fixture()
+        defer { f.cleanup() }
+        let model = f.model
+        model.directDisplayID = NativeDisplayPatch.id(of: screen)
+        model.nativeWorkflowKind = .calibrateAndProfile
+        model.directInstrument = .colorimeter
+        model.nativeWhitePoint = .d65
+        XCTAssertNil(model.profileTimingWarning)
+        model.directPatchDelay = .minute
+        XCTAssertTrue(model.profileTimingWarning?.contains("30-minute") == true)
+        model.nativeWhitePoint = .native
+        XCTAssertNil(model.profileTimingWarning)
+        model.useI1ProfilerWhiteTarget = true
+        model.i1ProfilerWhiteTarget = .d65
+        XCTAssertNotNil(model.profileTimingWarning)
+        model.directPatchDelay = .long
+        XCTAssertNil(model.profileTimingWarning)
+        model.directPatchDelay = .minute
+        model.nativeWorkflowKind = .profile
+        XCTAssertNil(model.profileTimingWarning)
+        model.nativeWorkflowKind = .calibrateAndProfile
+        model.directInstrument = .spectrometer
+        XCTAssertNil(model.profileTimingWarning)
+        XCTAssertFalse(model.running)
+    }
+
+    @MainActor
+    func testPatchWarningFollowsAppliedCCMXAndCurrentSelection() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let model = f.model
+        model.directInstrument = .colorimeter
+        model.directPatchArea = .quarter
+        model.directPatchDelay = .long
+        func write(_ name: String, _ id: String?) throws -> URL {
+            let url = f.root.appendingPathComponent(name + ".ccmx")
+            let tag = id.map { "ARGYLLSTUDIO_PATCH_PROTOCOL \"\($0)\"" } ?? ""
+            try reviewFixtureCorrection(engine: tag).write(to: url, atomically: true, encoding: .utf8)
+            return url
+        }
+        let old = try write("old", "L10_BLACK_300MS")
+        let matched = try write("matched", "L25_BLACK_5000MS")
+        try model.loadCorrection(old, apply: true)
+        let warning = try XCTUnwrap(model.correctionPatchWarning)
+        XCTAssertTrue(warning.contains("10% area · 300 ms"))
+        XCTAssertTrue(warning.contains("25% area · 5 s"))
+        try model.loadCorrection(matched)
+        XCTAssertEqual(model.correctionPatchWarning, warning)
+        let restored = StudioModel(defaults: f.defaults)
+        restored.directInstrument = .colorimeter
+        XCTAssertEqual(restored.correctionPatchWarning, warning)
+        model.directPatchArea = .ten
+        XCTAssertNotNil(model.correctionPatchWarning)
+        model.directPatchDelay = .brief
+        XCTAssertNil(model.correctionPatchWarning)
+        model.directPatchArea = .quarter
+        XCTAssertNotNil(model.correctionPatchWarning)
+        model.directInstrument = .spectrometer
+        XCTAssertNil(model.correctionPatchWarning)
+        model.directInstrument = .displayPlusHL
+        model.directPatchDelay = .long
+        XCTAssertNotNil(model.correctionPatchWarning)
+        try model.loadCorrection(matched, apply: true)
+        XCTAssertNil(model.correctionPatchWarning)
+        try model.loadCorrection(try write("matched", "L10_BLACK_300MS"), apply: true)
+        XCTAssertNotNil(model.correctionPatchWarning)
+        model.settings.correction = ""
+        XCTAssertNil(model.correctionPatchWarning)
+        try model.loadCorrection(try write("untagged", nil), apply: true)
+        XCTAssertNil(model.correctionPatchWarning)
+        try model.loadCorrection(try write("unsupported", "UNKNOWN"), apply: true)
+        XCTAssertNil(model.correctionPatchWarning)
+    }
+
+    @MainActor
     func testGuidedArgyllMeasurementBlocksNativeCorrectionsAndKeepsArgyllCorrectionsAvailable() throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
         let model = fixture.model
@@ -2763,6 +2843,62 @@ final class WhiteAudit: XCTestCase {
 
 extension StudioModelTests {
     @MainActor
+    func testReferenceConnectionKeepsOriginalIdentityAcrossFailedRetries() async throws {
+        let meter = ReferenceConnection()
+        var closes = 0
+        func attempt(_ serial: UInt32?) async throws {
+            try await meter.connect(open: {
+                guard let serial else { throw NSError(domain: "USB", code: 2) }
+                return serial
+            }, validate: { _ in }, close: { closes += 1 })
+        }
+        try await attempt(42)
+        for serial: UInt32? in [nil, 0, 41] {
+            do { try await attempt(serial); XCTFail("Expected reconnect error") }
+            catch TileCalibrationError.connection { }
+            XCTAssertEqual(meter.serial, 42)
+        }
+        do {
+            try await meter.connect(open: { throw CancellationError() }, validate: { _ in }, close: { closes += 1 })
+            XCTFail("Expected cancellation")
+        } catch is CancellationError { }
+        try await attempt(42)
+        XCTAssertEqual(closes, 4)
+        XCTAssertEqual(meter.serial, 42)
+    }
+
+    @MainActor
+    func testRecoveryGuidanceMatchesFailure() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let cases: [(TileCalibrationError, String)] = [(.storage("write failed"), "folder"),
+            (.configuration("invalid factory"), "settings"), (.connection("USB"), "Reconnect"),
+            (.reference("bad reference"), "Reseat")]
+        for (failure, hint) in cases {
+            f.model.retryTileCalibration(failure, correlation: .verificationTile)
+            XCTAssertEqual(f.model.nativeCorrelationStage, .verificationTile)
+            XCTAssertEqual(f.model.error, failure.localizedDescription)
+            XCTAssertTrue(f.model.currentTitle.contains(hint))
+        }
+    }
+
+    @MainActor
+    func testRejectedTileReturnsToRequestedStage() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let failure = ArgumentError.invalid("Reference shape mismatch")
+        f.model.retryTileCalibration(failure)
+        XCTAssertEqual(f.model.directStage, .tile)
+        XCTAssertEqual(f.model.error, failure.localizedDescription)
+        XCTAssertTrue(f.model.log.contains("Calibration rejected"))
+        for stage in [NativeCorrelationStage.tile, .verificationTile] {
+            f.model.retryTileCalibration(failure, correlation: stage)
+            XCTAssertEqual(f.model.nativeCorrelationStage, stage)
+        }
+        XCTAssertTrue(f.model.readings.isEmpty)
+    }
+
+    @MainActor
 
     func testWhiteAuditMatchesOnlyComparableWhiteHistory() throws {
         let f = try fixture()
@@ -2770,14 +2906,14 @@ extension StudioModelTests {
         f.model.measurementMode = .direct
         func save(
             _ y: Double, grid: NativeSpectralGrid = .standard, gamma: String? = "gamma",
-            correction: String? = nil, calibration: UUID
+            correction: String? = nil, shift: Double = -0.04, calibration: UUID
         ) throws {
             let sample = NativeMeterReading(
                 x: y * 0.95, y: y, z: y * 1.09, spectrum: [], spectralGrid: grid,
                 minimumChromaticityLuminance: 0.2
             ).recorded(
                 with: .spectrometer(
-                    calibrationID: calibration, shift: 0, tileTemperature: 24, boardTemperature: 25,
+                    calibrationID: calibration, shift: shift, tileTemperature: 24, boardTemperature: 25,
                     previewPeak: 2456, ticks: 200, seconds: 0.06, frames: 17, retries: 0, shield: 108))
             let copy = try JSONDecoder().decode(NativeMeterReading.self, from: JSONEncoder().encode(sample))
             var row = WhiteReading(native: copy, instrument: DirectInstrument.spectrometer.rawValue)
@@ -2794,7 +2930,9 @@ extension StudioModelTests {
         try save(120, calibration: tile)
         XCTAssertTrue(f.model.whiteRepeatNotice?.contains("Δu′v′") == true)
         XCTAssertFalse(f.model.whiteRepeatNotice?.contains("outside") == true)
-        try save(126, calibration: UUID())
+        try save(126, shift: 0.36, calibration: UUID())
+        XCTAssertTrue(f.model.whiteRepeatNotice?.contains("detector samples") == true)
+        XCTAssertEqual(f.model.readings.last?.directWhite?.wavelengthShift, 0.36)
         XCTAssertTrue(f.model.whiteRepeatNotice?.contains("outside") == true)
         XCTAssertTrue(f.model.whiteRepeatNotice?.contains("new tile") == true)
         try save(120, grid: .fine, gamma: "other", correction: "ccmx", calibration: tile)
@@ -2808,5 +2946,96 @@ extension StudioModelTests {
         let reloaded = StudioModel(defaults: f.defaults)
         XCTAssertEqual(reloaded.whiteRepeatNotice, f.model.whiteRepeatNotice)
         XCTAssertEqual(reloaded.readings, f.model.readings)
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testSharedChartSettingsAndTileLifetime() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let model = f.model
+        let display = "Studio Display XDR"
+        let automatic = model.resolvedPatchProtocol(displayName: display)
+        XCTAssertEqual(automatic.id, "L25_BLACK_5000MS")
+        XCTAssertEqual(model.resolvedPatchProtocol(displayName: "Studio Display"), .legacy)
+        model.directPatchArea = .ten
+        XCTAssertEqual(model.resolvedPatchProtocol(displayName: display).id, "L10_BLACK_5000MS")
+        model.directPatchDelay = .brief
+        XCTAssertEqual(model.resolvedPatchProtocol(displayName: display), .legacy)
+        model.directPatchArea = nil
+        model.directPatchDelay = .minute
+        let slow = model.resolvedPatchProtocol(displayName: display)
+        XCTAssertEqual(slow.id, "L25_BLACK_60000MS")
+        for count in [NativeCorrelationChart.patches.count, MonitorCharacterization.chart.count + MonitorCharacterization.holdout.count] {
+            XCTAssertNoThrow(try automatic.validateSpectrometerChart(minimumReadings: count))
+            XCTAssertThrowsError(try slow.validateSpectrometerChart(minimumReadings: count))
+        }
+        XCTAssertNoThrow(try slow.validateSpectrometerChart(minimumReadings: 10))
+    }
+
+    @MainActor
+    func testDirectPatchChoicesPersistAndAutomaticFollowsDisplay() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let model = f.model
+        XCTAssertNil(model.directPatchArea)
+        XCTAssertNil(model.directPatchDelay)
+        XCTAssertEqual(DirectPatchProtocol.automatic(displayName: "Studio Display XDR").id, "L25_BLACK_5000MS")
+        for name in ["Studio Display", "Pro Display XDR", nil] {
+            XCTAssertEqual(DirectPatchProtocol.automatic(displayName: name), .legacy)
+        }
+        model.measurementMode = .direct
+        model.directPatchArea = .half
+        model.directPatchDelay = .medium
+        let snapshot = model.directPatchSettings
+        XCTAssertEqual(snapshot.presentation.id, "L50_BLACK_2000MS")
+        let restored = StudioModel(defaults: f.defaults)
+        XCTAssertEqual(restored.directPatchSettings.presentation, snapshot.presentation)
+        model.directPatchArea = nil
+        model.directPatchDelay = nil
+        XCTAssertEqual(model.directPatchSettings.presentation, model.automaticPatchProtocol)
+        XCTAssertEqual(snapshot.presentation.id, "L50_BLACK_2000MS")
+        XCTAssertNil(StudioModel(defaults: f.defaults).directPatchArea)
+        f.defaults.set("140", forKey: "directPatchArea")
+        f.defaults.set("invalid", forKey: "directPatchDelay")
+        let fallback = StudioModel(defaults: f.defaults)
+        XCTAssertNil(fallback.directPatchArea)
+        XCTAssertNil(fallback.directPatchDelay)
+    }
+
+    @MainActor
+    func testAreaAndTimingChangesKeepHistoryAndBlockMixedWhiteComparisons() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let m = f.model
+        m.measurementMode = .direct
+        let sample = NativeMeterReading(x: 115, y: 120, z: 130, spectrum: [], minimumChromaticityLuminance: 0.2)
+        func save(_ config: DirectPatchProtocol, legacy: Bool = false) throws {
+            var row = WhiteReading(native: sample, instrument: DirectInstrument.spectrometer.rawValue)
+            if !legacy { row.patchProtocolID = config.id }
+            row.directWhite = DirectWhiteConditions(display: "d", preset: "p", profile: "icc", gamma: "g",
+                bypass: false, serial: "42", grid: .standard, exposure: .standard, slit: nil, correction: nil,
+                sample: sample, presentation: config)
+            try m.saveReading(row)
+        }
+        try save(.legacy, legacy: true)
+        m.directPatchArea = .quarter
+        XCTAssertNil(m.whitePointReading)
+        try save(.init(area: .quarter, delay: .brief))
+        XCTAssertTrue(m.whiteRepeatNotice?.contains("patch area") == true)
+        XCTAssertFalse(m.whiteRepeatNotice?.contains("Δu′v′") == true)
+        m.directPatchDelay = .long
+        XCTAssertNil(m.whitePointReading)
+        try save(m.directPatchSettings.presentation)
+        XCTAssertTrue(m.whiteRepeatNotice?.contains("settling time") == true)
+        try save(m.directPatchSettings.presentation)
+        XCTAssertTrue(m.whiteRepeatNotice?.contains("Δu′v′") == true)
+        let rows = StudioModel(defaults: f.defaults).readings
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertEqual(rows.first?.recordedPatch, .legacy)
+        XCTAssertEqual(rows.last?.recordedPatch?.id, "L25_BLACK_5000MS")
+        let csv = WhiteReading.csv(rows).components(separatedBy: "\n")
+        XCTAssertTrue(csv[0].hasSuffix(",Patch area %,Settling ms"))
+        XCTAssertTrue(csv[1].hasSuffix(",10,300"))
+        XCTAssertTrue(csv[4].hasSuffix(",25,5000"))
     }
 }

@@ -67,7 +67,9 @@ struct CorrectionsView: View {
                 }
             }
             switch model.correctionSettings.source {
-            case .direct: nativeMeasurementControls
+            case .direct:
+                nativeMeasurementControls
+                DirectPatchControls(model: model)
             case .files: inputFiles
             case .instrument: measurementControls
             }
@@ -404,8 +406,8 @@ struct CorrectionsView: View {
                 if let identifier = document.referenceSlitFunctionID {
                     LabeledContent("Reference slit correction", value: "Applied").font(.system(size: 11)).help(identifier)
                 }
-                if document.referencePatchProtocolID == NativePatchProtocol.identifier {
-                    LabeledContent("Patch setup", value: "L10 on black · 300 ms").font(.system(size: 11))
+                if let id = document.referencePatchProtocolID {
+                    LabeledContent("Patch setup", value: DirectPatchProtocol(id: id)?.label ?? id).font(.system(size: 11))
                 }
                 if let matrix = document.matrix {
                     Grid(alignment: .trailing, horizontalSpacing: 25, verticalSpacing: 8) {

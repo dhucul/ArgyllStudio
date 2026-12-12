@@ -155,3 +155,32 @@ extension DirectPatchPlanTests {
         XCTAssertNil(bright.corrected.chromaticityX)
     }
 }
+
+extension DirectPatchPlanTests {
+    func testPatchIdentifiersAndGreyscaleMetadata() throws {
+        XCTAssertEqual(NativePatchProtocol.identifier, "L10_BLACK_300MS")
+        XCTAssertEqual(NativePatchProtocol.settlingTime, .milliseconds(300))
+        XCTAssertEqual(NativePatchProtocol.windowAreaFraction, 0.1)
+        XCTAssertNil(DirectPatchProtocol(id: "L50_BLACK_0MS"))
+        XCTAssertNil(DirectPatchProtocol(id: "L100_BLACK_300MS"))
+        var ids = Set<String>()
+        for area in DirectPatchProtocol.Area.allCases {
+            for delay in DirectPatchProtocol.Delay.allCases {
+                let config = DirectPatchProtocol(area: area, delay: delay)
+                XCTAssertTrue(ids.insert(config.id).inserted)
+                XCTAssertEqual(DirectPatchProtocol(id: config.id), config)
+            }
+        }
+        let sample = NativeMeterReading(x: 30, y: 32, z: 33, spectrum: [], minimumChromaticityLuminance: 0.2)
+        var row = WhiteReading(native: sample, instrument: "Meter")
+        let unknown = row
+        row.patchProtocolID = DirectPatchProtocol(area: .full, delay: .extended).id
+        let labelled = GreyscaleReading(percent: 50, reading: row).reading
+        let restored = try JSONDecoder().decode([WhiteReading].self, from: JSONEncoder().encode([unknown, labelled]))
+        XCTAssertNil(restored.first?.recordedPatch)
+        XCTAssertEqual(restored.last?.recordedPatch?.id, "L100_FULL_10000MS")
+        let csv = WhiteReading.csv(restored).components(separatedBy: "\n")
+        XCTAssertTrue(csv[1].hasSuffix(",,,"))
+        XCTAssertTrue(csv[2].hasSuffix(",100,10000,50"))
+    }
+}

@@ -105,10 +105,12 @@ package struct DirectWhiteConditions: Codable, Equatable {
     package let patchProtocol: String
     package let photometricY: Double
     package let tileCalibration: UUID?
+    package let wavelengthShift: Double?
 
     package init(display: String, preset: String, profile: String, gamma: String?, bypass: Bool,
                  serial: String?, grid: NativeSpectralGrid?, exposure: NativeDisplayExposure?,
-                 slit: String?, correction: String?, sample: NativeMeterReading) {
+                 slit: String?, correction: String?, sample: NativeMeterReading,
+                 presentation: DirectPatchProtocol = .legacy) {
         self.display = display
         self.preset = preset
         self.profile = profile
@@ -119,12 +121,14 @@ package struct DirectWhiteConditions: Codable, Equatable {
         self.exposure = exposure
         self.slit = slit
         self.correction = correction
-        patchProtocol = NativePatchProtocol.identifier
+        patchProtocol = presentation.id
         photometricY = sample.photometricY
-        if case .spectrometer(let id, _, _, _, _, _, _, _, _, _) = sample.acquisition {
+        if case .spectrometer(let id, let shift, _, _, _, _, _, _, _, _) = sample.acquisition {
             tileCalibration = id
+            wavelengthShift = shift
         } else {
             tileCalibration = nil
+            wavelengthShift = nil
         }
     }
 }
@@ -155,6 +159,11 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     // Only present for actual full-scale, neutral Direct USB measurements.
     // Older records cannot establish these conditions from their method labels.
     package var directWhite: DirectWhiteConditions?
+    // Older versions only saved a protocol alongside full-white readings.
+    package var patchProtocolID: String?
+    package var recordedPatch: DirectPatchProtocol? {
+        (directWhite?.patchProtocol ?? patchProtocolID).flatMap(DirectPatchProtocol.init(id:))
+    }
 
     public var luminanceUnit: String { observer == "1931_2" ? "cd/m²" : observer == nil ? "Y · observer unrecorded" : "Y · selected CMF" }
     public var uvPrime: SIMD2<Double>? { chromaticityReliable == false ? nil : Chromaticity.uvPrime(x: x, y: y) }
@@ -187,9 +196,12 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         func cell(_ value: String) -> String {
             value.rangeOfCharacter(from: CharacterSet(charactersIn: ",\n\r\"")) != nil ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
         }
+        let includePatch = readings.contains { $0.recordedPatch != nil }
         let includeLevel = readings.contains { $0.greyscalePercent != nil }
         let includeBelow = includeLevel || readings.contains { $0.isBelowMeterLuminanceRange == true }
-        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K,Over range" + (includeBelow ? ",Below range" : "") + (includeLevel ? ",Greyscale %\n" : "\n")
+        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K,Over range" + (includeBelow ? ",Below range" : "")
+            + (includePatch ? ",Patch area %,Settling ms" : "")
+            + (includeLevel ? ",Greyscale %\n" : "\n")
         return header + readings.map { reading in
             let original = [formatter.string(from: reading.date), reading.method ?? "Spot measurement", reading.observerDescription,
              reading.observerSHA256 ?? "", String(reading.luminance), reading.luminanceUnit,
@@ -202,7 +214,13 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
             let derived = [uv?.x, uv?.y, prime?.x, prime?.y, reading.d65DeltaUVPrime, approximateCCT]
             let overRange = reading.isAboveMeterLuminanceRange.map { $0 ? "Yes" : "No" } ?? ""
             let belowRange = reading.isBelowMeterLuminanceRange.map { $0 ? "Yes" : "No" } ?? ""
-            let level = (includeBelow ? [belowRange] : []) + (includeLevel ? [reading.greyscalePercent.map(String.init) ?? ""] : [])
+            var level = includeBelow ? [belowRange] : []
+            if includePatch {
+                let patch = reading.recordedPatch
+                level.append(patch.map { String($0.area.rawValue) } ?? "")
+                level.append(patch.map { String($0.delay.rawValue) } ?? "")
+            }
+            if includeLevel { level.append(reading.greyscalePercent.map(String.init) ?? "") }
             let columns = original + derived.map { $0.map { String($0) } ?? "" } + [overRange] + level
             return columns.map(cell).joined(separator: ",")
         }.joined(separator: "\n")

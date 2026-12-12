@@ -54,6 +54,7 @@ struct DirectPatchSettings: Equatable {
     let bypass: Bool
     let grid: NativeSpectralGrid?
     let exposure: NativeDisplayExposure?
+    let presentation: DirectPatchProtocol
 
     private var details: [String] {
         var parts: [String] = []
@@ -63,7 +64,7 @@ struct DirectPatchSettings: Equatable {
         return parts
     }
 
-    var label: String { ([plan.label] + details).joined(separator: " · ") }
+    var label: String { ([plan.label, presentation.label] + details).joined(separator: " · ") }
 
     var method: String {
         // GreyscaleReading adds the individual level when it commits each row.
@@ -95,6 +96,7 @@ struct GreyscaleReading: Identifiable {
             let matches = zip(indices, levels).allSatisfy { i, level in
                 let row = history[i]
                 return row.greyscaleSequenceID == nil && row.greyscalePercent == level &&
+                    row.patchProtocolID == white.patchProtocolID &&
                     row.instrumentName == white.instrumentName && row.source == white.source &&
                     row.observer == white.observer && row.observerSHA256 == white.observerSHA256 &&
                     row.correctionPath == white.correctionPath && captureMethod(row) == method &&

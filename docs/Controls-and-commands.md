@@ -1,4 +1,4 @@
-# Argyll Studio 1.3.48 controls and commands
+# Argyll Studio 1.3.49 controls and commands
 
 Command flags are case sensitive and belong to individual tools. A flag in one tool can mean something completely different in another.
 
@@ -94,7 +94,11 @@ The summary shows the 100% white patch. The table and CSV keep all ten measureme
 
 When reopening earlier history, the app groups ten consecutive matching levels into a sequence. Incomplete older runs remain in history as individual readings. Deleting a newer spot reading restores the preceding sequence if it is the latest remaining result. If you delete the white row, the summary shows the last remaining patch and its range warning when applicable.
 
-**Repeating a white check.** Use a neutral 100% patch. Direct USB checks the display, preset, ICC profile and readable video curves during the session. Restart if the setup changes. The result card compares consecutive recorded full whites when the meter, display, observer, processing and curve settings match. It flags a change above 0.0008 Δu′v′ or 3% in luminance and identifies a fresh tile calibration. Older records without setup details are skipped. Raw exposure details and the corresponding reading ID are in `spectra.json`.
+**i1Pro3 Plus tile calibration.** Fully open the cover of the matching white tile and seat the meter firmly. Direct USB checks each of the three LED exposures against the factory reference after fitting the wavelength offset. The app rejects a calibration if even one normalized root mean square (RMS) error exceeds 3%, if the three offsets span more than 0.12 detector samples, or if a factory width or drift check fails. The 3% shape limit is a Studio setting evaluated with archived captures from one meter. A genuine positive or negative shift can pass. If the app rejects a calibration, check the aperture and tile, reseat the meter and retry. A failed attempt clears the previous calibration. Repeated rejection warrants a check with the manufacturer's diagnostics.
+
+**Calibration records.** Each Direct USB wavelength and dark calibration attempt that reaches capture writes a separate `tile-calibration-<UUID>.json` in the session folder. This covers display, ambient, printed swatches and CCMX reference checks. The file records the meter serial, reference data, raw dark and LED packets, timing and available fit results. Each burst stores its frames as Base64, with 268 bytes per complete frame. An accepted wavelength fit has an `acceptedShift`. A rejected attempt records the failure and retains available packets. The file describes the wavelength and dark step only. Further reflective white and display checks can still fail. A write error prevents use of the new calibration. Match the UUID to the calibration ID in the session log or in the spectrometer acquisition details in `spectra.json`.
+
+**Repeating a white check.** Use a neutral 100% patch. Direct USB checks the display, preset, ICC profile and readable video curves during the session. Restart if the setup changes. The result card compares consecutive recorded full whites when the meter, display, observer, processing and curve settings match. It flags a change above 0.0008 Δu′v′ or 3% in luminance and identifies a fresh tile calibration. When both records contain a wavelength offset, the card shows the previous and current offsets in detector samples. Older records without setup details are skipped. Raw exposure details and the corresponding reading ID are in `spectra.json`.
 
 **Repeated chart whites.** Calibration and CCMX reject individual whites farther than 0.0008 Δu′v′ or 3% in Y from their group mean. Shadow refinement and installed D65 verification use 0.00075 and 0.5%. These are application checks. They do not certify meter accuracy.
 
@@ -110,7 +114,19 @@ The i1Pro3 Plus **Extended dark patches** setting increases detector sampling to
 
 ## Display patches (Direct USB)
 
-Direct USB display measurements use the same centered 10% area patch on black for spot reads, calibration charts, both meter passes in CCMX capture, and optical ICC verification. The center crossbar is shown for placement. The app clears it before the first read, keeps the black surround visible through each automated chart, and waits 300 ms after presenting each patch before sampling. Press Esc to stop while the surround covers the selected display.
+**Patch area and settling time.** For new Direct USB white point, greyscale, calibration, profile and CCMX captures, Automatic uses 25% area and a 5-second wait on Studio Display XDR. Other displays default to 10% and 300 ms. You can select 10%, 25%, 50% or full screen and wait 300 ms, 2, 5, 10 or 60 seconds. Manual choices persist across displays and sessions. Select Automatic to follow the display again.
+
+The compact crosshair is for placement. During measurement it disappears and the centered patch covers the chosen area, with black outside it. A 25% area window fills half the width and half the height. Leave the white signal at 100% to measure white. The wait applies before every reading, including each greyscale level and curve bypass probe. Press Esc to stop. A long delay can add several minutes to a sequence.
+
+Give the screen and meter time to stabilize. The delay does not guarantee a steady first reading. Compare repeated readings with the same area, wait and display settings. History, CSV exports and session data record area and settling time. Older readings show those settings only when the recorded protocol identifies them.
+
+Each chart keeps one area and delay for all ramps, probes and verification patches. Both CCMX charts and the independent reference white check share these settings. The app records them in the session report or paired TI3 charts and the resulting CCMX. Choose a shorter wait if the chart delays alone would consume the spectrometer’s 30-minute tile calibration.
+
+When a selected CCMX records a different area or delay, the Direct USB measurement and calibration panels show both settings. The app keeps your selection. For a closer comparison, match the settings or capture a new CCMX. Files without recognizable patch settings cannot be compared.
+
+Installed-profile verification reuses the settings recorded during calibration, including 10% and 300 ms for earlier tagged profiles. When the original settings are missing or unsupported, the app can install the profile but skips the optical check and explains why.
+
+On Studio Display XDR, optical verification of a calibrated D65 ICC uses the i1Pro 3 Plus, even for profiles created with a colorimeter. A full check can take up to 70 readings. A 60-second delay can exhaust the 30-minute tile calibration. Studio warns before capture and offers **Cancel** or **Install without verification** before changing the display. To run the full check, create a new profile with a shorter delay. Automatic uses five seconds on this display. Meter acquisition and placement add time to each run.
 
 The pointer is hidden during presentation and restored when it ends. The app discards interrupted captures if the patch becomes hidden, the active Space changes, or Argyll Studio loses focus. CCMX fitting requires matching patch protocol tags when either chart declares one. Older ICCs can still be installed. Optical verification requires a calibration recorded with the current patch protocol.
 
