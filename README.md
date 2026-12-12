@@ -12,11 +12,17 @@ Requires macOS 14 or later. Building from source requires Swift 6 and the Xcode 
 
 Use **Import i1Profiler measurements** in that panel or in **Calibration → Direct USB** to compare against a saved i1Profiler Display Measurements (`.dmxf`) file. Capture both sets with the same meter, display preset, and patch setup. The app pairs matching RGB patches at 8-bit precision and reports CIE 1931 XYZ, luminance differences, and Δu′v′ where chromaticity is usable. Calibration compares the profiled and verification patches.
 
+**ArgyllCMS spot measurements.** When the automatic white patch is enabled, Studio waits for `dispwin` to report full white and lets it settle for 300 ms before starting `spotread`, including one-shot mode. If no confirmation arrives within 15 seconds the session stops. For a separately prepared white, turn off the automatic patch.
+
 **Automatic greyscale sequence.** In **White point → Direct USB**, tick **Automatic greyscale sequence**. In **Calibration → Direct USB**, choose **Automatic greyscale sequence** under **Workflow**. Start a session and calibrate on the tile if prompted. Align the meter on the white crossbar, click **Measure greyscale**, and leave it in place through all ten neutral signal levels.
 
 **100% → 75% → 50% → 25% → 10% → 5% → 3% → 2% → 1% → 0%**
 
-The summary shows the 100% white patch. The table and CSV keep all ten measurements in capture order. Below 0.2 cd/m², i1Pro3 Plus readings carry a **Below range** flag. Y remains a raw estimate and can be negative near black. The app leaves x, y and CCT blank in the CSV for those patches. Extended exposure does not change this limit.
+The summary shows the 100% white patch. The table and CSV keep all ten measurements in capture order. Below 0.2 cd/m², i1Pro3 Plus readings carry a **Below range** flag. Y remains a raw estimate and can be negative near black. The app leaves x, y and CCT blank in the CSV for those patches. Extended exposure does not change this limit. Spot-only CSV exports also include **Below range** when a reading falls below the meter’s minimum.
+
+**Repeating a white check.** Use a neutral 100% patch. Direct USB checks the display, preset, ICC profile and readable video curves during the session. Restart if the setup changes. The result card compares consecutive recorded full whites when the meter, display, observer, processing and curve settings match. It flags a change above 0.0008 Δu′v′ or 3% in luminance and identifies a fresh tile calibration. Older records without setup details are skipped. Raw exposure details and the corresponding reading ID are in `spectra.json`.
+
+**Repeated chart whites.** Calibration and CCMX reject individual whites farther than 0.0008 Δu′v′ or 3% in Y from their group mean. Shadow refinement and installed D65 verification use 0.00075 and 0.5%. These are application checks. They do not certify meter accuracy.
 
 **Switching settings during a White point session.** Change between a single patch and automatic greyscale, or adjust the patch level, colour, exposure, grid or curve bypass. The current result clears immediately. Choose **Show patch** if the patch is closed, then take the next measurement. The meter stays calibrated. Earlier readings remain in **Reading history**. The Calibration tab also clears its greyscale result when you change the meter, display, exposure or grid, even when White point uses a different measurement method.
 
@@ -24,7 +30,7 @@ The summary shows the 100% white patch. The table and CSV keep all ten measureme
 
 The black patch blends into the surround. Press Esc to stop early. The results table shows each measured level and offers **Export greyscale CSV**. A dash means colour data is unavailable. The session also saves the readings in history and the patch RGB values in **spectra.json**. Turn off the White point checkbox to return to your previous manual level and colour. The Calibration workflow measures the current display without changing curves or creating an ICC. The sequence stops if the display, preset or active ICC changes unexpectedly. Restore the original setup and start a new sequence to get a complete set.
 
-With an emissive slit profile loaded, **Calibration** reports the corrected values and retains the baseline below the meter’s usable range. **White point** reports the baseline for comparison. Both workflows keep both spectra in **spectra.json**. If the readings archive fails to save, choose **Retry saving readings**. The measured rows remain in history and the greyscale export during recovery.
+With an emissive slit profile loaded, **White point** and **Calibration** both report the corrected value within the meter’s usable range. White point also shows the uncorrected baseline. Earlier history marked **Slit baseline** contains uncorrected values. Both workflows keep both spectra in **spectra.json**. If the readings archive fails to save, choose **Retry saving readings**. The measured rows remain in history and the greyscale export during recovery.
 
 In **White point** or **Calibration**, select **i1Profiler-inspired · Extended dark patches** from the i1Pro 3 Plus exposure menu to collect about six seconds of detector data when the meter preview indicates a dim patch. Standard exposure is the default. The exposure choice is saved with Direct USB spot readings, greyscale levels and calibration reports.
 
@@ -51,7 +57,9 @@ Build the native `.pkg` installer with:
 bash scripts/build-installer.sh
 ```
 
-The current release is **1.3.47** (build 53). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.47-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+The current release is **1.3.48** (build 54). On Apple Silicon the command creates `installer/ArgyllStudio-1.3.48-arm64.pkg` and its SHA-256 checksum. Open the package to install **Argyll Studio.app** in **/Applications**. The installer requires macOS 14 or later and the architecture included in the package. Close Argyll Studio before updating it.
+
+Version 1.3.48 compares consecutive Direct USB white readings and flags changes in measurement settings, profiles and available display curves. Calibration and reference checks reject unstable groups of whites. White point and Calibration use the same in-range slit correction. The ArgyllCMS spot workflow waits for the white patch to settle before starting the meter.
 
 Version 1.3.47 clears the current result when you switch between a single patch and automatic greyscale or change measurement settings. You can keep the session open and retain previous readings in history. Partial greyscale exports show the number of levels available.
 
@@ -65,7 +73,7 @@ Version 1.3.41 warns before discarding unsaved reading archives, preserves previ
 
 The Direct USB **Spectrum grid** setting is shared by **White point**, **Calibration**, and **Corrections → CCMX → Direct USB**. Choose **Standard · 10 nm** or **Fine grid · 3.33 nm** with the i1Pro3 Plus. Calibration and Direct USB reference captures hold the selected grid for the whole session. A new CCMX records its reference grid and keeps the fitted matrix when you change the setting.
 
-The fine grid reports wavelength samples every 3.33 nm. X-Rite specifies 10 nm optical resolution and a luminance range of 0.2–5,000 cd/m² on a typical LCD. In **White point → Direct USB**, the app withholds i1Pro 3 Plus chromaticity below the minimum and flags readings above the maximum. The flag stays with the reading in history and in the CSV’s **Over range** column. A blank cell indicates that range status is unavailable. [X-Rite i1Pro 3 Plus specification](https://www.caldera.com/wp-content/uploads/2023/10/X-Rite_i1Pro3_Plus.pdf)
+The fine grid reports wavelength samples every 3.33 nm. X-Rite specifies 10 nm optical resolution and a luminance range of 0.2–5,000 cd/m² on a typical LCD. In **White point → Direct USB**, the app withholds i1Pro 3 Plus chromaticity and CCT outside this range and flags readings above the maximum. The flag stays with the reading in history and in the CSV’s **Over range** column. A blank cell indicates that range status is unavailable. [X-Rite i1Pro 3 Plus specification](https://www.caldera.com/wp-content/uploads/2023/10/X-Rite_i1Pro3_Plus.pdf)
 
 Direct USB display reads use a centered patch covering 10% of the selected screen with a black surround. Use the crossbar to place the meter. The app clears the crossbar and waits 300 ms before sampling each patch. Press Esc to stop an active chart or reading.
 
@@ -119,7 +127,7 @@ The app displays D50 Lab with the selected observer. **Show saved spectra** open
 
 Expand **i1Profiler print tools** to see Status T cyan, magenta, and yellow density estimates and visual density. Measure an unprinted part of the same sheet and click **Use latest as paper reference**. Later readings taken with the same M condition and slit correction show paper-relative densities. The reference swatch ID is saved in `swatches.json`. [ANSI/ISO 5-3 spectral products](https://law.resource.org/pub/us/cfr/ibr/001/aimm.it2.18.1996.pdf)
 
-The same section offers **Printed chart strip scan**. Choose the matching Argyll `.ti2` layout for a printed target or generate a US Letter or A4 target and print its TIFF at actual size. Start the scan and follow the ArgyllCMS console prompts. The app saves XYZ and spectra in `strip.ti3` and counts the measurable patches in the layout.
+The same section offers **Printed chart strip scan**. Choose the matching Argyll `.ti2` layout for a printed target or generate a US Letter or A4 target and print its TIFF at actual size. Start the scan and follow the ArgyllCMS console prompts. The app checks generated layouts before marking a chart ready and includes padded slots when checking strip lengths. It saves XYZ and spectra in `strip.ti3` and counts the measurable patches in the layout.
 
 After saving a partial result through the console, choose **Resume last scan** in the same app session. ArgyllStudio checks the original meter’s factory serial and reuses the original M0–M3 condition. You can reconnect that meter to a different USB port. The resumed measurements are saved in a new session folder. [ArgyllCMS chartread](https://www.argyllcms.com/doc/chartread.html)
 
@@ -216,7 +224,7 @@ Single-key prompts are supported through a real pseudo-terminal with a controlli
 
 ## Files and preferences
 
-Guided session outputs default to `~/Documents/ArgyllStudio` (configurable). Settings and recent white readings use macOS UserDefaults for `local.argyllstudio.app`. Guided sessions retain their settings, exact command plan, measurement files, and a uniquely named complete log. Command lab writes a uniquely named log to its working folder. The live console is bounded to keep the UI responsive; the on-disk log retains the full output.
+Guided session outputs default to `~/Documents/ArgyllStudio` (configurable). Settings and recent white readings use macOS UserDefaults for `local.argyllstudio.app`. Guided sessions retain their settings, exact command plan, measurement files, and a uniquely named complete log. Command lab writes a uniquely named log to its working folder. The app limits the live console to keep the UI responsive and writes the full session output to disk. Display reports, dispwin commands, help and discovery use a 1 MiB limit per complete output buffer. If a tool exceeds that limit, the app stops it and reports the error.
 
 Calibration can change the loaded video curves while it runs, including if it is interrupted. **Profiles → Reload installed calibration** restores the curves from the currently installed profile. The app does not automatically install profiles or silently restore curves after a measurement.
 

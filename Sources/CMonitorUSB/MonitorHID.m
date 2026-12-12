@@ -5,6 +5,9 @@
 @property NSCondition *condition;
 @property NSData *reply;
 @property BOOL waiting;
+@property BOOL sending;
+@property IOReturn sendResult;
+@property (nonatomic, copy) NSData *outgoing;
 @property BOOL disconnected;
 @property BOOL failed;
 @end
@@ -28,6 +31,18 @@ static void InputReport(void *context, IOReturn result, void *sender, IOHIDRepor
         state.waiting = NO;
         [state.condition signal];
     }
+    [state.condition unlock];
+}
+
+static void OutputSent(void *context, IOReturn result, void *sender, IOHIDReportType type,
+                       uint32_t reportID, uint8_t *bytes, CFIndex length) {
+    MeterReports *state = (__bridge MeterReports *)context;
+    [state.condition lock];
+    state.sending = NO;
+    state.sendResult = result;
+    state.outgoing = nil;
+    if (result != kIOReturnSuccess) state.failed = YES;
+    [state.condition signal];
     [state.condition unlock];
 }
 
@@ -87,7 +102,7 @@ static void DeviceRemoved(void *context, IOReturn result, void *sender) {
 }
 
 - (NSData *)exchange:(NSData *)report timeout:(NSTimeInterval)timeout error:(NSError **)error {
-    if (report.length != 64) {
+    if (report.length != 64 || !isfinite(timeout) || timeout <= 0) {
         if (error) *error = HIDError(@"Invalid colorimeter output report.");
         return nil;
     }
@@ -97,16 +112,36 @@ static void DeviceRemoved(void *context, IOReturn result, void *sender) {
         if (error) *error = HIDError(@"The USB colorimeter connection was interrupted. Start a new session.");
         return nil;
     }
+    if (_reports.waiting || _reports.sending) {
+        [_reports.condition unlock];
+        if (error) *error = HIDError(@"A colorimeter exchange is already in progress.");
+        return nil;
+    }
+    // The cancel handler retains the context and any outstanding report until callbacks drain.
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    _reports.outgoing = report;
+    NSData *outgoing = _reports.outgoing;
+    _reports.sending = YES;
+    _reports.sendResult = kIOReturnTimeout;
     _reports.reply = nil;
     _reports.waiting = YES;
     [_reports.condition unlock];
-    IOReturn sent = IOHIDDeviceSetReport(_device, kIOHIDReportTypeOutput, 9, report.bytes, report.length);
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    IOReturn queued = IOHIDDeviceSetReportWithCallback(_device, kIOHIDReportTypeOutput, 9,
+        outgoing.bytes, outgoing.length, timeout * 1000.0, OutputSent, (__bridge void *)_reports);
     [_reports.condition lock];
-    if (sent == kIOReturnSuccess) {
-        while (_reports.waiting && !_reports.disconnected && [_reports.condition waitUntilDate:deadline]) {}
+    if (queued != kIOReturnSuccess) {
+        _reports.sending = NO;
+        _reports.failed = YES;
+        _reports.sendResult = queued;
+        _reports.outgoing = nil;
     }
-    NSData *reply = sent == kIOReturnSuccess && !_reports.disconnected ? _reports.reply : nil;
+    while ((_reports.sending || _reports.waiting) && !_reports.failed && !_reports.disconnected) {
+        if (![_reports.condition waitUntilDate:deadline]) break;
+    }
+    BOOL done = !_reports.sending && !_reports.waiting;
+    NSData *reply = done && !_reports.failed && !_reports.disconnected ? _reports.reply : nil;
+    IOReturn sent = _reports.sendResult;
+    if (sent == kIOReturnSuccess && !reply) sent = done ? kIOReturnError : kIOReturnTimeout;
     _reports.waiting = NO;
     _reports.failed = reply == nil;
     BOOL disconnected = _reports.disconnected;

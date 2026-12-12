@@ -7,32 +7,35 @@ struct CGATSTable {
     let fields: [String]
     let samples: [String]
 
-    private typealias Token = (value: String, quoted: Bool)
+    private typealias Token = (value: String, quoted: Bool, newLine: Bool)
 
     init(text: String, signatures: Set<String>, context: String, allowsCalibration: Bool = false) throws {
         let clean = text.hasPrefix("\u{feff}") ? String(text.dropFirst()) : text
-        let regex = try NSRegularExpression(pattern: #""[^"\r\n]*"|#[^\r\n]*|[^\s#]+"#)
+        let regex = try NSRegularExpression(pattern: #""[^"\r\n]*"|#[^\r\n]*|[\r\n]+|[^\s#]+"#)
         var tokens: [Token] = []
-        var malformedQuote = false
+        var malformedQuote = false, newLine = false
         regex.enumerateMatches(in: clean, range: NSRange(clean.startIndex..., in: clean)) { match, _, stop in
             if Task.isCancelled { stop.pointee = true; return }
             guard let match, let range = Range(match.range, in: clean) else { return }
             let value = String(clean[range])
+            if value.first?.isNewline == true { newLine = true; return }
             guard !value.hasPrefix("#") else { return }
+            defer { newLine = false }
             if value.hasPrefix("\"") {
-                guard value.count >= 2, value.hasSuffix("\"") else {
+                guard value.count >= 2, value.hasSuffix("\""),
+                      range.upperBound == clean.endIndex || clean[range.upperBound].isWhitespace || clean[range.upperBound] == "#" else {
                     malformedQuote = true
                     stop.pointee = true
                     return
                 }
-                tokens.append((String(value.dropFirst().dropLast()), true))
+                tokens.append((String(value.dropFirst().dropLast()), true, newLine))
             } else {
                 guard !value.contains("\"") else {
                     malformedQuote = true
                     stop.pointee = true
                     return
                 }
-                tokens.append((value, false))
+                tokens.append((value, false, newLine))
             }
         }
         try Task.checkCancellation()
@@ -61,7 +64,7 @@ struct CGATSTable {
         enum Section { case metadata, format, data }
         var section = Section.metadata, formatSeen = false
         var metadata: [String: String] = [:], fields: [String] = [], samples: [String] = []
-        var index = tokens.startIndex + 1
+        var index = tokens.startIndex + 1, rowWidth = 0
         while index < tokens.endIndex {
             try Task.checkCancellation()
             let token = tokens[index]
@@ -87,10 +90,16 @@ struct CGATSTable {
                 else { fields.append(token.value) }
                 index += 1
             case .data:
-                if !token.quoted, token.value == "END_DATA" {
+                let isEnd = !token.quoted && token.value == "END_DATA"
+                if (token.newLine || isEnd) && rowWidth > 0 {
+                    guard rowWidth == fields.count else { throw invalid("A data row does not match the field count.") }
+                    rowWidth = 0
+                }
+                if isEnd {
                     tokens = tokens[(index + 1)...]
                     return Self(signature: first.value, metadata: metadata, fields: fields, samples: samples)
                 }
+                rowWidth += 1
                 samples.append(token.value)
                 index += 1
             }

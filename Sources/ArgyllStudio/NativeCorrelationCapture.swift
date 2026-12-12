@@ -15,6 +15,7 @@ final class NativeCorrelationCapture {
     private let displayName: String
     private let setup: NativeCorrectionSetup
     private let startingProfile: String
+    private let startingGamma: MonitorGammaTable?
     private let reference: NativeI1Pro3Plus
     private let referenceGrid: NativeSpectralGrid
     private let observer: NativeObserver
@@ -51,6 +52,7 @@ final class NativeCorrelationCapture {
         displayName = screen.localizedName
         setup = try NativeCorrectionSetup.current(display: display)
         self.startingProfile = startingProfile
+        startingGamma = try? NativeDisplayGamma.read(display)
         self.reference = reference
         self.referenceGrid = referenceGrid
         self.observer = observer
@@ -104,6 +106,8 @@ final class NativeCorrelationCapture {
         closePatch()
         await reference.close()
         try checkDisplay()
+        // Preserve evidence even if the spread check rejects this group.
+        try JSONEncoder().encode(readings).write(to: directory.appendingPathComponent("reference-white-samples.json"), options: .atomic)
         whiteVerification = readings
         let report = try writeWhiteReport()
         guard report.referenceCheck.agrees else {
@@ -114,6 +118,9 @@ final class NativeCorrelationCapture {
 
     private func readReference() async throws -> NativeMeterReading {
         let reading = try await reference.measure(grid: referenceGrid, slitFunction: slitFunction, observer: observer)
+        guard reading.photometricY <= NativeI1Pro3Plus.displayLuminanceRange.upperBound else {
+            throw ArgumentError.invalid("Reference patch exceeds the spectrometer’s luminance range.")
+        }
         return try settings.referenceColorimetry.referenceReading(reading)
     }
 
@@ -182,6 +189,12 @@ final class NativeCorrelationCapture {
             throw ArgumentError.invalid("The selected display disconnected.")
         }
         try setup.validate(current: NativeCorrectionSetup.current(display: display))
+        if let startingGamma {
+            let current = try NativeDisplayGamma.read(display)
+            guard current.matches(startingGamma, tolerance: DirectCurveBypass.tolerance) else {
+                throw ArgumentError.invalid("Display curves changed between CCMX readings. Repeat the capture.")
+            }
+        }
         guard NativeProfileAssignment.fingerprint(display: display) == startingProfile else {
             throw ArgumentError.invalid("The active display profile changed. Start a fresh pair of charts in the same display setup.")
         }

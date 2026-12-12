@@ -49,15 +49,18 @@ public actor NativeI1DisplayPro {
         guard let hid = transport else { throw ArgumentError.invalid("Connect the USB colorimeter first.") }
         let diffuser = try command(hid, code: 0x94, echo: false)
         guard diffuser[1] == 0 else { throw ArgumentError.invalid("Move the ambient diffuser away from the colorimeter’s lens.") }
-        var rate = try frequencies(hid, exposure: 0.5)
-        if rate.min() < 200 {
-            rate = try frequencies(hid, exposure: 3)
+        var seconds = 0.5
+        var sample = try frequencies(hid, exposure: seconds)
+        if sample.rates.min() < 200 {
+            seconds = 3
+            sample = try frequencies(hid, exposure: seconds)
         }
-        rate = simd_max(rate - dark, .zero)
+        let rate = simd_max(sample.rates - dark, .zero)
         guard rate.max() < 250_000 else { throw ArgumentError.invalid("The colorimeter saturated on this patch.") }
         let xyz = matrix * rate
         try Task.checkCancellation()
         return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: [], minimumChromaticityLuminance: 0)
+            .recorded(with: .colorimeter(seconds: seconds, countFallback: sample.fallback, rates: sample.rates))
     }
 
     public func close() {
@@ -74,22 +77,22 @@ public actor NativeI1DisplayPro {
         return serial
     }
 
-    private func frequencies(_ hid: MonitorHID, exposure: Double) throws -> SIMD3<Double> {
+    private func frequencies(_ hid: MonitorHID, exposure: Double) throws -> (rates: SIMD3<Double>, fallback: Bool) {
         var ticks = UInt32(exposure * 12_000_000).littleEndian
         let time = withUnsafeBytes(of: &ticks) { Array($0) }
         let response = try command(hid, code: 4, payload: time + [0, 7, 0xe8, 0x03],
                                    timeout: exposure + 4, allowedStatus: 0x83)
         if response[0] == 0x83 {
             let fallback = try command(hid, code: 1, payload: time, timeout: exposure + 3)
-            return SIMD3(Double(Self.word(fallback, at: 2)), Double(Self.word(fallback, at: 6)),
-                         Double(Self.word(fallback, at: 10))) / (2 * exposure)
+            return (SIMD3(Double(Self.word(fallback, at: 2)), Double(Self.word(fallback, at: 6)),
+                         Double(Self.word(fallback, at: 10))) / (2 * exposure), true)
         }
         func rate(_ channel: Int) -> Double {
             let edges = Self.word(response, at: 2 + 4 * channel)
             let clocks = Self.word(response, at: 14 + 4 * channel)
             return clocks > 0 && edges > 1 ? Double(edges - 1) * 12_000_000 / Double(clocks) : 0
         }
-        return SIMD3(rate(0), rate(1), rate(2))
+        return (SIMD3(rate(0), rate(1), rate(2)), false)
     }
 
     private func command(_ hid: MonitorHID, code: UInt8, payload: [UInt8] = [], timeout: Double = 2,

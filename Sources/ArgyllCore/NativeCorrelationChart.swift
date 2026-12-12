@@ -18,7 +18,7 @@ public enum NativeCorrelationReferenceColorimetry: String, CaseIterable, Codable
         }
         return NativeMeterReading(x: xyz.x, y: xyz.y, z: xyz.z, spectrum: reading.spectrum, spectralGrid: .standard,
                                   minimumChromaticityLuminance: reading.minimumChromaticityLuminance,
-                                  referencePhotometricY: reading.photometricY)
+                                  referencePhotometricY: reading.photometricY).recorded(with: reading.acquisition)
     }
 
     static func validateUpperLuminanceLimit(_ measuredY: Double) throws {
@@ -121,6 +121,14 @@ public enum NativeCorrelationChart {
         let modeled = (fit?.referenceColorimetry ?? referenceColorimetry) == .i1ProfilerModel
         func luminance(_ samples: [NativeMeterReading]) -> Double {
             samples.reduce(0) { $0 + (modeled ? $1.y : $1.photometricY) } / Double(samples.count)
+        }
+        let corrected = chartWhite.map { fit?.corrected($0.xyz) ?? $0.xyz }
+        let ys = zip(chartWhite, corrected).map { raw, xyz in
+            modeled ? xyz.y : fit?.correctedPhotometricY(raw.xyz, correctedY: xyz.y) ?? raw.photometricY
+        }
+        guard repeatableWhite(corrected, luminance: ys),
+              repeatableWhite(spot.map(\.xyz), luminance: spot.map { modeled ? $0.y : $0.photometricY }) else {
+            throw ArgumentError.invalid("Individual white readings disagree within the chart or the independent check. Repeat the capture.")
         }
         let chartY = modeled ? chartXYZ.y : fit.map { $0.correctedPhotometricY(chartMean, correctedY: chartXYZ.y) } ?? luminance(chartWhite)
         let spotY = luminance(spot)

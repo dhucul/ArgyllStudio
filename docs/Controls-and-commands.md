@@ -1,4 +1,4 @@
-# Argyll Studio 1.3.47 controls and commands
+# Argyll Studio 1.3.48 controls and commands
 
 Command flags are case sensitive and belong to individual tools. A flag in one tool can mean something completely different in another.
 
@@ -84,6 +84,8 @@ The profile report and independent white report record `calibrationCurvesBypasse
 
 ## Automatic greyscale (Direct USB)
 
+**ArgyllCMS spot measurements.** When the automatic white patch is enabled, Studio waits for `dispwin` to report full white and lets it settle for 300 ms before starting `spotread`, including one-shot mode. If no confirmation arrives within 15 seconds the session stops. For a separately prepared white, turn off the automatic patch.
+
 **Automatic greyscale sequence.** In **White point → Direct USB**, tick **Automatic greyscale sequence**. In **Calibration → Direct USB**, choose **Automatic greyscale sequence** under **Workflow**. Start a session and calibrate on the tile if prompted. Align the meter on the white crossbar, click **Measure greyscale**, and leave it in place through all ten neutral signal levels.
 
 **100% → 75% → 50% → 25% → 10% → 5% → 3% → 2% → 1% → 0%**
@@ -92,13 +94,17 @@ The summary shows the 100% white patch. The table and CSV keep all ten measureme
 
 When reopening earlier history, the app groups ten consecutive matching levels into a sequence. Incomplete older runs remain in history as individual readings. Deleting a newer spot reading restores the preceding sequence if it is the latest remaining result. If you delete the white row, the summary shows the last remaining patch and its range warning when applicable.
 
+**Repeating a white check.** Use a neutral 100% patch. Direct USB checks the display, preset, ICC profile and readable video curves during the session. Restart if the setup changes. The result card compares consecutive recorded full whites when the meter, display, observer, processing and curve settings match. It flags a change above 0.0008 Δu′v′ or 3% in luminance and identifies a fresh tile calibration. Older records without setup details are skipped. Raw exposure details and the corresponding reading ID are in `spectra.json`.
+
+**Repeated chart whites.** Calibration and CCMX reject individual whites farther than 0.0008 Δu′v′ or 3% in Y from their group mean. Shadow refinement and installed D65 verification use 0.00075 and 0.5%. These are application checks. They do not certify meter accuracy.
+
 **Switching settings during a White point session.** Change between a single patch and automatic greyscale, or adjust the patch level, colour, exposure, grid or curve bypass. The current result clears immediately. Choose **Show patch** if the patch is closed, then take the next measurement. The meter stays calibrated. Earlier readings remain in **Reading history**. The Calibration tab also clears its greyscale result when you change the meter, display, exposure or grid, even when White point uses a different measurement method.
 
 **Export last greyscale CSV** saves the latest sequence in history. If a run stopped early, you deleted levels or the 100-reading limit removed levels, **Export partial greyscale CSV** shows how many levels remain and suggests the filename `greyscale-partial.csv`.
 
 The black patch blends into the surround. Press Esc to stop early. The results table shows each measured level and offers **Export greyscale CSV**. A dash means colour data is unavailable. The session also saves the readings in history and the patch RGB values in **spectra.json**. Turn off the White point checkbox to return to your previous manual level and colour. The Calibration workflow measures the current display without changing curves or creating an ICC. The sequence stops if the display, preset or active ICC changes unexpectedly. Restore the original setup and start a new sequence to get a complete set.
 
-With an emissive slit profile loaded, **Calibration** reports the corrected values and retains the baseline below the meter’s usable range. **White point** reports the baseline for comparison. Both workflows keep both spectra in **spectra.json**. If the readings archive fails to save, choose **Retry saving readings**. The measured rows remain in history and the greyscale export during recovery.
+With an emissive slit profile loaded, **White point** and **Calibration** both report the corrected value within the meter’s usable range. White point also shows the uncorrected baseline. Earlier history marked **Slit baseline** contains uncorrected values. Both workflows keep both spectra in **spectra.json**. If the readings archive fails to save, choose **Retry saving readings**. The measured rows remain in history and the greyscale export during recovery.
 
 The i1Pro3 Plus **Extended dark patches** setting increases detector sampling to about six seconds when the preview indicates a dim patch. It works independently of the sequence. With normal curves, each completed patch is saved before the next. With **Bypass display calibration curves** in White point, the three optical checks run once and the sequence is saved only after successful restoration.
 

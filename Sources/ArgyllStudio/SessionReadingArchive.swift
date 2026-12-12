@@ -58,3 +58,43 @@ struct SessionReadingArchive {
         lastRecordOffset = offset
     }
 }
+
+/// Keep spectra.json a complete array and encode each committed record only once.
+/// A clone or copy leaves the previous version intact if the append fails.
+struct SpectraArchive {
+    private var length: UInt64?
+
+    mutating func append<T: Encodable>(_ sample: T, to url: URL) throws {
+        let data = try JSONEncoder().encode(sample)
+        let manager = FileManager.default
+        let temporary = url.deletingLastPathComponent().appendingPathComponent("." + UUID().uuidString)
+        defer { try? manager.removeItem(at: temporary) }
+        if let length {
+            if clonefile(url.path, temporary.path, 0) != 0 {
+                try manager.copyItem(at: url, to: temporary)
+            }
+            let handle = try FileHandle(forUpdating: temporary)
+            do {
+                guard try handle.seekToEnd() == length else { throw CocoaError(.fileReadCorruptFile) }
+                try handle.seek(toOffset: length - 1)
+                guard try handle.read(upToCount: 1) == Data("]".utf8) else { throw CocoaError(.fileReadCorruptFile) }
+                try handle.seek(toOffset: length - 1)
+                try handle.write(contentsOf: Data(",".utf8))
+                try handle.write(contentsOf: data)
+                try handle.write(contentsOf: Data("]".utf8))
+                let next = try handle.offset()
+                try handle.close()
+                _ = try manager.replaceItemAt(url, withItemAt: temporary)
+                self.length = next
+            } catch {
+                try? handle.close()
+                throw error
+            }
+        } else {
+            let array = Data("[".utf8) + data + Data("]".utf8)
+            try array.write(to: temporary)
+            try manager.moveItem(at: temporary, to: url)
+            length = UInt64(array.count)
+        }
+    }
+}

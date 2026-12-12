@@ -155,13 +155,9 @@ struct DirectDisplaySetup: Equatable {
 }
 
 extension SlitFunctionComparison {
-    func primaryLabel(forCalibration: Bool) -> String {
-        guard forCalibration else { return "Slit baseline" }
-        return corrected.slitCorrectionApplied == true ? "Slit corrected" : "Baseline below meter range"
-    }
-
-    func primaryReading(forCalibration: Bool) -> NativeMeterReading {
-        // The corrected branch retains the baseline below the supported meter range.
-        forCalibration ? corrected : baseline
+    var primaryLabel: String {
+        if corrected.slitCorrectionApplied == true { return "Slit corrected" }
+        return baseline.photometricY > NativeI1Pro3Plus.displayLuminanceRange.upperBound
+            ? "Baseline above meter range" : "Baseline below meter range"
     }
 }

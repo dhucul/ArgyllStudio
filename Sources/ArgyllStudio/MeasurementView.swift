@@ -53,6 +53,7 @@ struct MeasurementView: View {
             } else if let notice = model.whiteReadoutNotice {
                 Hint(text: notice)
             }
+            if let comparison = model.whiteRepeatNotice { Hint(text: comparison) }
             if model.whitePointReading != nil || (model.measurementMode != .direct && model.whiteReadoutNotice == nil) {
                 Text(model.whitePointReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
             }
@@ -78,11 +79,11 @@ struct MeasurementView: View {
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary).textSelection(.enabled)
             }
             if model.measurementMode == .direct, let pair = model.latestSlitComparison {
-                LabeledContent("Slit-corrected · experimental") {
-                    let reading = pair.corrected
-                    if reading.slitCorrectionApplied == false {
-                        Text("Below meter range · baseline retained")
-                    } else if pair.baseline.chromaticityX != nil,
+                LabeledContent("Uncorrected slit baseline") {
+                    let reading = pair.baseline
+                    if pair.corrected.slitCorrectionApplied == false {
+                        Text("Outside meter range · baseline retained")
+                    } else if pair.corrected.chromaticityX != nil,
                        let x = reading.chromaticityX, let y = reading.chromaticityY {
                         let unit = reading.observer?.isStandard == false ? "Y · selected CMF" : "cd/m²"
                         Text("Y \(reading.y, specifier: "%.4f") \(unit) · x \(x, specifier: "%.5f") · y \(y, specifier: "%.5f")")
@@ -229,7 +230,7 @@ struct MeasurementView: View {
                     ProgressView().controlSize(.small)
                 }
             } else if model.whiteSession {
-                Button(model.takingSpotReadings ? "Take reading / Continue" : "Continue (Space)") { model.send(" ") }.buttonStyle(PrimaryButton())
+                Button(model.takingSpotReadings ? "Take reading / Continue" : "Continue (Space)") { model.send(" ") }.buttonStyle(PrimaryButton()).disabled(!model.acceptsTerminalInput)
             } else {
                 Button { model.startWhiteMeasurement() } label: { Label(model.isSpotMeasurement ? "Start spot session" : "Measure display", systemImage: "play.fill") }.buttonStyle(PrimaryButton()).disabled(!model.canStartMeasurement)
             }
@@ -270,7 +271,7 @@ struct MeasurementView: View {
                 Text("X-Rite specifies a range of 0.2–5,000 cd/m² on a typical LCD.")
                     .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 if model.slitFunctionProfileName != nil {
-                    Text("Each exposure saves paired baseline and corrected readings with 3.33 nm sample spacing. X-Rite specifies 10 nm optical resolution.")
+                    Text("White point and Calibration both use the experimental correction at 3.33 nm spacing. The uncorrected baseline is saved for comparison.")
                         .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                     if !model.automaticGreyscale {
                         Picker("Patch colour", selection: $model.slitComparisonPatch) {
@@ -314,7 +315,7 @@ struct MeasurementView: View {
     }
 
     private var resultTitle: String {
-        guard model.measurementMode == .direct else { return "White point & brightness" }
+        guard model.presentingPatchResult else { return "White point & brightness" }
         if let reading = model.whitePointReading {
             return reading.greyscalePercent == nil ? "Single patch result" : "Greyscale result"
         }
@@ -329,12 +330,12 @@ struct MeasurementView: View {
     }
 
     private var luminanceLabel: String {
-        guard model.measurementMode == .direct else { return "White brightness (Y)" }
+        guard model.presentingPatchResult else { return "White brightness (Y)" }
         if let level = model.whitePointReading?.greyscalePercent {
-            if level == 100 { return model.latestSlitComparison == nil ? "White 100% (Y)" : "White baseline 100% (Y)" }
-            return model.latestSlitComparison == nil ? "Greyscale \(level)% (Y)" : "Baseline \(level)% (Y)"
+            if level == 100 { return "White 100% (Y)" }
+            return "Greyscale \(level)% (Y)"
         }
-        return model.latestSlitComparison == nil ? "Patch luminance (Y)" : "Baseline luminance (Y)"
+        return "Patch luminance (Y)"
     }
 
     private func displayLuminance(_ reading: WhiteReading, digits: Int) -> String {

@@ -473,3 +473,23 @@ extension MonitorCorrelationTests {
         XCTAssertEqual(check.chromaticityDifference, 0, accuracy: 1e-12)
     }
 }
+
+extension MonitorCorrelationTests {
+    func testImportedWhiteRepeatabilityAndUpperRange() throws {
+        func chart(_ whites: [SIMD3<Double>], reference: Bool) throws -> MonitorMeasurements {
+            let primaries = [(100.0, 0.0, 0.0, SIMD3<Double>(40, 20, 2)),
+                             (0.0, 100.0, 0.0, SIMD3<Double>(35, 72, 12)),
+                             (0.0, 0.0, 100.0, SIMD3<Double>(20, 8, 95))]
+            let samples = primaries + whites.map { (100.0, 100.0, 100.0, $0) }
+            return try MonitorMeasurements(text: table(samples, reference: reference, whiteY: nil))
+        }
+        let white = SIMD3<Double>(95, 100, 109)
+        let opposing = [white + SIMD3(3, 0, -3), white - SIMD3(3, 0, -3)]
+        let reference = try chart([white, white], reference: true)
+        let meter = try chart([white, white], reference: false)
+        XCTAssertNoThrow(try MonitorCorrelation(reference: reference, colorimeter: meter))
+        XCTAssertThrowsError(try MonitorCorrelation(reference: chart(opposing, reference: true), colorimeter: meter))
+        XCTAssertThrowsError(try MonitorCorrelation(reference: reference, colorimeter: chart(opposing, reference: false)))
+        XCTAssertThrowsError(try MonitorCorrelation(reference: chart([51 * white], reference: true), colorimeter: meter))
+    }
+}

@@ -6,13 +6,31 @@ public struct MonitorPatchReading: Codable, Sendable {
     public let xyz: SIMD3<Double>
     public let standardXYZ: SIMD3<Double>?
     public let measuredPhotometricY: Double?
+    public let acquisition: DisplayAcquisition?
     public var photometricY: Double { measuredPhotometricY ?? xyz.y }
 
-    public init(rgb: SIMD3<Double>, xyz: SIMD3<Double>, standardXYZ: SIMD3<Double>? = nil, photometricY: Double? = nil) {
+    public init(rgb: SIMD3<Double>, xyz: SIMD3<Double>, standardXYZ: SIMD3<Double>? = nil,
+                photometricY: Double? = nil, acquisition: DisplayAcquisition? = nil) {
         self.rgb = rgb
         self.xyz = xyz
         self.standardXYZ = standardXYZ
         self.measuredPhotometricY = photometricY
+        self.acquisition = acquisition
+    }
+}
+
+// A small mean error can hide large opposing errors in the same set of whites.
+// Compare individual readings to their group centre in the same observer.
+func repeatableWhite(_ samples: [SIMD3<Double>], luminance: [Double]? = nil,
+                     maxUV: Double = 0.0008, maxY: Double = 0.03) -> Bool {
+    let ys = luminance ?? samples.map(\.y)
+    guard !samples.isEmpty, ys.count == samples.count else { return false }
+    let mean = samples.reduce(.zero, +) / Double(samples.count)
+    let meanY = ys.reduce(0, +) / Double(ys.count)
+    guard meanY.isFinite, meanY > 0 else { return false }
+    return zip(samples, ys).allSatisfy { xyz, y in
+        Chromaticity.xy(xyz) != nil && abs(y - meanY) <= maxY * meanY &&
+            (monitorChromaticityError(xyz, mean) ?? .infinity) <= maxUV
     }
 }
 
@@ -169,6 +187,10 @@ public struct MonitorCharacterization {
         }
         let dark = readings.filter { $0.rgb == .zero }
         guard !dark.isEmpty else { throw ArgumentError.invalid("A required monitor patch is missing.") }
+        let whites = readings.filter { $0.rgb == SIMD3(repeating: 1) }
+        guard repeatableWhite(whites.map(\.xyz), luminance: whites.map(\.photometricY)) else {
+            throw ArgumentError.invalid("The chart whites are missing or inconsistent. Repeat the chart with the same setup.")
+        }
         let white = try average(SIMD3(repeating: 1))
         // The original signed measurements are kept in the chart. Only use a
         // nonnegative black point when the repeated measurements are in range.

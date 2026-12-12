@@ -108,6 +108,7 @@ final class NativeMonitorWorkflow {
     private let read: @MainActor (DirectCurveBypass?) async throws -> NativeMeterReading
     private var originalGamma: MonitorGammaTable?
     private var gammaTouched = false
+    private var expectedGamma: MonitorGammaTable?
     private var colorSyncCalibration: NativeColorSyncCalibration?
     private var profileBypass: DirectCurveBypass?
 
@@ -127,6 +128,7 @@ final class NativeMonitorWorkflow {
             throw ArgumentError.invalid("ColorSync could not identify the starting profile. Select a display preset and retry.")
         }
         startingProfileHash = fingerprint
+        expectedGamma = try? NativeDisplayGamma.read(id)
         startingSetup = try NativeCorrectionSetup.current(display: id)
         self.meter = meter
         self.correction = correction
@@ -190,11 +192,21 @@ final class NativeMonitorWorkflow {
         if gammaTouched, let originalGamma {
             if let colorSyncCalibration {
                 try await colorSyncCalibration.restore()
+                expectedGamma = originalGamma
             } else {
                 try verifyStartingSetup()
-                try NativeDisplayGamma.apply(originalGamma, display: display)
+                // A verified write establishes ownership only while that readback still matches.
+                if let expectedGamma {
+                    let current = try NativeDisplayGamma.read(display)
+                    guard current.matches(expectedGamma, tolerance: DirectCurveBypass.tolerance)
+                            || current.matches(originalGamma, tolerance: DirectCurveBypass.tolerance) else {
+                        throw ArgumentError.invalid("Display curves changed externally. The new curves were left in place.")
+                    }
+                }
+                expectedGamma = try NativeDisplayGamma.apply(originalGamma, display: display)
             }
             gammaTouched = false
+            if colorSyncCalibration != nil { try patch.refreshColorSpace() }
         }
     }
 
@@ -205,9 +217,11 @@ final class NativeMonitorWorkflow {
         var unavailable: String?
         // The uncorrected i1Display Pro has a lower black measurement limit than the spectrometer.
         let minimumBlackLuminance = max(0.1, lowLightLimit)
-        if profileBypass == nil, let table = try? NativeDisplayGamma.read(display),
-           (try? NativeDisplayGamma.validateForWriting(table)) != nil {
-            originalGamma = table
+        if profileBypass == nil {
+            try verifyMeasurementSetup()
+            if let table = expectedGamma, (try? NativeDisplayGamma.validateForWriting(table)) != nil {
+                originalGamma = table
+            }
         }
 
         if let target {
@@ -304,7 +318,7 @@ final class NativeMonitorWorkflow {
         }
         let targetsMet = plan.map {
             let yError = abs($0.white.y - characterization.white.y) / $0.white.y
-            return (whiteError ?? .infinity) <= 0.003 && yError <= 0.03 && (toneError ?? .infinity) <= 0.025
+            return shadow?.outcome != .whiteCheckFailed && (whiteError ?? .infinity) <= 0.003 && yError <= 0.03 && (toneError ?? .infinity) <= 0.025
                 && ($0.desiredLuminance.map { abs($0 - characterization.white.y) / $0 <= 0.03 } ?? true)
         }
         let predictions = Array(zip(evaluatedHoldout, predicted))
@@ -351,6 +365,12 @@ final class NativeMonitorWorkflow {
     }
 
     private func verifyMeasurementSetup() throws {
+        if let expectedGamma, profileBypass == nil {
+            let current = try NativeDisplayGamma.read(display)
+            guard current.matches(expectedGamma, tolerance: DirectCurveBypass.tolerance) else {
+                throw ArgumentError.invalid("Display curves changed during the chart. Repeat the measurement.")
+            }
+        }
         if let profileBypass {
             try profileBypass.verify()
         } else if let colorSyncCalibration {
@@ -366,13 +386,19 @@ final class NativeMonitorWorkflow {
         gammaTouched = true
         if let colorSyncCalibration {
             try await colorSyncCalibration.apply(table)
+            expectedGamma = table
+            try patch.refreshColorSpace()
             return
         }
-        do { try NativeDisplayGamma.apply(table, display: display) }
-        catch let rejection as NativeDisplayGamma.Rejected {
+        do {
+            // If a write succeeds but its readback fails, still attempt rollback.
+            expectedGamma = nil
+            expectedGamma = try NativeDisplayGamma.apply(table, display: display)
+        } catch let rejection as NativeDisplayGamma.Rejected {
             if !previouslyTouched, let originalGamma, let measured = try? NativeDisplayGamma.read(display),
                measured.matches(originalGamma) {
                 gammaTouched = false
+                expectedGamma = measured
             }
             throw rejection
         }
@@ -401,7 +427,11 @@ final class NativeMonitorWorkflow {
         try verifyMeasurementSetup()
         try Task.checkCancellation()
         guard (0..<3).allSatisfy({ reading.xyz[$0].isFinite }) else { throw ArgumentError.invalid("The meter returned invalid XYZ.") }
+        if spectralGrid != nil, reading.photometricY > NativeI1Pro3Plus.displayLuminanceRange.upperBound {
+            throw ArgumentError.invalid("Chart patch exceeds the spectrometer’s luminance range.")
+        }
         return MonitorPatchReading(rgb: rgb, xyz: reading.xyz, standardXYZ: reading.standardXYZ,
-                                   photometricY: reading.observer == nil ? nil : reading.photometricY)
+                                   photometricY: reading.observer == nil ? nil : reading.photometricY,
+                                   acquisition: reading.acquisition)
     }
 }

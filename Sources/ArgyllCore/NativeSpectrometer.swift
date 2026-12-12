@@ -25,6 +25,13 @@ public enum NativeDisplayExposure: String, CaseIterable, Identifiable, Codable, 
     }
 }
 
+/// Recorded with the sample so an exposure can be traced after the meter closes.
+public enum DisplayAcquisition: Codable, Sendable {
+    case spectrometer(calibrationID: UUID, shift: Double, tileTemperature: Double, boardTemperature: Double,
+                      previewPeak: Double, ticks: UInt32, seconds: Double, frames: Int, retries: Int, shield: Double)
+    case colorimeter(seconds: Double, countFallback: Bool, rates: SIMD3<Double>)
+}
+
 public struct NativeMeterReading: Codable, Sendable {
     public let x: Double
     public let y: Double
@@ -37,6 +44,14 @@ public struct NativeMeterReading: Codable, Sendable {
     public let observer: NativeObserver.Identity?
     public let standardXYZ: SIMD3<Double>?
     public let referencePhotometricY: Double?
+    public private(set) var acquisition: DisplayAcquisition?
+
+    func recorded(with acquisition: DisplayAcquisition?) -> Self {
+        var sample = self
+        sample.acquisition = acquisition
+        return sample
+    }
+
     public var xyz: SIMD3<Double> { SIMD3(x, y, z) }
     public var photometricY: Double { referencePhotometricY ?? standardXYZ?.y ?? y }
 
@@ -60,7 +75,8 @@ public struct NativeMeterReading: Codable, Sendable {
     public var chromaticityY: Double? { chromaticity?.y }
 
     var chromaticity: SIMD2<Double>? {
-        guard photometricY >= minimumChromaticityLuminance else { return nil }
+        guard photometricY >= minimumChromaticityLuminance,
+              spectralGrid == nil || photometricY <= NativeI1Pro3Plus.displayLuminanceRange.upperBound else { return nil }
         return Chromaticity.xy(xyz)
     }
 }
@@ -186,17 +202,18 @@ public actor NativeI1Pro3Plus {
         if let slitFunction {
             try validateSlitFunction(slitFunction, mode: .emissive)
             let spectra = try captureSpectra(includeFine: true, displayExposure: exposure)
-            return try observer.reweight(slitFunction.emissiveReading(spectrum: spectra.fine))
+            return try observer.reweight(slitFunction.emissiveReading(spectrum: spectra.fine)).recorded(with: spectra.acquisition)
         }
         let spectra = try captureSpectra(includeFine: grid == .fine, displayExposure: exposure)
-        return try observer.reweight(CIE1931.reading(spectrum: grid == .standard ? spectra.standard : spectra.fine, grid: grid))
+        let sample = try CIE1931.reading(spectrum: grid == .standard ? spectra.standard : spectra.fine, grid: grid)
+        return try observer.reweight(sample).recorded(with: spectra.acquisition)
     }
 
     public func measureSlitComparison(using slit: SlitFunction, observer: NativeObserver = .standard,
                                       exposure: NativeDisplayExposure = .standard) throws -> SlitFunctionComparison {
         try validateSlitFunction(slit, mode: .emissive)
         let spectra = try captureSpectra(includeFine: true, displayExposure: exposure)
-        return try SlitFunctionComparison(spectrum: spectra.fine, slit: slit, observer: observer)
+        return try SlitFunctionComparison(spectrum: spectra.fine, slit: slit, observer: observer, acquisition: spectra.acquisition)
     }
 
     private func validateSlitFunction(_ slit: SlitFunction, mode: SlitFunction.Mode) throws {
@@ -226,8 +243,8 @@ public actor NativeI1Pro3Plus {
     /// Both reconstructions use the same exposure, dark correction, and raw detector samples.
     public func measureSpectralPair() throws -> (standard: NativeMeterReading, fine: NativeMeterReading) {
         let spectra = try captureSpectra(includeFine: true)
-        return (try CIE1931.reading(spectrum: spectra.standard),
-                try CIE1931.reading(spectrum: spectra.fine, grid: .fine))
+        return (try CIE1931.reading(spectrum: spectra.standard).recorded(with: spectra.acquisition),
+                try CIE1931.reading(spectrum: spectra.fine, grid: .fine).recorded(with: spectra.acquisition))
     }
 
     public func reflectiveAperture() throws -> ReflectiveAperture {
@@ -444,7 +461,8 @@ public actor NativeI1Pro3Plus {
     }
 
     private func captureSpectra(includeFine: Bool, ambient: Bool = false,
-                                displayExposure: NativeDisplayExposure = .standard) throws -> (standard: [Double], fine: [Double]) {
+                                displayExposure: NativeDisplayExposure = .standard) throws
+        -> (standard: [Double], fine: [Double], acquisition: DisplayAcquisition) {
         guard let usb, let factory, let calibration else { throw invalid("Calibrate the meter on its tile first.") }
         guard calibration.created.duration(to: .now) < .seconds(30 * 60) else {
             throw invalid("The spectrometer calibration expired. Recalibrate on its tile.")
@@ -469,7 +487,7 @@ public actor NativeI1Pro3Plus {
         guard maximum < factory.saturation else { throw invalid("The spectrometer saturated at its shortest exposure.") }
         let desired = seconds(minimumTicks) * (0.64 * factory.saturation / max(1, maximum))
         var exposureTicks = ticks(for: min(2, desired))
-        for _ in 0..<3 {
+        for retry in 0..<3 {
             let exposure = seconds(exposureTicks)
             let budget = ambient ? 2.0 : displayExposure.integrationBudget(for: exposure)
             let sampleCount = min(200, max(2, Int(ceil(budget / exposure))))
@@ -497,7 +515,11 @@ public actor NativeI1Pro3Plus {
                                           includeFine: includeFine, ambientGain: ambientGain)
             guard try adapter(usb) == expectedAdapter else { throw invalid(placement) }
             try Task.checkCancellation()
-            return spectra
+            let acquisition = DisplayAcquisition.spectrometer(
+                calibrationID: calibration.id, shift: calibration.shift, tileTemperature: calibration.temperature,
+                boardTemperature: boardTemperature, previewPeak: maximum, ticks: exposureTicks,
+                seconds: exposure, frames: frames.count, retries: retry, shield: shield)
+            return (spectra.standard, spectra.fine, acquisition)
         }
         throw invalid(ambient ? "The ambient light saturated the meter." : "The spectrometer saturated. Lower the displayed patch brightness and retry.")
     }
@@ -563,6 +585,7 @@ public actor NativeI1Pro3Plus {
 }
 
 private struct DarkCalibration {
+    let id = UUID()
     let offsets: [Double]
     let slopes: [Double]
     let shift: Double

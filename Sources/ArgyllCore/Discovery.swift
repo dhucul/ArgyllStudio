@@ -91,6 +91,44 @@ package enum DirectInstrument: String, CaseIterable, Sendable {
     }
 }
 
+package struct DirectWhiteConditions: Codable, Equatable {
+    package let display: String
+    package let preset: String
+    package let profile: String
+    package let gamma: String?
+    package let bypass: Bool
+    package let serial: String?
+    package let grid: NativeSpectralGrid?
+    package let exposure: NativeDisplayExposure?
+    package let slit: String?
+    package let correction: String?
+    package let patchProtocol: String
+    package let photometricY: Double
+    package let tileCalibration: UUID?
+
+    package init(display: String, preset: String, profile: String, gamma: String?, bypass: Bool,
+                 serial: String?, grid: NativeSpectralGrid?, exposure: NativeDisplayExposure?,
+                 slit: String?, correction: String?, sample: NativeMeterReading) {
+        self.display = display
+        self.preset = preset
+        self.profile = profile
+        self.gamma = gamma
+        self.bypass = bypass
+        self.serial = serial
+        self.grid = grid
+        self.exposure = exposure
+        self.slit = slit
+        self.correction = correction
+        patchProtocol = NativePatchProtocol.identifier
+        photometricY = sample.photometricY
+        if case .spectrometer(let id, _, _, _, _, _, _, _, _, _) = sample.acquisition {
+            tileCalibration = id
+        } else {
+            tileCalibration = nil
+        }
+    }
+}
+
 public struct WhiteReading: Identifiable, Codable, Equatable {
     public var id = UUID()
     public var date = Date()
@@ -114,6 +152,10 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public var d65DeltaUVPrime: Double?
     // An empty path records a session run without a correction option.
     public var correctionPath: String?
+    // Only present for actual full-scale, neutral Direct USB measurements.
+    // Older records cannot establish these conditions from their method labels.
+    package var directWhite: DirectWhiteConditions?
+
     public var luminanceUnit: String { observer == "1931_2" ? "cd/m²" : observer == nil ? "Y · observer unrecorded" : "Y · selected CMF" }
     public var uvPrime: SIMD2<Double>? { chromaticityReliable == false ? nil : Chromaticity.uvPrime(x: x, y: y) }
     public var uv1960: SIMD2<Double>? { chromaticityReliable == false ? nil : Chromaticity.uv1960(x: x, y: y) }
@@ -146,7 +188,8 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
             value.rangeOfCharacter(from: CharacterSet(charactersIn: ",\n\r\"")) != nil ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
         }
         let includeLevel = readings.contains { $0.greyscalePercent != nil }
-        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K,Over range" + (includeLevel ? ",Below range,Greyscale %\n" : "\n")
+        let includeBelow = includeLevel || readings.contains { $0.isBelowMeterLuminanceRange == true }
+        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K,Over range" + (includeBelow ? ",Below range" : "") + (includeLevel ? ",Greyscale %\n" : "\n")
         return header + readings.map { reading in
             let original = [formatter.string(from: reading.date), reading.method ?? "Spot measurement", reading.observerDescription,
              reading.observerSHA256 ?? "", String(reading.luminance), reading.luminanceUnit,
@@ -159,7 +202,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
             let derived = [uv?.x, uv?.y, prime?.x, prime?.y, reading.d65DeltaUVPrime, approximateCCT]
             let overRange = reading.isAboveMeterLuminanceRange.map { $0 ? "Yes" : "No" } ?? ""
             let belowRange = reading.isBelowMeterLuminanceRange.map { $0 ? "Yes" : "No" } ?? ""
-            let level = includeLevel ? [belowRange, reading.greyscalePercent.map(String.init) ?? ""] : []
+            let level = (includeBelow ? [belowRange] : []) + (includeLevel ? [reading.greyscalePercent.map(String.init) ?? ""] : [])
             let columns = original + derived.map { $0.map { String($0) } ?? "" } + [overRange] + level
             return columns.map(cell).joined(separator: ",")
         }.joined(separator: "\n")
@@ -167,7 +210,6 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
 
     public init(native reading: NativeMeterReading, instrument: String, observer selected: NativeObserver = .standard,
                 meterLuminanceMaximum: Double? = nil, calibrationCurvesBypassed: Bool = false) {
-        let chromaticity = reading.chromaticity
         luminance = reading.y
         if reading.photometricY.isFinite {
             // Observer-weighted Y can differ from the photometric value used by the meter.
@@ -177,6 +219,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
             }
             isAboveMeterLuminanceRange = meterLuminanceMaximum.map { reading.photometricY > $0 }
         }
+        let chromaticity = isAboveMeterLuminanceRange == true ? nil : reading.chromaticity
         x = chromaticity?.x ?? 0
         y = chromaticity?.y ?? 0
         cct = chromaticity.flatMap(selected.temperature)
@@ -221,13 +264,30 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     }
     public init?(reportOutput: String, method: String, observer: String? = nil) {
         let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
-        guard let white = TextMatch.first(#"White\s+level\s*=\s*"# + number + #"(?=$|[\s,])"#, in: reportOutput).flatMap(Double.init),
-              let xy = TextMatch.groups(#"White\s+chromaticity\s+coordinates\s+"# + number + #"\s*,\s*"# + number + #"(?=$|[\s,])"#, in: reportOutput),
+        // Restrict all fields to one response, even if neither fragment
+        // contains duplicate white fields.
+        let heading = #"(?im)^[ \t]*(?:Uncalibrated|Calibrated|Current)[ \t]+response[ \t]*:"#
+        var block = reportOutput[...]
+        if let start = reportOutput.range(of: heading, options: .regularExpression) {
+            block = reportOutput[start.upperBound...]
+            guard block.range(of: heading, options: .regularExpression) == nil else { return nil }
+        }
+        let body = String(block)
+        // Never combine the first level, coordinates and CCT from separate reports.
+        for field in [#"level\b"#, #"chromaticity[ \t]+coordinates\b"#,
+                      #"Correlated[ \t]+Color[ \t]+Temperature\b"#] {
+            let pattern = #"(?im)^[ \t]*White[ \t]+"# + field
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  regex.numberOfMatches(in: body, range: NSRange(body.startIndex..., in: body)) <= 1
+            else { return nil }
+        }
+        guard let white = TextMatch.first(#"(?m)^[ \t]*White[ \t]+level[ \t]*=[ \t]*"# + number + #"(?=$|[\s,])"#, in: body).flatMap(Double.init),
+              let xy = TextMatch.groups(#"(?m)^[ \t]*White[ \t]+chromaticity[ \t]+coordinates[ \t]+"# + number + #"[ \t]*,[ \t]*"# + number + #"(?=$|[\s,])"#, in: body),
               let x = Double(xy[0]), let y = Double(xy[1]),
               Self.validWhite(white, x: x, y: y, observer: observer ?? "1931_2") else { return nil }
         self.observer = observer
         self.luminance = white; self.x = x; self.y = y
-        self.cct = TextMatch.first(#"White\s+Correlated\s+Color\s+Temperature\s*=\s*"# + number + #"(?=K?($|[\s,]))"#, in: reportOutput)
+        self.cct = TextMatch.first(#"(?m)^[ \t]*White[ \t]+Correlated[ \t]+Color[ \t]+Temperature[ \t]*=[ \t]*"# + number + #"(?=K?($|[\s,]))"#, in: body)
             .flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         self.source = reportOutput; self.method = method
     }
@@ -238,7 +298,9 @@ public enum OutputParser {
     public static func latestWhite(in text: String) -> WhiteReading? {
         let ranges = text.ranges(of: "Result is", options: .caseInsensitive)
         let start = ranges.last?.lowerBound ?? text.startIndex
-        return WhiteReading(output: String(text[start...]))
+        let result = text[start...]
+        let end = result.range(of: #"\b(?:reference|ref)\b"#, options: [.regularExpression, .caseInsensitive])?.lowerBound
+        return WhiteReading(output: String(result[..<(end ?? result.endIndex)]))
     }
     public static func progress(in text: String) -> Double? {
         let pattern = #"(?:patch|sample)\s+(\d+)\s+(?:of|/)\s*(\d+)"#

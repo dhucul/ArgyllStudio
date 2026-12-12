@@ -1,3 +1,4 @@
+import simd
 import XCTest
 import AppKit
 import Foundation
@@ -1309,7 +1310,7 @@ final class StudioModelTests: XCTestCase {
         let fixture = try Fixture(i1Pro3Connections: { connections }); defer { fixture.cleanup() }
         fixture.model.available = [.spotread, .dispwin]
         try fixture.executable("spotread", "import time\nprint('Instrument Type: X-Rite i1 Pro 3 Plus',flush=True)\ntime.sleep(30)")
-        try fixture.executable("dispwin", "import time\ntime.sleep(30)")
+        try fixture.executable("dispwin", "import time\nprint('Patch no 1 color 1 1 1', flush=True)\ntime.sleep(30)")
         fixture.model.startWhiteMeasurement()
         try await waitUntil { fixture.model.log.contains("Instrument Type:") }
         connections = [456]
@@ -1329,7 +1330,7 @@ final class StudioModelTests: XCTestCase {
         XCTAssertEqual(fixture.model.status, "Failed")
         XCTAssertFalse(fixture.model.whiteSession)
         XCTAssertTrue(fixture.model.error?.contains("white patch closed") == true)
-        XCTAssertTrue(fixture.model.log.contains("spotread exited with status"))
+        XCTAssertFalse(fixture.model.log.contains("spotread exited with status"))
     }
 
     @MainActor
@@ -2397,5 +2398,415 @@ extension StudioModelTests {
         try saveGreyscale(model, levels: [100, 75, 50, 25, 10, 5, 3, 2, 2, 0])
         XCTAssertEqual(model.lastGreyscaleRows.count, 10)
         XCTAssertTrue(model.greyscaleExportRows.isEmpty)
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testSpotRejectsTwoResultsOnOneMalformedLine() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        f.model.showWhitePatch = false
+        try f.executable("spotread", "print('Result is Yxy: 85 .31 .32 Result is Yxy: 110 .32 .33')")
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.status, "Failed")
+        XCTAssertTrue(f.model.readings.isEmpty, "Saved Y = \(f.model.readings.map(\.luminance))")
+    }
+
+    @MainActor
+    func testCreationRejectsUnusableGeneratedLayout() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        f.model.available = [.targen, .printtarg]
+        try f.executable("targen", "from pathlib import Path\nPath('strip.ti1').write_text('target')")
+        try f.executable("printtarg", "from pathlib import Path\nPath('strip.ti2').write_text('CTI2')\nPath('strip.tif').write_text('image')")
+        f.model.createPrintedStripChart(letter: true)
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.status, "Failed", f.model.notice ?? "")
+        XCTAssertNil(f.model.printedStripLayout)
+    }
+
+    @MainActor
+    func testOversizedReportFailsWithoutSavingAPartialReading() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        f.model.measurementMode = .calibrated
+        try f.executable("dispcal", "print('A'*1048577)\nprint(\(String(reflecting: displayReport)))")
+        f.model.startWhiteMeasurement()
+        try await waitUntil({ !f.model.running }, timeout: 20)
+        XCTAssertEqual(f.model.status, "Failed")
+        XCTAssertTrue(f.model.readings.isEmpty)
+        XCTAssertTrue(f.model.error?.contains("1 MiB") == true)
+    }
+
+    @MainActor
+    func testNormalReportPublishesWhiteLuminance() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        f.model.measurementMode = .calibrated
+        try f.executable("dispcal", "print(\(String(reflecting: displayReport)))")
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.status, "Complete")
+        XCTAssertEqual(f.model.latestReading?.luminance, 123.45)
+    }
+
+    @MainActor
+    func testColorSyncPollIncludesFinalWaitAndTimesOut() async {
+        for threshold in [0, 11, 12, 13] {
+            var waits = 0, checks = 0
+            let ready = await NativeColorSyncCalibration.pollUntilReady(wait: { waits += 1 }, ready: {
+                checks += 1
+                return waits == threshold
+            })
+            XCTAssertEqual(ready, threshold <= 12)
+            XCTAssertEqual(waits, min(12, threshold))
+            XCTAssertEqual(checks, waits + 1)
+        }
+    }
+
+    @MainActor
+    func testDiscoveryOverflowResetsForTheNextProbe() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        try f.executable("dispcal", "print('x'*1048577)")
+        f.model.refresh()
+        try await waitUntil({ !f.model.detecting }, timeout: 10)
+        XCTAssertTrue(f.model.error?.contains("1 MiB") == true)
+        XCTAssertTrue(f.model.probeLog.isEmpty)
+        try f.executable("dispcal", "print('Version 3.5.0')")
+        f.model.refresh()
+        try await waitUntil { !f.model.detecting }
+        XCTAssertEqual(f.model.discovery.version, "3.5.0")
+    }
+
+    func testSpectraCommitAndRetry() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var archive = SpectraArchive()
+        try archive.append([1.0, 2.0], to: file)
+        XCTAssertThrowsError(try archive.append([Double.nan], to: file))
+        let first = try Data(contentsOf: file)
+        XCTAssertEqual(try JSONDecoder().decode([[Double]].self, from: first), [[1, 2]])
+        try Data("[]".utf8).write(to: file)
+        XCTAssertThrowsError(try archive.append([3.0], to: file))
+        try first.write(to: file)
+        try archive.append([3.0], to: file)
+        XCTAssertEqual(try JSONDecoder().decode([[Double]].self, from: Data(contentsOf: file)), [[1, 2], [3]])
+    }
+
+    func testSpectraAppendEncodesEachSampleOnlyOnce() throws {
+        final class Sample: Encodable {
+            let index: Int
+            var encodeCount = 0
+            init(_ index: Int) { self.index = index }
+            func encode(to encoder: Encoder) throws {
+                encodeCount += 1
+                var value = encoder.singleValueContainer()
+                try value.encode(index)
+            }
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let samples = (0..<12).map(Sample.init)
+        var archive = SpectraArchive()
+        for sample in samples { try archive.append(sample, to: file) }
+        XCTAssertTrue(samples.allSatisfy { $0.encodeCount == 1 })
+        XCTAssertEqual(try JSONDecoder().decode([Int].self, from: Data(contentsOf: file)), Array(samples.indices))
+    }
+}
+
+extension StudioModelTests {
+
+    @MainActor func testWhiteAuditSplitReference() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.showWhitePatch = false
+        try f.executable(
+            "spotread",
+            """
+            import os
+            os.write(1,b'Result is Yxy: 120 .3127 .3290\\r\\nCCT = 6504K\\r\\n')
+            os.write(1,b'Reference Yxy: 90 .3457 .3585\\r\\nCCT = 5003K\\r\\n')
+            """)
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        let reading = try XCTUnwrap(f.model.latestReading)
+        XCTAssertEqual(reading.cct, 6504)
+    }
+
+    @MainActor func testWhiteAuditMixedReport() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.measurementMode = .calibrated
+        try f.executable(
+            "dispcal",
+            """
+            print("Calibrated response:")
+            print("White level = 90 cd/m^2")
+            print("Calibrated response:")
+            print("White level = 120 cd/m^2")
+            print("White chromaticity coordinates 0.3127, 0.3290")
+            print("White Correlated Color Temperature = 6504K")
+            """)
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        XCTAssertNil(f.model.latestReading)
+        XCTAssertEqual(f.model.status, "Failed")
+    }
+
+    @MainActor func testWhiteAuditEarlyPatch() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.whiteExtra = "-O"
+        f.model.showWhitePatch = true
+        try f.executable(
+            "dispwin",
+            """
+            import time
+            input()
+            print("Patch no 1 col", end="", flush=True)
+            time.sleep(0.05)
+            print("or 1.000000 1.000000 1.000000", flush=True)
+            time.sleep(0.10)
+            open("ready","w").close()
+            time.sleep(3)
+            """)
+        try f.executable(
+            "spotread",
+            """
+            import os
+            print('Result is Yxy: 120 .3127 .3290' if os.path.exists('ready') else 'Result is Yxy: 40 .32 .31',flush=True)
+            """)
+        f.model.startWhiteMeasurement()
+        XCTAssertFalse(f.model.acceptsTerminalInput)
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.latestReading?.luminance, 120)
+        XCTAssertNil(f.model.error)
+        f.model.showWhitePatch = false
+        XCTAssertTrue(f.model.measurementCommand?.arguments.contains("-O") == true)
+    }
+
+    @MainActor func testWhiteAuditCancelledPatchDoesNotLaunchMeter() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        try f.executable("dispwin", "import time\nprint('Patch no 1 color 1 1 1', flush=True)\ntime.sleep(5)")
+        try f.executable("spotread", "open('unexpected','w').close()")
+        f.model.startWhiteMeasurement()
+        try await waitUntil { f.model.log.contains("Patch no 1 color") }
+        let directory = try XCTUnwrap(f.model.currentDirectory)
+        f.model.stop()
+        try await waitUntil { !f.model.hasActiveWork }
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("unexpected").path))
+        XCTAssertEqual(f.model.status, "Stopped")
+    }
+
+    func testWhiteAuditDisjointReportsAndReference() throws {
+        let first = "Uncalibrated response:\nWhite level = 90\n"
+        let second = "Calibrated response:\nWhite chromaticity coordinates 0.3127, 0.3290"
+        XCTAssertNil(WhiteReading(reportOutput: first + second, method: "test"))
+        XCTAssertNil(
+            OutputParser.latestWhite(in: "Result is Yxy: 120 .3127 .3290\nReference Yxy: 90 .35 .36\nCCT = 5003")?.cct)
+    }
+
+    @MainActor func testWhiteAuditHistory() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.measurementMode = .direct
+        var row = try XCTUnwrap(WhiteReading(output: "Yxy: 120 .3127 .3290"))
+        row.method = "Direct USB · 10 nm"
+        try f.model.saveReading(row, greyscalePercent: 100)
+        var black = try XCTUnwrap(WhiteReading(output: "Yxy: 0.01 .2 .25"))
+        black.method = row.method
+        try f.model.saveReading(black, greyscalePercent: 0)
+        XCTAssertEqual(f.model.whitePointReading?.id, row.id)
+        f.model.deleteWhiteReadings([row.id])
+        f.model.measurementMode = .calibrated
+        var spot = try XCTUnwrap(WhiteReading(output: "Yxy: 100 .3127 .3290"))
+        spot.method = "Current calibration · -r"
+        try f.model.saveReading(spot)
+        f.model.deleteWhiteReadings([spot.id])
+        XCTAssertEqual(f.model.whitePointReading?.greyscalePercent, 0)
+        XCTAssertTrue(f.model.presentingPatchResult)
+    }
+}
+
+final class WhiteAudit: XCTestCase {
+    let unit = MonitorWhitePoint.d65.unitXYZ(measured: .zero)
+    func meter(_ v: SIMD3<Double>) -> NativeMeterReading {
+        NativeMeterReading(x: v.x, y: v.y, z: v.z, spectrum: [], minimumChromaticityLuminance: 0.2)
+    }
+
+    func testIdenticalDetector() throws {
+        let nm = (0..<128).map { 350.0 + Double($0) * 3.25 }
+        func reconstruct(_ a: [Double]) -> (standard: [Double], fine: [Double]) {
+            I1Pro3Factory.reconstructSpectra(
+                detector: a, wavelengths: nm,
+                gains: Array(repeating: 1, count: 36), strayLight: Array(repeating: 0, count: 36 * 36),
+                includeFine: true)
+        }
+        func peak(_ center: Double, _ sd: Double) -> [Double] { nm.map { exp(-0.5 * pow(($0 - center) / sd, 2)) } }
+        let primary = [peak(630, 10), peak(535, 16), peak(453, 9)]
+        let basis = try primary.map { try CIE1931.reading(spectrum: reconstruct($0).standard).xyz }
+        let weights = simd_double3x3(columns: (basis[0], basis[1], basis[2])).inverse * (unit * 120)
+        let data = nm.indices.map { i in dot(weights, SIMD3(primary[0][i], primary[1][i], primary[2][i])) }
+        let spectra = reconstruct(data)
+        let standard = try CIE1931.reading(spectrum: spectra.standard)
+        let fine = try CIE1931.reading(spectrum: spectra.fine, grid: .fine)
+        let model = try NativeCorrelationReferenceColorimetry.i1ProfilerModel.referenceReading(standard)
+        XCTAssertEqual(try XCTUnwrap(monitorChromaticityError(standard.xyz, unit)), 0, accuracy: 1e-10)
+        XCTAssertGreaterThan(try XCTUnwrap(monitorChromaticityError(fine.xyz, standard.xyz)), 0.001)
+        XCTAssertGreaterThan(try XCTUnwrap(monitorChromaticityError(model.xyz, standard.xyz)), 0.0005)
+        for id in ["2015_2", "2015_10"] {
+            let other = try NativeObserver.resolve(id).reweight(standard)
+            XCTAssertNotEqual(other.xyz, standard.xyz)
+            XCTAssertEqual(other.standardXYZ, standard.xyz)
+        }
+        let json: [String: Any] = [
+            "version": 1, "meterSerial": 42, "offsetStepNanometers": 10.0 / 3,
+            "lines": [
+                ["wavelengthNanometers": 380, "response": [0.1, 0.45, 0.45]],
+                ["wavelengthNanometers": 730, "response": [0.2, 0.6, 0.2]],
+            ],
+        ]
+        let slit = try SlitFunction(data: JSONSerialization.data(withJSONObject: json))
+        let pair = try SlitFunctionComparison(spectrum: spectra.fine, slit: slit)
+        XCTAssertEqual(pair.baseline.xyz, fine.xyz)
+        XCTAssertEqual(pair.corrected.xyz, try slit.emissiveReading(spectrum: spectra.fine).xyz)
+        XCTAssertNotEqual(pair.corrected.xyz, pair.baseline.xyz)
+        let row = WhiteReading(native: standard, instrument: DirectInstrument.spectrometer.rawValue)
+        for _ in 0..<30 {
+            let repeatData = reconstruct(data)
+            XCTAssertEqual(repeatData.standard, spectra.standard)
+            XCTAssertEqual(repeatData.fine, spectra.fine)
+            let test = WhiteReading(
+                native: try CIE1931.reading(spectrum: repeatData.standard),
+                instrument: DirectInstrument.spectrometer.rawValue)
+            let restored = try JSONDecoder().decode(WhiteReading.self, from: JSONEncoder().encode(test))
+            XCTAssertEqual([row.x, row.y, row.luminance], [restored.x, restored.y, restored.luminance])
+            XCTAssertEqual(try XCTUnwrap(row.cct), try XCTUnwrap(restored.cct))
+        }
+        let above = WhiteReading(
+            native: meter(unit * 5001), instrument: DirectInstrument.spectrometer.rawValue, meterLuminanceMaximum: 5000)
+        XCTAssertNil(above.cct)
+        XCTAssertFalse(above.chromaticityReliable ?? true)
+    }
+
+    @MainActor func testCancellingWhiteErrors() async throws {
+        let w = unit * 120
+        let delta = SIMD3(3.0, 0, -3)
+        let off = [w + delta, w - delta, w]
+        XCTAssertGreaterThan(try XCTUnwrap(monitorChromaticityError(off[0], w)), 0.005)
+        let chart = NativeCorrelationChart.patches.map { _ in meter(w) }
+        XCTAssertThrowsError(try NativeCorrelationChart.compareWhite(chart: chart, spot: off.map(meter)))
+        let unstableY = [w * 0.9, w * 1.1, w]
+        XCTAssertThrowsError(try NativeCorrelationChart.compareWhite(chart: chart, spot: unstableY.map(meter)))
+        let good = [w * 0.999, w * 1.001, w]
+        XCTAssertTrue(try NativeCorrelationChart.compareWhite(chart: chart, spot: good.map(meter)).agrees)
+        var unstableChart = chart
+        unstableChart[0] = meter(off[0])
+        unstableChart[1] = meter(off[1])
+        XCTAssertThrowsError(try NativeCorrelationChart.compareWhite(chart: unstableChart, spot: good.map(meter)))
+        let baseline = [MonitorPatchReading(rgb: SIMD3(repeating: 1), xyz: w)]
+        let trial = MonitorShadowCalibration.Report(
+            outcome: .alreadyNeutral, baseline: baseline, candidate: [], baselineError: 0, candidateError: nil,
+            whiteShift: nil, failedNeighbor: nil)
+        var index = 0
+        let final = try await MonitorShadowCalibration.verifyInstalledD65(
+            trial, targetY: 1, minimumY: 0.2, expectedWhiteY: 120
+        ) { rgb in
+            if rgb.x < 1 { return self.unit }
+            defer { index += 1 }
+            return off[index]
+        }
+        XCTAssertFalse(final.passed)
+        let basis = simd_double3x3(
+            columns: (SIMD3(0.4124, 0.2126, 0.0193), SIMD3(0.3576, 0.7152, 0.1192), SIMD3(0.1805, 0.0722, 0.9505)))
+        var i = 0
+        let samples = MonitorCharacterization.chart.map { rgb -> MonitorPatchReading in
+            if rgb == SIMD3(repeating: 1) {
+                defer { i += 1 }
+                return MonitorPatchReading(rgb: rgb, xyz: off[i])
+            }
+            return MonitorPatchReading(rgb: rgb, xyz: 120 * (basis * rgb))
+        }
+        XCTAssertThrowsError(try MonitorCharacterization(readings: samples))
+        let stable = samples.map { $0.rgb == SIMD3(repeating: 1) ? MonitorPatchReading(rgb: $0.rgb, xyz: w) : $0 }
+        XCTAssertEqual(try MonitorCharacterization(readings: stable).white, w)
+    }
+
+    func testHistoricalWhite() throws {
+        let chart = SIMD3(114.16141214992959, 122.03509859040824, 129.32185086595486)
+        let spots = [
+            SIMD3(115.08727243149086, 121.56720599104338, 132.4541891217127),
+            SIMD3(115.08566348795861, 121.56922645051955, 132.46844158197618),
+            SIMD3(115.06544485804551, 121.54982199619981, 132.4495468931047),
+        ]
+        let mean = spots.reduce(.zero, +) / 3
+
+        XCTAssertEqual(try XCTUnwrap(monitorChromaticityError(chart, mean)), 0.0027949402, accuracy: 1e-9)
+    }
+
+    @MainActor func testProfileChecks() throws {
+        let setup = DirectDisplaySetup(display: "same", preset: "same", profileHash: "a")
+        XCTAssertThrowsError(try setup.validate(.init(display: "same", preset: "same", profileHash: "b")))
+        let ccmx = NativeCorrectionSetup(display: "same", preset: "same")
+        XCTAssertNoThrow(try ccmx.validate(current: .init(display: "same", preset: "same")))
+        XCTAssertEqual(
+            DirectPatchPlan.greyscale.steps.first?.rgb,
+            DirectPatchPlan.single(level: 100, colour: .neutral).steps.first?.rgb)
+        let gamma = try MonitorGammaTable.identity(count: 256)
+        var channels = gamma.channels
+        channels[2][255] -= 0.002
+        let changed = try MonitorGammaTable(channels: channels)
+        XCTAssertFalse(gamma.matches(changed, tolerance: DirectCurveBypass.tolerance))
+        XCTAssertTrue(gamma.matches(try MonitorGammaTable.identity(count: 512), tolerance: DirectCurveBypass.tolerance))
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+
+    func testWhiteAuditMatchesOnlyComparableWhiteHistory() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        f.model.measurementMode = .direct
+        func save(
+            _ y: Double, grid: NativeSpectralGrid = .standard, gamma: String? = "gamma",
+            correction: String? = nil, calibration: UUID
+        ) throws {
+            let sample = NativeMeterReading(
+                x: y * 0.95, y: y, z: y * 1.09, spectrum: [], spectralGrid: grid,
+                minimumChromaticityLuminance: 0.2
+            ).recorded(
+                with: .spectrometer(
+                    calibrationID: calibration, shift: 0, tileTemperature: 24, boardTemperature: 25,
+                    previewPeak: 2456, ticks: 200, seconds: 0.06, frames: 17, retries: 0, shield: 108))
+            let copy = try JSONDecoder().decode(NativeMeterReading.self, from: JSONEncoder().encode(sample))
+            var row = WhiteReading(native: copy, instrument: DirectInstrument.spectrometer.rawValue)
+            row.directWhite = DirectWhiteConditions(
+                display: "id", preset: "preset", profile: "icc", gamma: gamma,
+                bypass: false, serial: "42", grid: grid, exposure: .standard, slit: nil, correction: correction,
+                sample: copy)
+            XCTAssertEqual(row.directWhite?.tileCalibration, calibration)
+            try f.model.saveReading(row)
+        }
+        let tile = UUID()
+        try save(120, calibration: tile)
+        XCTAssertNil(f.model.whiteRepeatNotice)
+        try save(120, calibration: tile)
+        XCTAssertTrue(f.model.whiteRepeatNotice?.contains("Δu′v′") == true)
+        XCTAssertFalse(f.model.whiteRepeatNotice?.contains("outside") == true)
+        try save(126, calibration: UUID())
+        XCTAssertTrue(f.model.whiteRepeatNotice?.contains("outside") == true)
+        XCTAssertTrue(f.model.whiteRepeatNotice?.contains("new tile") == true)
+        try save(120, grid: .fine, gamma: "other", correction: "ccmx", calibration: tile)
+        for field in ["spectral grid", "display curves", "CCMX"] {
+            XCTAssertTrue(f.model.whiteRepeatNotice?.contains(field) == true)
+        }
+        XCTAssertFalse(f.model.whiteRepeatNotice?.contains("Δu′v′") == true)
+        try save(120, gamma: nil, calibration: tile)
+        try save(120, gamma: nil, calibration: tile)
+        XCTAssertTrue(f.model.whiteRepeatNotice?.contains("unavailable") == true)
+        let reloaded = StudioModel(defaults: f.defaults)
+        XCTAssertEqual(reloaded.whiteRepeatNotice, f.model.whiteRepeatNotice)
+        XCTAssertEqual(reloaded.readings, f.model.readings)
     }
 }

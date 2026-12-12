@@ -42,18 +42,29 @@ enum NativeInstalledProfileVerification {
         let minimumY = session.verificationMinimumY
         defer { patch.close() }
 
+        var expectedGamma = original
+        func verify() throws {
+            try control.verifyCurrentAssignment()
+            let current = try NativeDisplayGamma.read(display)
+            guard current.matches(expectedGamma, tolerance: DirectCurveBypass.tolerance) else {
+                throw ArgumentError.invalid("Display curves changed during ICC verification.")
+            }
+        }
         func read(_ rgb: SIMD3<Double>) async throws -> SIMD3<Double> {
             try Task.checkCancellation()
             guard (try? NativeProfileAssignment.display(for: session.displayUUID)) == display else {
                 throw ArgumentError.invalid("The selected display disconnected during verification.")
             }
-            try control.verifyCurrentAssignment()
+            try verify()
             let sample = try await patch.measure(rgb: rgb) {
-                try control.verifyCurrentAssignment()
+                try verify()
                 return try await meter.measure(grid: session.verificationSpectralGrid, slitFunction: slitFunction,
                                                observer: observer, exposure: session.displayExposure ?? .standard)
             }
-            try control.verifyCurrentAssignment()
+            try verify()
+            guard sample.photometricY <= NativeI1Pro3Plus.displayLuminanceRange.upperBound else {
+                throw ArgumentError.invalid("Verification patch exceeds the spectrometer’s luminance range.")
+            }
             guard sample.photometricY >= NativeI1Pro3Plus.displayLuminanceRange.lowerBound else { return .zero }
             return try (session.correctionReferenceColorimetry ?? .directUSB).referenceReading(sample).xyz
         }
@@ -64,9 +75,14 @@ enum NativeInstalledProfileVerification {
             try Task.checkCancellation()
             progress("Temporarily assign the ICC for optical verification")
             try await control.applyBase(profile: baseProfile, table: base)
+            expectedGamma = base
             try patch.refreshColorSpace()
             let trial = try await MonitorShadowCalibration.refine(base: base, targetY: targetY, minimumY: minimumY,
-                                                                 phase: .installedD65, d65White: d65White, read: read, apply: control.apply,
+                                                                 phase: .installedD65, d65White: d65White, read: read, apply: { table in
+                                                                     try await control.apply(table)
+                                                                     expectedGamma = table
+                                                                     try patch.refreshColorSpace()
+                                                                 },
                                                                  progress: progress)
             guard trial.table != nil || trial.report.outcome == .alreadyNeutral else {
                 try await control.restore()
@@ -79,6 +95,7 @@ enum NativeInstalledProfileVerification {
             let table = trial.table ?? base
             let libraryURL = try NativeProfileAssignment.libraryProfileURL(prefix: trial.table == nil ? "Monitor" : "Monitor-Shadow")
             let data = try await control.activatePermanent(libraryURL, table: table)
+            expectedGamma = table
             try patch.refreshColorSpace()
             progress("Remeasure 6% gray and D65 white with the final ICC active")
             let verification = try await MonitorShadowCalibration.verifyInstalledD65(trial.report, targetY: targetY,

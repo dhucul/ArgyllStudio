@@ -8,10 +8,11 @@ public struct SlitFunctionComparison: Encodable, Sendable {
     public let algorithmVersion = SlitFunction.algorithmVersion
     public let observer: String
 
-    init(spectrum: [Double], slit: SlitFunction, observer: NativeObserver = .standard) throws {
+    init(spectrum: [Double], slit: SlitFunction, observer: NativeObserver = .standard,
+         acquisition: DisplayAcquisition? = nil) throws {
         let standard = try CIE1931.reading(spectrum: spectrum, grid: .fine)
-        baseline = try observer.reweight(standard)
-        corrected = try observer.reweight(slit.emissiveReading(baseline: standard))
+        baseline = try observer.reweight(standard).recorded(with: acquisition)
+        corrected = try observer.reweight(slit.emissiveReading(baseline: standard)).recorded(with: acquisition)
         profileSHA256 = slit.sha256
         self.observer = observer.identity.name
     }
@@ -162,7 +163,7 @@ public struct SlitFunction: Sendable {
         try validate(mode: .emissive)
         // The inverse can rectify signed dark noise into a signal above the meter floor.
         // Keep the original XYZ for below-range patches used by calibration and verification.
-        guard baseline.y >= baseline.minimumChromaticityLuminance else {
+        guard NativeI1Pro3Plus.displayLuminanceRange.contains(baseline.y) else {
             return NativeMeterReading(x: baseline.x, y: baseline.y, z: baseline.z, spectrum: baseline.spectrum,
                                       spectralGrid: .fine, minimumChromaticityLuminance: baseline.minimumChromaticityLuminance,
                                       slitFunctionID: identifier, slitCorrectionApplied: false)

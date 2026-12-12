@@ -43,11 +43,14 @@ enum NativeDisplayGamma {
         }
     }
 
-    static func apply(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws {
+    @discardableResult
+    static func apply(_ table: MonitorGammaTable, display: CGDirectDisplayID) throws -> MonitorGammaTable {
         try write(table, display: display)
-        guard try read(display).matches(table) else {
+        let observed = try read(display)
+        guard observed.matches(table) else {
             throw ArgumentError.invalid("The display’s gamma table could not be verified after writing.")
         }
+        return observed
     }
 
     static func validateForWriting(_ table: MonitorGammaTable) throws {

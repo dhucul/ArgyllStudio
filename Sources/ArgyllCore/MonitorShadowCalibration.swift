@@ -86,7 +86,8 @@ public enum MonitorShadowCalibration {
                                               whiteShift: whiteShift, failedNeighbor: failedNeighbor))
         }
 
-        guard white.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
+        guard repeatableWhite(white.map(\.xyz), maxUV: 0.00075, maxY: 0.005),
+              white.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
               phase != .installedD65 || closeToD65(reference, target: d65White) else { return result(.whiteCheckFailed) }
         guard let baselineError, targetY >= minimumY, targetY > 0 else { return result(.belowMeterRange) }
         guard baselineError > neutralTolerance else {
@@ -163,7 +164,8 @@ public enum MonitorShadowCalibration {
                 candidate += verifiedNeighbors.flatMap { $0 } + newWhite
                 let verifiedWhite = mean(newWhite)
                 whiteShift = monitorChromaticityError(verifiedWhite, reference)
-                if newWhite.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
+                if repeatableWhite(newWhite.map(\.xyz), maxUV: 0.00075, maxY: 0.005),
+                   newWhite.allSatisfy({ usable($0.xyz, minimumY: minimumY) }),
                    stableWhite(verifiedWhite, from: reference),
                    phase != .installedD65 || closeToD65(verifiedWhite, target: d65White) {
                     for (index, pair) in zip(nearby, verifiedNeighbors).enumerated() {
@@ -220,7 +222,9 @@ public enum MonitorShadowCalibration {
             if trial.outcome == .alreadyNeutral { return error <= neutralTolerance }
             return trial.baselineError.map { improves(error, from: $0, factor: 0.85) } ?? false
         } ?? false
-        let passed = whiteReadings.allSatisfy { usable($0.xyz, minimumY: minimumY) }
+        let passed = repeatableWhite(baselineWhite.map(\.xyz), maxUV: 0.00075, maxY: 0.005)
+            && repeatableWhite(whiteReadings.map(\.xyz), maxUV: 0.00075, maxY: 0.005)
+            && whiteReadings.allSatisfy { usable($0.xyz, minimumY: minimumY) }
             && closeToD65(white, target: d65White) && (oldWhite.map { stableWhite(white, from: $0) } ?? false)
             && (expectedWhiteY.map { abs(white.y - $0) <= 0.03 * $0 } ?? true)
             && abs(shadowXYZ.y - targetY) <= toneTolerance + luminanceAllowance

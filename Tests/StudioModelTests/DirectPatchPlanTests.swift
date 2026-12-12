@@ -128,7 +128,7 @@ extension DirectPatchPlanTests {
         }
     }
 
-    func testCalibrationUsesSlitCorrectionButKeepsBelowRangeFallback() throws {
+    func testSharedSlitCorrectionKeepsRangeFallback() throws {
         let json: [String: Any] = [
             "version": 1, "meterSerial": 42, "offsetStepNanometers": 10.0 / 3.0,
             "lines": [
@@ -139,17 +139,19 @@ extension DirectPatchPlanTests {
         let slit = try SlitFunction(data: JSONSerialization.data(withJSONObject: json))
         var spectrum = Array(repeating: 0.0, count: NativeSpectralGrid.fine.sampleCount)
         let dark = try SlitFunctionComparison(spectrum: spectrum, slit: slit)
-        XCTAssertEqual(dark.primaryReading(forCalibration: true).slitCorrectionApplied, false)
-        XCTAssertEqual(dark.primaryLabel(forCalibration: true), "Baseline below meter range")
-        XCTAssertEqual(dark.primaryReading(forCalibration: true).xyz, dark.baseline.xyz)
+        XCTAssertEqual(dark.corrected.slitCorrectionApplied, false)
+        XCTAssertEqual(dark.primaryLabel, "Baseline below meter range")
+        XCTAssertEqual(dark.corrected.xyz, dark.baseline.xyz)
         spectrum[20] = 1.2
         spectrum[21] = 4.8
         spectrum[22] = 4
         let pair = try SlitFunctionComparison(spectrum: spectrum, slit: slit)
         XCTAssertNotEqual(pair.corrected.xyz, pair.baseline.xyz)
-        XCTAssertEqual(pair.primaryLabel(forCalibration: true), "Slit corrected")
-        XCTAssertEqual(pair.primaryLabel(forCalibration: false), "Slit baseline")
-        XCTAssertEqual(pair.primaryReading(forCalibration: true).xyz, pair.corrected.xyz)
-        XCTAssertEqual(pair.primaryReading(forCalibration: false).xyz, pair.baseline.xyz)
+        XCTAssertEqual(pair.primaryLabel, "Slit corrected")
+        XCTAssertEqual(pair.corrected.xyz, try slit.emissiveReading(spectrum: spectrum).xyz)
+        XCTAssertEqual(pair.baseline.xyz, try CIE1931.reading(spectrum: spectrum, grid: .fine).xyz)
+        let bright = try SlitFunctionComparison(spectrum: Array(repeating: 100, count: spectrum.count), slit: slit)
+        XCTAssertEqual(bright.primaryLabel, "Baseline above meter range")
+        XCTAssertNil(bright.corrected.chromaticityX)
     }
 }

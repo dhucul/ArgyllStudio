@@ -152,10 +152,8 @@ enum NativeProfileAssignment {
         if CGGetOnlineDisplayList(0, nil, &count) == .success, count == 1 {
             CGDisplayRestoreColorSyncSettings()
         }
-        for _ in 0..<12 {
-            if matches() { return }
-            await NativeColorSyncCalibration.waitForColorSync()
-        }
+        if await NativeColorSyncCalibration.pollUntilReady(wait: NativeColorSyncCalibration.waitForColorSync,
+                                                          ready: matches) { return }
         throw ArgumentError.invalid("macOS did not load the assigned ICC’s calibration curves.")
     }
 

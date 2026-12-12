@@ -48,7 +48,8 @@ public struct MonitorMeasurements {
         case "NO": scale = 1
         case "YES":
             let white = table.metadata["LUMINANCE_XYZ_CDM2"]?.split(whereSeparator: \.isWhitespace) ?? []
-            guard white.count == 3, let y = Double(white[1]), y.isFinite, y > 0 else {
+            guard white.count == 3, white.allSatisfy({ Double($0)?.isFinite == true }),
+                  let y = Double(white[1]), y > 0 else {
                 throw ArgumentError.invalid("Normalized .ti3 readings need the measured white luminance to recover absolute XYZ.")
             }
             scale = y / 100
@@ -244,6 +245,14 @@ public struct MonitorCorrelation {
             let standardXYZ = try referenceObserverID == nil ? referenceValues : reference.standardReadings(at: rgb)
             let referenceYs = referenceObserverID == nil ? referenceValues.map(\.y) : reference.photometricReadings[rgb]!
             let rangeYs = modeled ? reference.photometricReadings[rgb]! : referenceYs
+            if minimumY != nil, rangeYs.contains(where: { $0 > NativeI1Pro3Plus.displayLuminanceRange.upperBound }) {
+                throw ArgumentError.invalid("The i1Pro 3 reference exceeds the display luminance range.")
+            }
+            if rgb == SIMD3(repeating: 100) {
+                guard repeatableWhite(referenceValues, luminance: referenceYs), repeatableWhite(rawValues) else {
+                    throw ArgumentError.invalid("The repeated white readings in a measurement file disagree. Repeat the chart.")
+                }
+            }
             return (rgb: rgb, reference: Self.average(referenceValues), raw: Self.average(rawValues),
                     standardXYZ: standardXYZ.map(Self.average), referenceYs: referenceYs,
                     referenceY: referenceYs.reduce(0, +) / Double(referenceYs.count), rawValues: rawValues,

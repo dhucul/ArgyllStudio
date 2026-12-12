@@ -21,6 +21,21 @@ public enum PrintedStripChart {
               count == table.samples.count / table.fields.count else {
             throw ArgumentError.invalid("Choose a .ti2 layout with multi-patch strips prepared for the i1Pro 3 Plus.")
         }
+        // Modern printtarg emits comma-separated pass counts, including any padded slots.
+        if let raw = table.metadata["PASSES_IN_STRIPS2"] {
+            var remaining = count / steps
+            for part in raw.split(separator: ",", omittingEmptySubsequences: false) {
+                guard let passes = Int(part.trimmingCharacters(in: .whitespaces)), passes > 0, passes <= remaining else {
+                    throw ArgumentError.invalid("The chart has an invalid strip pass count.")
+                }
+                remaining -= passes
+            }
+            guard remaining == 0, count % steps == 0 else {
+                throw ArgumentError.invalid("The strip dimensions do not match the number of patch positions.")
+            }
+        } else if table.metadata["PASSES_IN_STRIPS"]?.trimmingCharacters(in: .whitespaces).isEmpty != false {
+            throw ArgumentError.invalid("The chart has no strip pass information.")
+        }
         let positions = stride(from: locations, to: table.samples.count, by: table.fields.count).map { table.samples[$0] }
         guard !positions.contains(""), Set(positions).count == positions.count else {
             throw ArgumentError.invalid("The chart layout has missing or duplicate patch positions.")

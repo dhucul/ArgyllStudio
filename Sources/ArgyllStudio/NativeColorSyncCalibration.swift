@@ -35,8 +35,8 @@ final class NativeColorSyncCalibration {
     private let display: CGDirectDisplayID
     private let uuid: CFUUID
     private let journal: URL
-    private let originalProfile: Data
     private var baseProfile: Data
+    private var trialProfileHash: String?
     private var recovery: Recovery
 
     static func requireNoPendingRecovery(at journal: URL) throws {
@@ -62,7 +62,6 @@ final class NativeColorSyncCalibration {
         self.display = display
         self.uuid = uuid
         self.journal = journal
-        self.originalProfile = profile
         self.baseProfile = profile
         let folder = (directory ?? root).appendingPathComponent(".Temporary ColorSync Calibration-\(UUID().uuidString)", isDirectory: true)
         recovery = Recovery(displayUUID: name, slot: assignment.slot, originalURL: assignment.url,
@@ -173,8 +172,9 @@ final class NativeColorSyncCalibration {
         let current = try Self.assignment(for: uuid)
         let expected = recovery.assignedTrials.last ?? recovery.originalURL
         let matchesURL = current.url?.standardizedFileURL == expected?.standardizedFileURL
-        guard current.slot == recovery.slot, matchesURL,
-              !recovery.assignedTrials.isEmpty || NativeProfileAssignment.activeProfile(display) == originalProfile else {
+        let expectedHash = recovery.assignedTrials.isEmpty ? recovery.originalHash : trialProfileHash
+        guard current.slot == recovery.slot, matchesURL, let expectedHash,
+              NativeProfileAssignment.fingerprint(display: display) == expectedHash else {
             throw ArgumentError.invalid("The display preset or profile changed during calibration.")
         }
     }
@@ -192,12 +192,15 @@ final class NativeColorSyncCalibration {
         recovery.assignedTrials = pending
         try profile.write(to: url, options: .atomic)
         try Self.setProfile(url, slot: recovery.slot, uuid: uuid)
-        try await Self.confirmProfile(NativeProfileAssignment.fingerprint(profile), table: table, display: display)
+        let hash = NativeProfileAssignment.fingerprint(profile)
+        try await Self.confirmProfile(hash, table: table, display: display)
+        trialProfileHash = hash
     }
 
     private func clearJournal(keeping: URL?) throws {
         try Self.cleanup(recovery, journal: journal, keeping: keeping)
         recovery.assignedTrials.removeAll()
+        trialProfileHash = nil
     }
 
     private static func cleanup(_ record: Recovery, journal: URL, keeping: URL?) throws {
@@ -287,20 +290,28 @@ final class NativeColorSyncCalibration {
         }
     }
 
+    // Check immediately and after each wait, including the final interval.
+    static func pollUntilReady(wait: () async -> Void, ready: () -> Bool) async -> Bool {
+        if ready() { return true }
+        for _ in 0..<12 {
+            await wait()
+            if ready() { return true }
+        }
+        return false
+    }
+
     private static func confirmProfile(_ hash: String, table: MonitorGammaTable, display: CGDirectDisplayID,
                                        checkAssignment: () throws -> Void = {}) async throws {
-        for _ in 0..<12 {
-            if NativeProfileAssignment.fingerprint(display: display) == hash {
-                try checkAssignment()
-                try await NativeProfileAssignment.confirmColorSyncGamma(table, display: display)
-                try checkAssignment()
-                guard NativeProfileAssignment.fingerprint(display: display) == hash else {
-                    throw ArgumentError.invalid("The display profile changed while confirming its gamma table.")
-                }
-                return
-            }
-            await NativeColorSyncCalibration.waitForColorSync()
+        guard await pollUntilReady(wait: waitForColorSync, ready: {
+            NativeProfileAssignment.fingerprint(display: display) == hash
+        }) else {
+            throw ArgumentError.invalid("ColorSync did not confirm the XDR profile assignment.")
         }
-        throw ArgumentError.invalid("ColorSync did not confirm the XDR profile assignment.")
+        try checkAssignment()
+        try await NativeProfileAssignment.confirmColorSyncGamma(table, display: display)
+        try checkAssignment()
+        guard NativeProfileAssignment.fingerprint(display: display) == hash else {
+            throw ArgumentError.invalid("The display profile changed while confirming its gamma table.")
+        }
     }
 }

@@ -241,7 +241,7 @@ public struct CorrectionDocument {
         return NativeMeterReading(x: xyz[0], y: xyz[1], z: xyz[2], spectrum: [],
                                  minimumChromaticityLuminance: minimum,
                                  observer: observer.identity.isStandard ? nil : observer.identity,
-                                 referencePhotometricY: photometricY)
+                                 referencePhotometricY: photometricY).recorded(with: reading.acquisition)
     }
 
     public init(url: URL) throws {
