@@ -30,31 +30,31 @@ struct MeasurementView: View {
             Toggle("Show i1Profiler comparison", isOn: $model.showI1ProfilerComparison)
                 .toggleStyle(.checkbox)
         }
-        Panel(title: model.measurementMode == .direct ? "Patch measurement" : "White point & brightness", subtitle: model.latestReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
+        Panel(title: model.measurementMode == .direct ? "Patch measurement" : "White point & brightness", subtitle: model.whitePointReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
             HStack(alignment: .top, spacing: 30) {
-                Metric(label: luminanceLabel, value: model.latestReading.map { displayLuminance($0, digits: 1) } ?? "—", unit: model.latestReading?.luminanceUnit ?? (model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
+                Metric(label: luminanceLabel, value: model.whitePointReading.map { displayLuminance($0, digits: 1) } ?? "—", unit: model.whitePointReading?.luminanceUnit ?? (model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
-                Metric(label: "Colour temperature", value: model.latestReading?.cct.map { String(format: "%.0f", $0) } ?? "—", unit: "K · CCT")
+                Metric(label: "Colour temperature", value: model.whitePointReading?.cct.map { String(format: "%.0f", $0) } ?? "—", unit: "K · CCT")
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
                 VStack(alignment: .leading, spacing: 12) {
                     Eyebrow(text: "Chromaticity")
                     HStack(spacing: 20) {
-                        VStack(alignment: .leading, spacing: 3) { Text("x").foregroundStyle(Palette.secondary); Text(chromaticity(model.latestReading, \.x)) }
-                        VStack(alignment: .leading, spacing: 3) { Text("y").foregroundStyle(Palette.secondary); Text(chromaticity(model.latestReading, \.y)) }
+                        VStack(alignment: .leading, spacing: 3) { Text("x").foregroundStyle(Palette.secondary); Text(chromaticity(model.whitePointReading, \.x)) }
+                        VStack(alignment: .leading, spacing: 3) { Text("y").foregroundStyle(Palette.secondary); Text(chromaticity(model.whitePointReading, \.y)) }
                     }.font(.system(size: 17, weight: .light, design: .monospaced))
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.padding(.vertical, 12)
-            if model.latestReading?.isAboveMeterLuminanceRange == true {
+            if model.whitePointReading?.isAboveMeterLuminanceRange == true {
                 Hint(text: Self.overRangeNotice)
             } else if let notice = model.whiteReadoutNotice {
                 Hint(text: notice)
             } else {
-                Text(model.latestReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
+                Text(model.whitePointReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
             }
-            Text(model.latestReading?.observerDescription ?? model.settings.observerLabel)
+            Text(model.whitePointReading?.observerDescription ?? model.settings.observerLabel)
                 .font(.system(size: 11)).foregroundStyle(Palette.secondary)
-                .help(model.latestReading?.observerSHA256.map { "Observer data SHA-256: " + $0 } ?? "Compare measurements made with the same observer and display preset.")
-            if let reading = model.latestReading {
+                .help(model.whitePointReading?.observerSHA256.map { "Observer data SHA-256: " + $0 } ?? "Compare measurements made with the same observer and display preset.")
+            if let reading = model.whitePointReading {
                 if let uv = reading.uvPrime {
                     Text("u′ \(uv.x, specifier: "%.6f") · v′ \(uv.y, specifier: "%.6f")")
                         .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
@@ -92,11 +92,12 @@ struct MeasurementView: View {
             }
         }
         if model.showI1ProfilerComparison {
-            I1ProfilerMeasurementView(reading: model.latestReading)
+            I1ProfilerMeasurementView(reading: model.whitePointReading)
             I1ProfilerDisplayReferenceView(model: model)
         }
         if model.measurementMode == .direct {
             directControls
+            GreyscaleResults(model: model)
         } else {
             HStack(alignment: .top, spacing: 20) {
                 Panel(title: "Monitor & instrument", icon: "cable.connector") {
@@ -145,7 +146,10 @@ struct MeasurementView: View {
                             ].compactMap { $0 }.joined(separator: "\n"))
                         VStack(alignment: .trailing, spacing: 3) {
                             Text(displayLuminance(reading, digits: 2)).help(reading.luminanceUnit)
-                            if reading.isAboveMeterLuminanceRange == true {
+                            if reading.isBelowMeterLuminanceRange == true {
+                                Text("Below range").foregroundStyle(Palette.accent)
+                                    .help("Luminance is a raw estimate. Colour is unavailable.")
+                            } else if reading.isAboveMeterLuminanceRange == true {
                                 Text("Over range").foregroundStyle(Palette.accent).help(Self.overRangeNotice)
                             }
                         }.frame(width: 80, alignment: .trailing)
@@ -210,7 +214,7 @@ struct MeasurementView: View {
                 case .tile:
                     Button("Calibrate on tile") { model.calibrateDirectMeter() }.buttonStyle(PrimaryButton())
                 case .ready:
-                    Button("Take reading") { model.takeDirectReading() }.buttonStyle(PrimaryButton())
+                    Button(model.automaticGreyscale ? "Measure greyscale" : "Take reading") { model.takeDirectReading() }.buttonStyle(PrimaryButton())
                 case .reviewing:
                     Button("Show patch") { model.showDirectSpotPatch() }.buttonStyle(PrimaryButton())
                 case .opening, .calibrating, .reading, .stopping:
@@ -236,11 +240,21 @@ struct MeasurementView: View {
                     Text(screen.localizedName).tag(NativeDisplayPatch.id(of: screen))
                 }
             }.disabled(model.directStage != nil)
+            Toggle("Automatic greyscale sequence", isOn: $model.automaticGreyscale)
+                .toggleStyle(.checkbox)
+                .disabled(!model.canAdjustDirectSpotPatch)
+            if model.automaticGreyscale {
+                GreyscaleInstructions()
+                if model.directSpotPatchVisible, let progress = model.patchProgress {
+                    Text(model.currentTitle)
+                    ProgressView(value: progress)
+                }
+            }
             Toggle("Bypass display calibration curves", isOn: $model.bypassDirectCalibration)
                 .toggleStyle(.checkbox)
                 .disabled(!model.canAdjustDirectSpotPatch)
             if model.bypassDirectCalibration {
-                Hint(text: "The meter checks three gray patches before each reading. Your display preset stays active. Studio Display XDR uses temporary ColorSync profiles, then restores your calibration.")
+                Hint(text: "The meter checks three gray patches before each reading or sequence. Your display preset stays active. Studio Display XDR uses temporary ColorSync profiles, then restores your calibration.")
             }
             if model.directInstrument == .spectrometer {
                 I1ProfilerExposurePicker(exposure: $model.nativeDisplayExposure)
@@ -250,11 +264,13 @@ struct MeasurementView: View {
                 if model.slitFunctionProfileName != nil {
                     Text("Each exposure saves paired baseline and corrected readings with 3.33 nm sample spacing. X-Rite specifies 10 nm optical resolution.")
                         .font(.system(size: 11)).foregroundStyle(Palette.secondary)
-                    Picker("Patch colour", selection: $model.slitComparisonPatch) {
-                        ForEach(SlitComparisonPatch.allCases, id: \.self) { patch in
-                            Text(patch.rawValue).tag(patch)
-                        }
-                    }.disabled(!model.canAdjustDirectSpotPatch)
+                    if !model.automaticGreyscale {
+                        Picker("Patch colour", selection: $model.slitComparisonPatch) {
+                            ForEach(SlitComparisonPatch.allCases, id: \.self) { patch in
+                                Text(patch.rawValue).tag(patch)
+                            }
+                        }.disabled(!model.canAdjustDirectSpotPatch)
+                    }
                 } else {
                     SpectrumGridPicker(selection: $model.directSpectralGrid)
                         .disabled(!model.canAdjustDirectSpotPatch)
@@ -262,12 +278,14 @@ struct MeasurementView: View {
                 SlitFunctionControls(model: model, mode: .emissive)
             }
             if model.directInstrument.isColorimeter { MeasurementCorrectionStatus(model: model) }
-            HStack {
-                Slider(value: $model.directPatchLevel, in: 0...100, step: 1) {
-                    Text(model.directInstrument == .spectrometer && model.slitFunctionProfileName != nil ? "Patch level" : "Neutral patch")
-                }
-                Text("\(model.directPatchLevel, specifier: "%.0f")%").monospacedDigit().frame(width: 42, alignment: .trailing)
-            }.disabled(!model.canAdjustDirectSpotPatch)
+            if !model.automaticGreyscale {
+                HStack {
+                    Slider(value: $model.directPatchLevel, in: 0...100, step: 1) {
+                        Text(model.directInstrument == .spectrometer && model.slitFunctionProfileName != nil ? "Patch level" : "Neutral patch")
+                    }
+                    Text("\(model.directPatchLevel, specifier: "%.0f")%").monospacedDigit().frame(width: 42, alignment: .trailing)
+                }.disabled(!model.canAdjustDirectSpotPatch)
+            }
             if !model.nativeWorkflowActive, !model.reflectiveSession, !model.ambientSession, model.directStage == .tile {
                 Text("Seat the spectrometer on its matching white calibration tile and click Calibrate on tile.")
             } else if !model.nativeWorkflowActive, !model.reflectiveSession, !model.ambientSession, model.directStage == .ready {
@@ -287,6 +305,10 @@ struct MeasurementView: View {
 
     private var luminanceLabel: String {
         guard model.measurementMode == .direct else { return "White brightness (Y)" }
+        if let level = model.whitePointReading?.greyscalePercent {
+            if level == 100 { return model.latestSlitComparison == nil ? "White 100% (Y)" : "White baseline 100% (Y)" }
+            return model.latestSlitComparison == nil ? "Greyscale \(level)% (Y)" : "Baseline \(level)% (Y)"
+        }
         return model.latestSlitComparison == nil ? "Patch luminance (Y)" : "Baseline luminance (Y)"
     }
 

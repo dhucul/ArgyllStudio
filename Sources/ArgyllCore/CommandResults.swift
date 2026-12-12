@@ -72,6 +72,9 @@ public enum CommandResults {
     }
 
     static func validateCalibration(_ table: CGATSTable) throws {
+        guard table.metadata["DEVICE_CLASS"] == "DISPLAY", table.metadata["COLOR_REP"] == "RGB" else {
+            throw ArgumentError.invalid("Expected a DISPLAY calibration with RGB device values.")
+        }
         let required = ["RGB_I", "RGB_R", "RGB_G", "RGB_B"]
         let columns = required.compactMap { table.fields.firstIndex(of: $0) }
         guard Set(table.fields).count == table.fields.count, columns.count == required.count,

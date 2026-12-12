@@ -31,7 +31,7 @@ struct StudioView: View {
                         if url != nil && model.page == .corrections { scroll.scrollTo("workspace-page-top", anchor: .top) }
                     }
                     .onChange(of: model.correctionSession) { wasActive, isActive in
-                        if wasActive && !isActive && model.status == "Complete" && model.page == .corrections {
+                        if wasActive && !isActive && ["Complete", "Complete with warnings"].contains(model.status) && model.page == .corrections {
                             scroll.scrollTo("workspace-page-top", anchor: .top)
                         }
                     }
@@ -104,7 +104,7 @@ struct StudioView: View {
 
     private var footer: some View {
         HStack(spacing: 9) {
-            Circle().fill(model.running ? Palette.accent : model.status == "Failed" ? .red : Palette.green).frame(width: 6, height: 6)
+            Circle().fill(model.running ? Palette.accent : model.status == "Failed" ? .red : model.status == "Complete with warnings" ? .orange : Palette.green).frame(width: 6, height: 6)
             Text(model.running ? model.currentTitle : model.status == "Idle" ? "Ready when you are" : model.currentTitle).font(.system(size: 11)).foregroundStyle(Palette.secondary)
             if model.running, model.stageCount > 1 { Text("\(model.stageIndex) / \(model.stageCount)").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.accent) }
             Spacer()

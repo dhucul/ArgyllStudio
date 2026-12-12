@@ -2,6 +2,58 @@ import XCTest
 @testable import ArgyllCore
 
 final class CommandResultsTests: XCTestCase {
+    func testYxyRequiresAnIndependentLabelAndSeparator() throws {
+        for label in ["notYxy: ", "Yxy", "xyYxy="] {
+            XCTAssertNil(WhiteReading(output: "Result is " + label + "120 .31 .32"))
+        }
+        for label in ["Yxy: ", "Yxy ", "Yxy=", "Yxy\t"] {
+            XCTAssertEqual(WhiteReading(output: "Result is " + label + "120 .31 .32")?.luminance, 120)
+        }
+    }
+
+    func testNonpositiveTemperatureIsDiscardedWithoutLosingTheReading() throws {
+        for kelvin in ["0", "-1", "1e309"] {
+            let spot = try XCTUnwrap(WhiteReading(output: "Result is Yxy: 120 .31 .32, CCT = \(kelvin)K"))
+            let report = try XCTUnwrap(WhiteReading(reportOutput: """
+            White level = 120
+            White chromaticity coordinates .31, .32
+            White Correlated Color Temperature = \(kelvin)K
+            """, method: "Report"))
+            XCTAssertNil(spot.cct)
+            XCTAssertNil(report.cct)
+            XCTAssertEqual(spot.luminance, 120)
+            XCTAssertEqual(report.luminance, 120)
+        }
+    }
+
+    func testMonitorCalibrationRequiresDisplayAndRGBMetadata() throws {
+        let valid = """
+        CAL
+        DEVICE_CLASS "DISPLAY"
+        COLOR_REP "RGB"
+        NUMBER_OF_FIELDS 4
+        BEGIN_DATA_FORMAT
+        RGB_I RGB_R RGB_G RGB_B
+        END_DATA_FORMAT
+        NUMBER_OF_SETS 2
+        BEGIN_DATA
+        0 0 0 0
+        1 1 1 1
+        END_DATA
+        """
+        func validate(_ text: String) throws {
+            let table = try CGATSTable(text: text, signatures: ["CAL"], context: "Display calibration")
+            try CommandResults.validateCalibration(table)
+        }
+        try validate(valid)
+        for (field, value) in [("DEVICE_CLASS", "DISPLAY"), ("COLOR_REP", "RGB")] {
+            let line = "\(field) \"\(value)\""
+            XCTAssertThrowsError(try validate(valid.replacingOccurrences(of: line, with: "")))
+        }
+        XCTAssertThrowsError(try validate(valid.replacingOccurrences(of: "DISPLAY", with: "OUTPUT")))
+        XCTAssertThrowsError(try validate(valid.replacingOccurrences(of: "COLOR_REP \"RGB\"", with: "COLOR_REP \"CMYK\"")))
+    }
+
     func testModeChangingFlagsDisableAbsoluteReadoutWithoutRemovingArguments() throws {
         for flag in ["-eb", "-eB", "-ew", "-eW", "-pb", "-pw", "-a", "-f", "-t", "-rw"] {
             let command = try CalibrationSettings().whiteMeasurement(extra: flag)

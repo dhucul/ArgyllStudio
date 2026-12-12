@@ -79,6 +79,18 @@ public enum TextMatch {
     public static func first(_ pattern: String, in text: String) -> String? { groups(pattern, in: text)?.first }
 }
 
+package enum DirectInstrument: String, CaseIterable, Sendable {
+    case spectrometer = "X-Rite i1Pro3 Plus"
+    case colorimeter = "X-Rite i1Display Pro"
+    case displayPlusHL = "Calibrite Display Plus HL"
+
+    package var isColorimeter: Bool { self != .spectrometer }
+
+    package var displayLuminanceRange: ClosedRange<Double>? {
+        self == .spectrometer ? NativeI1Pro3Plus.displayLuminanceRange : nil
+    }
+}
+
 public struct WhiteReading: Identifiable, Codable, Equatable {
     public var id = UUID()
     public var date = Date()
@@ -89,12 +101,15 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public private(set) var i1ProfilerComparison: I1ProfilerWhiteComparison?
     public var source: String
     public var method: String?
+    public var greyscalePercent: Int?
+    public var greyscaleSequenceID: UUID?
     public var observer: String?
     public var observerName: String?
     public var observerSHA256: String?
     public var instrumentName: String?
     public var chromaticityReliable: Bool?
-    // A missing flag means the instrument's upper luminance limit was not checked.
+    // A missing flag means that limit was not checked for this reading.
+    public private(set) var isBelowMeterLuminanceRange: Bool?
     public private(set) var isAboveMeterLuminanceRange: Bool?
     public var d65DeltaUVPrime: Double?
     // An empty path records a session run without a correction option.
@@ -111,12 +126,27 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         return status + " · " + URL(fileURLWithPath: correctionPath).lastPathComponent
     }
 
+    package mutating func restoreDirectMeterRange() {
+        guard method?.hasPrefix(DisplayMeasurementMode.direct.rawValue) == true,
+              let instrumentName, let meter = DirectInstrument(rawValue: instrumentName) else { return }
+        guard let range = meter.displayLuminanceRange else {
+            // Earlier builds used the reference instrument's colour floor for corrected meters.
+            isBelowMeterLuminanceRange = nil
+            return
+        }
+        // Legacy history lacks photometric Y when a different observer was selected.
+        if isBelowMeterLuminanceRange == nil, observer == "1931_2", luminance.isFinite {
+            isBelowMeterLuminanceRange = luminance < range.lowerBound
+        }
+    }
+
     public static func csv(_ readings: [WhiteReading]) -> String {
         let formatter = ISO8601DateFormatter()
         func cell(_ value: String) -> String {
             value.rangeOfCharacter(from: CharacterSet(charactersIn: ",\n\r\"")) != nil ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
         }
-        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K,Over range\n"
+        let includeLevel = readings.contains { $0.greyscalePercent != nil }
+        let header = "Time,Method,Observer,Observer SHA-256,Y,Y unit,x,y,CCT K,Instrument,Correction selection,Correction file,u (1960),v (1960),u′,v′,D65 Δu′v′,McCamy estimate K,Over range" + (includeLevel ? ",Below range,Greyscale %\n" : "\n")
         return header + readings.map { reading in
             let original = [formatter.string(from: reading.date), reading.method ?? "Spot measurement", reading.observerDescription,
              reading.observerSHA256 ?? "", String(reading.luminance), reading.luminanceUnit,
@@ -128,7 +158,10 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
             let approximateCCT = reading.cct.flatMap { _ in reading.mcCamyCCT }
             let derived = [uv?.x, uv?.y, prime?.x, prime?.y, reading.d65DeltaUVPrime, approximateCCT]
             let overRange = reading.isAboveMeterLuminanceRange.map { $0 ? "Yes" : "No" } ?? ""
-            return (original + derived.map { $0.map { String($0) } ?? "" } + [overRange]).map(cell).joined(separator: ",")
+            let belowRange = reading.isBelowMeterLuminanceRange.map { $0 ? "Yes" : "No" } ?? ""
+            let level = includeLevel ? [belowRange, reading.greyscalePercent.map(String.init) ?? ""] : []
+            let columns = original + derived.map { $0.map { String($0) } ?? "" } + [overRange] + level
+            return columns.map(cell).joined(separator: ",")
         }.joined(separator: "\n")
     }
 
@@ -137,6 +170,11 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         let chromaticity = reading.chromaticity
         luminance = reading.y
         if reading.photometricY.isFinite {
+            // Observer-weighted Y can differ from the photometric value used by the meter.
+            // A CCMX can restrict colour reporting independently of the measuring instrument.
+            if let range = DirectInstrument(rawValue: instrument)?.displayLuminanceRange {
+                isBelowMeterLuminanceRange = reading.photometricY < range.lowerBound
+            }
             isAboveMeterLuminanceRange = meterLuminanceMaximum.map { reading.photometricY > $0 }
         }
         x = chromaticity?.x ?? 0
@@ -160,7 +198,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     }
     public static func temperature(in output: String) -> Double? {
         let pattern = #"(?:\bCCT|Correlated\s+color\s+temperature)\s*[:=]\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)(?=K?($|[\s,]))"#
-        guard let value = TextMatch.first(pattern, in: output).flatMap(Double.init), value.isFinite else { return nil }
+        guard let value = TextMatch.first(pattern, in: output).flatMap(Double.init), value.isFinite, value > 0 else { return nil }
         return value
     }
 
@@ -173,7 +211,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public init?(output: String, observer: String? = nil) {
         let number = #"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"#
         // spotread -e -x prints absolute Y followed by chromaticity x and y.
-        guard let values = TextMatch.groups("Yxy\\s*[:=]?\\s*" + number + "\\s+" + number + "\\s+" + number + #"(?=$|[\s,])"#, in: output),
+        guard let values = TextMatch.groups(#"\bYxy(?:\s*[:=]\s*|\s+)"# + number + "\\s+" + number + "\\s+" + number + #"(?=$|[\s,])"#, in: output),
               let luminance = Double(values[0]), let x = Double(values[1]), let y = Double(values[2]),
               Self.validWhite(luminance, x: x, y: y, observer: observer ?? "1931_2") else { return nil }
         self.observer = observer
@@ -190,7 +228,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
         self.observer = observer
         self.luminance = white; self.x = x; self.y = y
         self.cct = TextMatch.first(#"White\s+Correlated\s+Color\s+Temperature\s*=\s*"# + number + #"(?=K?($|[\s,]))"#, in: reportOutput)
-            .flatMap(Double.init).flatMap { $0.isFinite ? $0 : nil }
+            .flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         self.source = reportOutput; self.method = method
     }
 }

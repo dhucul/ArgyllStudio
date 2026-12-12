@@ -415,6 +415,8 @@ extension MonitorCorrelationTests {
         XCTAssertNoThrow(try MonitorMeasurements(text: primary))
         let tail = """
         CAL
+        DEVICE_CLASS "DISPLAY"
+        COLOR_REP "RGB"
         NUMBER_OF_FIELDS 4
         BEGIN_DATA_FORMAT
         RGB_I RGB_R RGB_G RGB_B

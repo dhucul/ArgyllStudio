@@ -140,31 +140,33 @@ public actor NativeI1Pro3Plus {
         let longTicks = ticks(for: 2)
         let referenceTicks = ticks(for: factory.referenceExposure)
         let shortCount = min(180, max(16, Int(0.35 / seconds(shortTicks))))
-        let short = try average(capture(usb, ticks: shortTicks, count: shortCount))
-        let long = try average(capture(usb, ticks: longTicks, count: 2))
+        // Test each dark capture independently. Averaging the two short
+        // captures first could hide light entering during only one of them.
+        func darkBurst(ticks: UInt32, count: Int) throws -> [Double] {
+            let frames = try capture(usb, ticks: ticks, count: count)
+            return try factory.darkLimits.average(frames, exposure: seconds(ticks),
+                                                  placement: "Reseat the meter on its tile and calibrate again.")
+        }
+        let short = try darkBurst(ticks: shortTicks, count: shortCount)
+        let long = try darkBurst(ticks: longTicks, count: 2)
         // Request separate single-frame LED exposures. The meter can truncate longer illuminated bursts.
         let shifts = try (0..<3).map { _ in
-            let dark = try average(capture(usb, ticks: referenceTicks, count: 4))
+            let dark = try darkBurst(ticks: referenceTicks, count: 4)
             let illuminated = try capture(usb, ticks: referenceTicks, count: 1, flags: 0x40)[0]
+            guard !illuminated.contains(65_535) else { throw invalid("The wavelength reference clipped.") }
             let peak = zip(illuminated.dropFirst(), dark.dropFirst()).map(-)
             return try factory.wavelengthShift(measured: peak)
         }
         let shift = try Self.stableWavelengthShift(shifts)
-        let shortAfter = try average(capture(usb, ticks: shortTicks, count: shortCount))
+        let shortAfter = try darkBurst(ticks: shortTicks, count: shortCount)
         guard try adapter(usb) == tileSensor else { throw invalid("Keep the spectrometer on the calibration tile until calibration completes.") }
         let shortAverage = zip(short, shortAfter).map { ($0 + $1) / 2 }
-        for (frame, exposure) in [(shortAverage, seconds(shortTicks)), (long, seconds(longTicks))] {
-            let limit = frame[0] + factory.darkFixedLimit + exposure * factory.darkVariableLimit
-            let sensorMean = frame.dropFirst().reduce(0, +) / 128
-            guard sensorMean < limit, frame.allSatisfy({ $0 < 65_535 }) else {
-                throw invalid("Too much light reached the sensor during dark calibration. Reseat the meter on the tile.")
-            }
-        }
         let elapsed = seconds(longTicks) - seconds(shortTicks)
         let slopes = zip(long, shortAverage).map { ($0 - $1) / elapsed }
         let offsets = zip(shortAverage, slopes).map { $0 - $1 * seconds(shortTicks) }
         guard offsets[0] > 0 else { throw invalid("The dark reference has an invalid shield level.") }
         let temperature = try temperature(usb)
+        try Task.checkCancellation()
         calibration = DarkCalibration(offsets: offsets, slopes: slopes, shift: shift, temperature: temperature,
                                       created: ContinuousClock.now)
         return CalibrationReport(wavelengthShifts: shifts, temperature: temperature)
@@ -327,14 +329,10 @@ public actor NativeI1Pro3Plus {
 
         let exposure = Double(multiplier) * seconds(minimumTicks)
         func darkCorrected(_ path: KeyPath<ReflectivePacket, [Double]>) throws -> [[Double]] {
-            let before = average(darkBefore.map { $0[keyPath: path] })
-            let after = average(darkAfter.map { $0[keyPath: path] })
-            for frame in [before, after] {
-                let limit = frame[0] + factory.darkFixedLimit + exposure * factory.darkVariableLimit
-                guard frame.dropFirst().reduce(0, +) / 128 < limit else {
-                    throw invalid("Too much light entered the aperture. \(placement)")
-                }
-            }
+            let before = try factory.darkLimits.average(darkBefore.map { $0[keyPath: path] },
+                                                        exposure: exposure, placement: placement)
+            let after = try factory.darkLimits.average(darkAfter.map { $0[keyPath: path] },
+                                                       exposure: exposure, placement: placement)
             let dark = zip(before, after).map { ($0 + $1) / 2 }
             let spectra = try lit.map { packet in
                 let values = packet[keyPath: path].dropFirst()
@@ -426,12 +424,12 @@ public actor NativeI1Pro3Plus {
         guard count > 0, bytes.count / 564 == count, bytes.count % 564 == 0 else {
             throw invalid("The spectrometer returned an incomplete reflective burst.")
         }
-        return stride(from: 0, to: bytes.count, by: 564).map { start in
+        return try stride(from: 0, to: bytes.count, by: 564).map { start in
             let voltage = (Double(bytes.little16(start)) / 13_107 + 6.5) / 2.988
             let thermistor = Double(bytes.little16(start + 4))
             let temperature = 3490 / (11.70551735703505 - log(65_535 / thermistor - 1)) - 273.15
             let monitors = (0..<6).map { Double(bytes.little16(start + 552 + 2 * $0)) }
-            return ReflectivePacket(visible: decodeSensorFrame(bytes, offset: start + 12),
+            return try ReflectivePacket(visible: decodeSensorFrame(bytes, offset: start + 12),
                                     ultraviolet: decodeSensorFrame(bytes, offset: start + 284),
                                     lampTelemetry: [voltage, temperature] + monitors)
         }
@@ -497,7 +495,7 @@ public actor NativeI1Pro3Plus {
             let deltaTemperature = boardTemperature - calibration.temperature
             let spectra = factory.spectra(counts: normalized, shift: calibration.shift, deltaTemperature: deltaTemperature,
                                           includeFine: includeFine, ambientGain: ambientGain)
-            if ambient, try adapter(usb) != expectedAdapter { throw invalid(placement) }
+            guard try adapter(usb) == expectedAdapter else { throw invalid(placement) }
             try Task.checkCancellation()
             return spectra
         }
@@ -519,7 +517,7 @@ public actor NativeI1Pro3Plus {
                                             timeout: 2 + Double(count) * seconds(ticks)))
         guard bytes.count == count * 268 else { throw invalid("The spectrometer returned an incomplete sample burst.") }
         try checkMeasurementStatus(usb)
-        return stride(from: 0, to: bytes.count, by: 268).map { Self.decodeSensorFrame(bytes, offset: $0) }
+        return try stride(from: 0, to: bytes.count, by: 268).map { try Self.decodeSensorFrame(bytes, offset: $0) }
     }
 
     private func checkMeasurementStatus(_ usb: MonitorUSB) throws {
@@ -528,8 +526,17 @@ public actor NativeI1Pro3Plus {
         try Task.checkCancellation()
     }
 
-    private static func decodeSensorFrame(_ bytes: [UInt8], offset: Int) -> [Double] {
-        let shield = (0..<5).reduce(0.0) { $0 + Double(bytes.little16(offset + 2 * $1)) } / 5
+    static func decodeSensorFrame(_ bytes: [UInt8], offset: Int) throws -> [Double] {
+        guard offset >= 0, offset <= bytes.count - 268 else { throw invalid("Incomplete detector frame.") }
+        // Word 5 is unused. Clipping in any of the five shield channels would
+        // bias the dark correction for all 128 pixels if averaged first.
+        var shield = 0.0
+        for channel in 0..<5 {
+            let value = bytes.little16(offset + 2 * channel)
+            guard value < 65_535 else { throw invalid("The detector shield clipped. Retry the capture.") }
+            shield += Double(value)
+        }
+        shield /= 5
         let pixels = (0..<128).map { Double(bytes.little16(offset + 12 + 2 * $0)) }
         return [shield] + pixels
     }
@@ -577,14 +584,48 @@ private extension [UInt8] {
     func big32(_ offset: Int) -> UInt32 { big16(offset) << 16 | big16(offset + 2) }
 }
 
+struct I1Pro3DarkLimits {
+    let fixed: Double
+    let variable: Double
+    let saturation: Double
+
+    func average(_ frames: [[Double]], exposure: Double, placement: String) throws -> [Double] {
+        guard !frames.isEmpty, exposure.isFinite, exposure > 0 else { throw invalid("Invalid dark capture.") }
+        let allowance = fixed + exposure * variable
+        var sums = [Double](repeating: 0, count: 129)
+        for frame in frames {
+            guard frame.count == sums.count, (0..<65_535).contains(frame[0]) else {
+                throw invalid("Invalid dark detector frame.")
+            }
+            let shield = frame[0]
+            var total = 0.0
+            for i in 1..<frame.count {
+                let pixel = frame[i]
+                guard (0..<65_535).contains(pixel), pixel - shield < saturation else {
+                    throw invalid("A dark sample saturated. " + placement)
+                }
+                total += pixel
+                sums[i] += pixel
+            }
+            // Compare each exposure to its own shield before combining frames.
+            guard total / 128 < shield + allowance else {
+                throw invalid("Too much light reached the sensor during dark capture. " + placement)
+            }
+            sums[0] += shield
+        }
+        return sums.map { $0 / Double(frames.count) }
+    }
+}
+
 struct I1Pro3Factory {
     let chipID: Data
     let serial: UInt32
     let saturation: Double
-    let darkFixedLimit: Double
-    let darkVariableLimit: Double
+    let darkLimits: I1Pro3DarkLimits
     let referenceExposure: Double
     private let maximumWavelengthError: Double
+    private let referenceWidth: Double
+    private let widthTolerance: Double
     private let thermalSlope: Double
     private let wavelengths: [Double]
     private let reflectiveWavelengths: [Double]
@@ -617,10 +658,11 @@ struct I1Pro3Factory {
         self.chipID = Data(bytes[base + 0x2b8..<base + 0x2c0])
         self.serial = bytes.big32(base + 0x28c)
         self.saturation = Double(bytes.big32(base + 0x288))
-        self.darkFixedLimit = number(0x2cc)
-        self.darkVariableLimit = number(0x2c8)
+        self.darkLimits = I1Pro3DarkLimits(fixed: number(0x2cc), variable: number(0x2c8), saturation: saturation)
         self.referenceExposure = number(0x284)
         self.maximumWavelengthError = number(0x4f0)
+        self.referenceWidth = number(0x4f4)
+        self.widthTolerance = number(0x4f8)
         self.thermalSlope = number(0x2c4c)
         self.wavelengths = (0..<128).map { number(0x1124 + 4 * $0) }
         self.reflectiveWavelengths = (0..<128).map { number(0xf24 + 4 * $0) }
@@ -649,7 +691,7 @@ struct I1Pro3Factory {
         }
         guard (1_000...65_535).contains(saturation), (0.01...0.5).contains(referenceExposure),
               (0.1...10).contains(maximumWavelengthError), abs(thermalSlope) < 1,
-              darkFixedLimit.isFinite, darkVariableLimit.isFinite, scale.isFinite,
+              darkLimits.fixed.isFinite, darkLimits.variable.isFinite, scale.isFinite,
               wavelengths.first! < 373, wavelengths.last! > 737,
               zip(wavelengths, wavelengths.dropFirst()).allSatisfy({ $0 < $1 }),
               gains.allSatisfy({ $0.isFinite && $0 > 0 }), linearity.allSatisfy(\.isFinite) else {
@@ -693,12 +735,48 @@ struct I1Pro3Factory {
                                        includeFine: false).standard
     }
 
-    func wavelengthShift(measured: [Double]) throws -> Double {
+    static func validateReferenceWidth(_ measured: [Double], wavelengths: [Double],
+                                       nominal: Double, tolerance: Double) throws {
+        // Calculate the full width at half maximum in nm. The factory width
+        // is defined on the reflective wavelength scale, including in display mode.
+        guard measured.count == 128, wavelengths.count == 128, wavelengths.allSatisfy(\.isFinite),
+              zip(wavelengths, wavelengths.dropFirst()).allSatisfy({ $0 < $1 }),
+              let measuredMax = measured.max(), measuredMax > 0 else {
+            throw invalid("Invalid wavelength reference or factory wavelength table.")
+        }
+        let half = measuredMax * 0.5
+        guard measured.allSatisfy(\.isFinite),
+              nominal.isFinite, nominal > 0,
+              tolerance.isFinite, tolerance >= 0,
+              let peakIndex = measured.firstIndex(of: measuredMax),
+              let left = measured[..<peakIndex].lastIndex(where: { $0 <= half }),
+              let right = measured[peakIndex...].firstIndex(where: { $0 <= half }) else {
+            throw invalid("The wavelength reference has no valid half-height crossings.")
+        }
+        func crossing(_ outside: Int, _ inside: Int) -> Double {
+            let fraction = (half - measured[outside]) / (measured[inside] - measured[outside])
+            let bin = Double(outside) + fraction * Double(inside - outside)
+            return Self.interpolate(wavelengths, index: 127 - bin)
+        }
+        let width = crossing(left, left + 1) - crossing(right, right - 1)
+        guard width > 0, abs(width - nominal) <= tolerance else {
+            throw invalid("The wavelength reference width is outside the factory tolerance. Reseat the meter and retry.")
+        }
+    }
+
+    func wavelengthShift(measured raw: [Double]) throws -> Double {
+        guard raw.count == 128, raw.allSatisfy(\.isFinite), let rawMax = raw.max(),
+              rawMax > 500, rawMax < saturation else {
+            throw invalid("The wavelength-reference signal was too weak or saturated.")
+        }
+        let measured = raw.map(linearize)
         let referenceMax = referenceSpectrum.max() ?? 0
         let measuredMax = measured.max() ?? 0
         guard referenceMax > 500, measuredMax > 500, measuredMax < saturation else {
             throw invalid("The wavelength-reference signal was too weak or saturated.")
         }
+        try Self.validateReferenceWidth(measured, wavelengths: reflectiveWavelengths,
+                                        nominal: referenceWidth, tolerance: widthTolerance)
         let peakBins = referenceSpectrum.indices.filter { referenceSpectrum[$0] > referenceMax * 0.15 }
         let measuredShape = measured.map { $0 / measuredMax }
         let maxShift = min(maximumWavelengthError, 8) / 2.5

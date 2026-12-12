@@ -9,7 +9,9 @@ struct I1ProfilerExposurePicker: View {
             Text("Standard").tag(NativeDisplayExposure.standard)
             Text("i1Profiler-inspired · Extended dark patches").tag(NativeDisplayExposure.extendedDark)
         }
-        .help("Extended dark patches collects up to about six seconds of detector data on dim patches.")
+        if exposure == .extendedDark {
+            Hint(text: "Dim patches get about six seconds of detector sampling. Select Automatic greyscale sequence to display all ten levels.")
+        }
     }
 }
 

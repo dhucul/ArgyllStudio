@@ -14,7 +14,7 @@ public struct NativeObserver: Sendable {
     public static let standard = NativeObserver(
         identity: Identity(id: CIEObserver.cie1931.rawValue, name: CIEObserver.cie1931.title,
                            sha256: "fa663e3535a7e0763a745993a1f0a192eb0275ac46ad2d1befd7626841e713c1"),
-        file: nil, rows: []
+        file: nil, rows: [], temperatureModel: nil
     )
     public static let builtInChoices: [CIEObserver] = [.cie1931, .cie2015Two, .cie2015Ten]
     private static let twoDegree = Result { try load(.cie2015Two, resource: "CIE2015-2") }
@@ -23,6 +23,7 @@ public struct NativeObserver: Sendable {
     public let identity: Identity
     public let file: ObserverFile?
     private let rows: [[Double]]
+    private let temperatureModel: CorrelatedColorTemperature?
 
     public static func resolve(_ selection: String, file: ObserverFile? = nil) throws -> Self {
         switch selection {
@@ -64,7 +65,7 @@ public struct NativeObserver: Sendable {
         guard rows.allSatisfy({ $0.allSatisfy(\.isFinite) }) else {
             throw ArgumentError.invalid("Observer sensitivities must have a finite scale.")
         }
-        return Self(identity: identity, file: file, rows: rows)
+        return Self(identity: identity, file: file, rows: rows, temperatureModel: CorrelatedColorTemperature(rows: rows))
     }
 
     func samples() throws -> [[Double]] { identity.isStandard ? try CIE1931.curves.get() : rows }
@@ -114,8 +115,7 @@ public struct NativeObserver: Sendable {
     }
 
     public func temperature(for xy: SIMD2<Double>) -> Double? {
-        identity.isStandard ? CorrelatedColorTemperature.kelvin(for: xy)
-            : CorrelatedColorTemperature.kelvin(for: xy, observer: rows)
+        (temperatureModel ?? CorrelatedColorTemperature.standard)?.kelvin(for: xy)
     }
 
     public func whiteChromaticity(_ whitePoint: MonitorWhitePoint) throws -> SIMD2<Double>? {

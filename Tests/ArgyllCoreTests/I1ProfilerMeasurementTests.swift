@@ -24,6 +24,38 @@ final class I1ProfilerMeasurementTests: XCTestCase {
         XCTAssertThrowsError(try I1ProfilerDisplayReference(data: xml([target("Target1", codes: (0, 0, 0))])))
     }
 
+    func testReferenceRejectsChildElementsInsideNumericComponents() throws {
+        let rgb = target("Target1", codes: (255, 255, 255))
+        let xyz = measurement("Measurement1", values: (90, 100, 105))
+        let nested = xyz.replacingOccurrences(of: "<cc:Y>100.0", with: "<cc:Y>1<cc:extra>9</cc:extra>0")
+        XCTAssertNotEqual(nested, xyz)
+        XCTAssertThrowsError(try I1ProfilerDisplayReference(data: xml([rgb, nested])))
+    }
+
+    func testReferenceAveragesLargeFiniteRepeatsWithoutOverflow() throws {
+        let reference = try I1ProfilerDisplayReference(data: xml([
+            target("Target1", codes: (255, 255, 255)), measurement("Measurement1", values: (1e308, 1e308, 1)),
+            target("Target2", codes: (255, 255, 255)), measurement("Measurement2", values: (-1e308, 1e308, 3))
+        ]))
+        let white = MonitorPatchReading(rgb: SIMD3(repeating: 1), xyz: SIMD3(90, 100, 105))
+        let match = try XCTUnwrap(reference.compare([white]).first)
+        XCTAssertEqual(match.reference.xyz, SIMD3(0, 1e308, 2))
+        XCTAssertTrue(match.luminanceDifference.isFinite)
+    }
+
+    func testClosestReferenceChecksAdjacentCodesAndRejectsTies() throws {
+        let reference = try I1ProfilerDisplayReference(data: xml([
+            target("Target1", codes: (127, 127, 127)), measurement("Measurement1", values: (20, 21, 22)),
+            target("Target2", codes: (128, 128, 128)), measurement("Measurement2", values: (30, 31, 32))
+        ]))
+        let samples = [127.4, 127.5, 127.6, 128.6, Double.greatestFiniteMagnitude].map {
+            MonitorPatchReading(rgb: SIMD3(repeating: $0 / 255), xyz: SIMD3(90, 100, 105))
+        }
+        let matches = reference.compare(samples)
+        XCTAssertEqual(matches.map(\.id), [0, 2])
+        XCTAssertEqual(matches.map(\.reference.xyz.y), [21, 31])
+    }
+
     func testPaperRelativeDensityUsesTheMatchingReference() throws {
         func swatch(_ reflectance: Double, condition: ReflectiveCondition = .m2, slit: String? = nil) throws -> ReflectiveSwatchReading {
             try ReflectiveSwatchReading(spectrum: Array(repeating: reflectance, count: 36), condition: condition, slitFunctionID: slit)

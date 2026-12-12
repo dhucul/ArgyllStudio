@@ -94,10 +94,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func confirmStop() async -> Bool {
         let alert = NSAlert()
-        alert.messageText = "Stop the active measurement session?"
-        alert.informativeText = "Quitting will stop the session and any remaining profiling steps."
+        let pending = model?.hasPendingReadingArchives == true
+        alert.messageText = pending ? "Quit with unsaved reading archives?" : "Stop active work and quit?"
+        alert.informativeText = pending
+            ? "Quitting stops any active work and discards unsaved archive updates. Choose Keep working to retry saving."
+            : "Quitting will stop the session and any remaining profiling steps."
         alert.addButton(withTitle: "Keep working")
-        let stopButton = alert.addButton(withTitle: "Stop and quit")
+        let stopButton = alert.addButton(withTitle: pending ? "Discard updates and quit" : "Stop and quit")
         // Use a standalone alert so a system quit event can join a pending local
         // confirmation, even when the last Studio window has already closed.
         return await withCheckedContinuation { continuation in
@@ -150,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             reportRestoreFailure: @escaping (String) -> Void, resume: @escaping () -> Void,
                             terminate: @escaping () -> Void) -> NSApplication.TerminateReply {
         guard let model, model.quitState != .approved,
-              model.quitState == .pending || model.running else { return .terminateNow }
+              model.quitState == .pending || model.hasActiveWork || model.hasPendingReadingArchives else { return .terminateNow }
         // The sender of a quit Apple event (including loginwindow) needs the final decision.
         if let deferredReply { pendingQuitReply = deferredReply }
         let response: NSApplication.TerminateReply = pendingQuitReply == nil ? .terminateCancel : .terminateLater
@@ -158,9 +161,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.quitState = .pending
         let previousFailure = model.lastDisplayRestoreFailure
         Task {
+            let initialPending = model.pendingArchiveURLs
             let confirmed = await confirmStop()
             let failure = confirmed ? await model.stopForQuit(since: previousFailure) : nil
-            let allowQuit = confirmed && failure == nil
+            // A write may have failed while the prompt was open or during shutdown.
+            let allowQuit = confirmed && failure == nil && model.pendingArchiveURLs.isSubset(of: initialPending)
             let reply = pendingQuitReply
             pendingQuitReply = nil
             if allowQuit {
@@ -174,6 +179,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if model.error == failure { model.error = nil }
                 }
                 model.quitState = .idle
+                if model.hasPendingReadingArchives {
+                    model.error = "Some reading archives are unsaved. Retry saving before quitting."
+                }
                 resume()
             }
         }

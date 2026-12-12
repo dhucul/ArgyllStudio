@@ -56,8 +56,14 @@ struct NativeCalibrationView: View {
             Picker("Workflow", selection: $model.nativeWorkflowKind) {
                 ForEach(NativeMonitorWorkflowKind.allCases) { option in Text(option.rawValue).tag(option) }
             }
-            TextField("Session or profile name", text: $model.settings.name)
-                .textFieldStyle(.roundedBorder)
+            if model.nativeWorkflowKind == .greyscale {
+                GreyscaleInstructions()
+                Text("Measures the current display response. Keeps the existing calibration and ICC profile.")
+                    .font(.caption).foregroundStyle(Palette.secondary)
+            } else {
+                TextField("Session or profile name", text: $model.settings.name)
+                    .textFieldStyle(.roundedBorder)
+            }
             if model.nativeWorkflowKind == .profile && !model.checkingInstalledProfile {
                 Toggle("Bypass display calibration curves", isOn: $model.bypassProfileCalibration)
                     .toggleStyle(.checkbox)
@@ -111,11 +117,13 @@ struct NativeCalibrationView: View {
                 }
             }
         }
-        if let report = model.nativeMonitorReport, let folder = model.nativeMonitorFolder {
+        if model.nativeWorkflowKind == .greyscale && !model.checkingInstalledProfile {
+            GreyscaleResults(model: model)
+        } else if let report = model.nativeMonitorReport, let folder = model.nativeMonitorFolder {
             results(report, folder: folder)
         }
         if !model.checkingInstalledProfile {
-            I1ProfilerDisplayReferenceView(model: model, forChart: true)
+            I1ProfilerDisplayReferenceView(model: model, forChart: model.nativeWorkflowKind != .greyscale)
         }
         if let report = model.nativeInstalledProfileReport {
             installedResults(report)
@@ -129,14 +137,14 @@ struct NativeCalibrationView: View {
                 case .tile:
                     Button("Calibrate meter on tile") { model.calibrateDirectMeter() }.buttonStyle(PrimaryButton())
                 case .ready:
-                    Button(model.checkingInstalledProfile ? "Start ICC verification" : "Measure chart") {
+                    Button(model.checkingInstalledProfile ? "Start ICC verification" : (model.calibrationGreyscaleActive ? "Measure greyscale" : "Measure chart")) {
                         model.measureNativeChart()
                     }.buttonStyle(PrimaryButton())
                 default:
                     ProgressView().controlSize(.small)
                 }
             } else {
-                Button("Start native session") { model.startNativeCalibration() }
+                Button(model.nativeWorkflowKind == .greyscale ? "Start greyscale session" : "Start native session") { model.startNativeCalibration() }
                     .buttonStyle(PrimaryButton()).disabled(!model.canStartNativeCalibration)
             }
         }

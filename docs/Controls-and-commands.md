@@ -1,10 +1,10 @@
-# Argyll Studio 1.3.40 controls and commands
+# Argyll Studio 1.3.46 controls and commands
 
 Command flags are case sensitive and belong to individual tools. A flag in one tool can mean something completely different in another.
 
 ## White point and brightness
 
-**White point → Direct USB** opens by default. To compare white with and without video calibration, set the neutral patch to 100%, take a reading, then select **Bypass display calibration curves** and repeat. The White point checkbox starts off and affects only Direct USB spot readings. The monitor’s hardware preset and selected meter corrections stay active.
+**White point → Direct USB** opens by default. To compare white with and without video calibration, set the neutral patch to 100%, take a reading, then select **Bypass display calibration curves** and repeat. The White point checkbox starts off and affects only Direct USB spot readings and greyscale sequences in White point. The monitor’s hardware preset and selected meter corrections stay active.
 
 With bypass on, Argyll Studio checks the display response with the meter, verifies linear video curves before and after the measurement, and restores the previous calibration even if you stop the reading. Studio Display XDR uses temporary copies of the active ColorSync profile during the optical check, even when the starting curves are linear. If verification or restoration fails, the app reports the problem and discards the sample. History and CSV mark these readings **Curves bypassed**, and `spectra.json` records `calibrationCurvesBypassed`.
 
@@ -56,7 +56,7 @@ The 2° and 10° refer to the visual field used to model colour matching. Two de
 | Stiles–Burch 1955 · 2° | `1955_2` | Alternative historical colour-matching data. |
 | Shaw–Fairchild 1997 · 2° | `shaw` | Alternative research observer. |
 | Judd–Vos 1978 · 2° | `1978_2` | Modified 1931 functions, addressing short-wavelength response. |
-| CIE 1964 · corrected 10° | `1964_10c` | Argyll's matrix-adjusted 1964 observer, brought closer to 1931 results. |
+| CIE 1964 · corrected 10° | `1964_10c` | Argyll's matrix-adjusted 1964 observer, brought closer to 1931 results. In 3.5.0 use it with dispcal or dispread. The spotread and ccxxmake workflows do not support it. |
 
 Command lab also accepts a custom `.cmf` observer file, for example `-Q '/path/My observer.cmf'`. The Stiles–Burch and Judd–Vos names are display labels; the executable receives only `1955_2` or `1978_2`. Saved selections from older app versions are corrected automatically.
 
@@ -66,7 +66,7 @@ References: [Argyll observer options and Y caveat](https://www.argyllcms.com/doc
 
 Each **Bypass display calibration curves** checkbox starts off and works independently. Studio Display XDR keeps its hardware preset throughout the measurement. The app checks the display curves during capture and restores the original calibration after each pass, including when you cancel.
 
-Before a spot reading, a profiling run, or each CCMX pass, the meter reads a 50% gray patch three times. The app starts with linear curves, scales them to 80%, then returns to linear curves. The middle reading must be at least 8% dimmer than both linear readings. The last must be within 8% of the first. Keep the meter in place until the requested measurement finishes. The three checks are excluded from your results.
+Before a spot reading, a greyscale sequence, a profiling run, or each CCMX pass, the meter reads a 50% gray patch three times. The app starts with linear curves, scales them to 80%, then returns to linear curves. The middle reading must be at least 8% dimmer than both linear readings. The last must be within 8% of the first. Keep the meter in place until the requested measurement finishes. The three checks are excluded from your results.
 
 Argyll Studio samples ICC calibration formulas at the selected display’s gamma table size. Existing sampled ICC tables keep their original samples. On Core Graphics displays, the app checks whether a single hardware precision explains rounding across all three channels. It uses the confirmed readback to detect later changes.
 
@@ -81,6 +81,22 @@ If XDR recovery is pending, select the original preset and choose **Refresh devi
 The profile report and independent white report record `calibrationCurvesBypassed`. Both .ti3 charts and the saved CCMX record `ARGYLLSTUDIO_CALIBRATION_CURVES_BYPASSED`. The native fitter accepts two older charts without this field or two charts with the same setting. Keep the display preset and brightness fixed between meter passes.
 
 **Calibrate only** and **Calibrate + profile** manage the curves automatically. **Profiles** checks the installed calibration regardless of these options.
+
+## Automatic greyscale (Direct USB)
+
+**Automatic greyscale sequence.** In **White point → Direct USB**, tick **Automatic greyscale sequence**. In **Calibration → Direct USB**, choose **Automatic greyscale sequence** under **Workflow**. Start a session and calibrate on the tile if prompted. Align the meter on the white crossbar, click **Measure greyscale**, and leave it in place through all ten neutral signal levels.
+
+**100% → 75% → 50% → 25% → 10% → 5% → 3% → 2% → 1% → 0%**
+
+The summary shows the 100% white patch. The table and CSV keep all ten measurements in capture order. Below 0.2 cd/m², i1Pro3 Plus readings carry a **Below range** flag. Y remains a raw estimate and can be negative near black. The app leaves x, y and CCT blank in the CSV for those patches. Extended exposure does not change this limit.
+
+When reopening earlier history, the app groups ten consecutive matching levels into a sequence. Incomplete older runs remain in history as individual readings. Deleting a newer spot reading restores the preceding sequence if it is the latest remaining result. If you delete the white row, the summary shows the last remaining patch and its range warning when applicable.
+
+The black patch blends into the surround. Press Esc to stop early. The results table shows each measured level and offers **Export greyscale CSV**. A dash means colour data is unavailable. The session also saves the readings in history and the patch RGB values in **spectra.json**. Turn off the White point checkbox to return to your previous manual level and colour. The Calibration workflow measures the current display without changing curves or creating an ICC. The sequence stops if the display, preset or active ICC changes unexpectedly. Restore the original setup and start a new sequence to get a complete set.
+
+With an emissive slit profile loaded, **Calibration** reports the corrected values and retains the baseline below the meter’s usable range. **White point** reports the baseline for comparison. Both workflows keep both spectra in **spectra.json**. If the readings archive fails to save, choose **Retry saving readings**. The measured rows remain in history and the greyscale export during recovery.
+
+The i1Pro3 Plus **Extended dark patches** setting increases detector sampling to about six seconds when the preview indicates a dim patch. It works independently of the sequence. With normal curves, each completed patch is saved before the next. With **Bypass display calibration curves** in White point, the three optical checks run once and the sequence is saved only after successful restoration.
 
 ## Display patches (Direct USB)
 

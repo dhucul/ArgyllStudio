@@ -6,6 +6,50 @@ import Foundation
 
 final class StudioModelTests: XCTestCase {
     @MainActor
+    func testGreyscaleIsIndependentOfExposureAndProfileTargets() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        model.directPatchLevel = 15
+        model.nativeDisplayExposure = .extendedDark
+        XCTAssertEqual(model.directPatchPlan, .single(level: 15, colour: .neutral))
+        model.automaticGreyscale = true
+        XCTAssertEqual(model.directPatchPlan, .greyscale)
+        model.nativeDisplayExposure = .standard
+        XCTAssertEqual(model.directPatchPlan, .greyscale)
+        model.automaticGreyscale = false
+        model.nativeWorkflowKind = .greyscale
+        model.bypassProfileCalibration = true
+        XCTAssertFalse(model.useProfileCurveBypass)
+        XCTAssertFalse(model.nativeWorkflowKind.includesCalibration)
+        XCTAssertFalse(model.nativeWorkflowKind.includesProfile)
+        XCTAssertEqual(model.directPatchPlan, .single(level: 15, colour: .neutral))
+        XCTAssertTrue(NativeMonitorWorkflowKind.calibrateAndProfile.includesCalibration)
+        XCTAssertTrue(NativeMonitorWorkflowKind.calibrateAndProfile.includesProfile)
+    }
+
+    @MainActor
+    func testCalibrationGreyscaleSessionRestoresManualModeOnStop() async throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        model.directInstrument = .spectrometer
+        model.nativeWorkflowKind = .greyscale
+        model.directPatchLevel = 8
+        model.settings.name = ""
+        model.settings.luminance = "unrelated calibration target"
+        model.startNativeCalibration()
+        XCTAssertTrue(model.nativeWorkflowActive)
+        XCTAssertTrue(model.calibrationGreyscaleActive)
+        XCTAssertEqual(model.directPatchPlan, .greyscale)
+        // Stop on the same main actor turn before the opening task accesses USB.
+        model.stop()
+        try await waitUntil { !model.running }
+        XCTAssertFalse(model.calibrationGreyscaleActive)
+        XCTAssertFalse(model.nativeWorkflowActive)
+        XCTAssertEqual(model.directPatchPlan, .single(level: 8, colour: .neutral))
+        XCTAssertTrue(model.greyscaleReadings.isEmpty)
+    }
+
+    @MainActor
     func testCurveBypassSelectionsAreIndependentAndProfileOnly() throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
         let model = fixture.model
@@ -143,6 +187,8 @@ final class StudioModelTests: XCTestCase {
         output = Path('strip.ti3')
         assert output.exists() == resume
         rows = ['1 20 20 20', '2 30 30 30'] if resume else ['1 20 20 20']
+        if resume and Path('../drop-first-id').exists():
+            rows = rows[1:]
         output.write_text('CTI3\\nNUMBER_OF_FIELDS 4\\nBEGIN_DATA_FORMAT\\nSAMPLE_ID XYZ_X XYZ_Y XYZ_Z\\nEND_DATA_FORMAT\\n'
                           + f'NUMBER_OF_SETS {len(rows)}\\nBEGIN_DATA\\n'
                           + '\\n'.join(rows) + '\\nEND_DATA\\n')
@@ -168,6 +214,14 @@ final class StudioModelTests: XCTestCase {
 
         connections = [3]
         serial = partial.meterSerial
+        let dropFirstID = fixture.output.appendingPathComponent("drop-first-id")
+        try Data().write(to: dropFirstID)
+        model.scanPrintedStripChart(resume: true)
+        try await waitUntil { !model.running }
+        XCTAssertEqual(model.status, "Failed")
+        XCTAssertTrue(model.error?.contains("previously measured patches") == true)
+        XCTAssertEqual(model.printedStripResult?.url, partial.url)
+        try FileManager.default.removeItem(at: dropFirstID)
         model.scanPrintedStripChart(resume: true)
         try await waitUntil { !model.running }
         XCTAssertEqual(model.status, "Complete")
@@ -1456,6 +1510,8 @@ extension StudioModelTests {
         fixture.model.settings.workflow = .quick
         let calibration = """
         CAL
+        DEVICE_CLASS "DISPLAY"
+        COLOR_REP "RGB"
         NUMBER_OF_FIELDS 4
         BEGIN_DATA_FORMAT
         RGB_I RGB_R RGB_G RGB_B
@@ -1555,6 +1611,8 @@ extension StudioModelTests {
         f.model.settings.workflow = .calibration
         let cal = """
         CAL
+        DEVICE_CLASS "DISPLAY"
+        COLOR_REP "RGB"
         NUMBER_OF_FIELDS 4
         BEGIN_DATA_FORMAT
         RGB_I RGB_R RGB_G RGB_B
@@ -1756,6 +1814,346 @@ extension StudioModelTests {
                 XCTAssertEqual(readings.count, 2)
             } catch is CancellationError { XCTAssertTrue(failLast) }
             XCTAssertEqual(fractions, failLast ? [0, 0.5, 0.5] : [0, 0.5, 0.5, 1])
+        }
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testSpotResultsIgnoreUnsolicitedAndInterleavedReferences() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        let m = f.model
+        m.showWhitePatch = false
+        try f.executable("spotread", """
+        print("Reference Yxy: 42 .3 .3")
+        print("Result is XYZ: 1 2 3")
+        print("Reference Yxy: 59 .3 .3")
+        print("Yxy: 90 .31 .33")
+        print("Reference Yxy: 53 .3 .3, Result is Yxy: 87 .31 .32")
+        print("CCT = 6500K")
+        print("CCT = -1K")
+        """)
+        m.startWhiteMeasurement()
+        try await waitUntil { !m.running }
+        XCTAssertEqual(m.readings.map(\.luminance), [90, 87])
+        XCTAssertEqual(m.latestReading?.cct, 6500)
+    }
+
+    @MainActor
+    func testMissingSessionLogWarnsDespiteCommandSuccess() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        let m = f.model
+        try f.executable("spotread", "print('test output')")
+        let folder = f.root.appendingPathComponent("readonly")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        m.expertDirectory = folder.path
+        m.expertTool = .spotread
+        m.expertArguments = ""
+        m.runExpert()
+        try await waitUntil { !m.running }
+        XCTAssertThrowsError(try m.completeSessionLog)
+        XCTAssertEqual(m.status, "Complete with warnings")
+        XCTAssertTrue(m.error?.contains("Session log incomplete") == true)
+    }
+
+    @MainActor
+    func testDecliningQuitKeepsPendingArchiveAvailableForRetry() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        let m = f.model
+        m.showWhitePatch = false
+        try f.executable("spotread", "import os\nos.mkdir('readings.json')\nprint('Result is Yxy: 90 .31 .33')")
+        m.startWhiteMeasurement()
+        try await waitUntil { !m.running }
+        XCTAssertTrue(m.hasPendingReadingArchives)
+        let delegate = AppDelegate()
+        delegate.model = m
+        let result = delegate.requestTermination(confirmStop: { false }, reportRestoreFailure: { _ in }, resume: {}, terminate: {})
+        XCTAssertEqual(result, .terminateCancel)
+        try await waitUntil { m.quitState == .idle }
+        XCTAssertTrue(m.hasPendingReadingArchives)
+        let archive = try XCTUnwrap(m.currentDirectory).appendingPathComponent("readings.json")
+        try FileManager.default.removeItem(at: archive)
+        m.retryReadingArchives()
+        XCTAssertFalse(m.hasPendingReadingArchives)
+        XCTAssertEqual(try JSONDecoder().decode([WhiteReading].self, from: Data(contentsOf: archive)).count, 1)
+    }
+
+    @MainActor
+    func testQuitWaitsForTheWhitePatchHelper() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        let m = f.model
+        m.showWhitePatch = true
+        try f.executable("spotread", "import time\ntime.sleep(3)")
+        try f.executable("dispwin", """
+        import signal, time
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        print("patch ready", flush=True)
+        time.sleep(1.2)
+        """)
+        m.startWhiteMeasurement()
+        try await waitUntil { m.log.contains("patch ready") }
+        let failure = await m.stopForQuit(since: nil)
+        XCTAssertNil(failure)
+        XCTAssertTrue(m.canStartNativeMeasurement)
+        XCTAssertFalse(m.hasActiveWork)
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testReviewIgnoreReferenceCCT() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        f.model.showWhitePatch = false
+        try f.executable("spotread", """
+        print("Result is Yxy: 90 .31 .33")
+        print("CCT = 6500K")
+        print("Reference Yxy: 53 .35 .36, CCT = 5000K")
+        """)
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.latestReading?.luminance, 90)
+        XCTAssertEqual(f.model.latestReading?.cct, 6500)
+    }
+
+    @MainActor
+    func testReviewReferenceBetweenXYZAndYxyOnSameLine() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        f.model.showWhitePatch = false
+        try f.executable("spotread", """
+        print("Result is XYZ: 1 2 3, Reference Yxy: 59 .3 .3")
+        print("Yxy: 2 .31 .33")
+        """)
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.latestReading?.luminance, 2)
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testGreyscaleArchiveFailureAndRetryKeepOneRowPerPatch() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let m = f.model
+        m.currentDirectory = f.output
+        let target = f.output.appendingPathComponent("readings.json")
+        try FileManager.default.createDirectory(at: f.output, withIntermediateDirectories: true)
+        func sample(_ y: Double) -> WhiteReading {
+            WhiteReading(native: NativeMeterReading(x: y, y: y, z: y, spectrum: [], minimumChromaticityLuminance: 0.2),
+                         instrument: "i1Pro3")
+        }
+        try m.saveReading(sample(110), greyscalePercent: 100)
+        let backup = f.root.appendingPathComponent("prior.json")
+        try FileManager.default.moveItem(at: target, to: backup)
+        XCTAssertThrowsError(try m.saveReading(sample(60), greyscalePercent: 75))
+        XCTAssertTrue(m.hasPendingReadingArchives)
+        let rows = m.greyscaleReadings.map(\.reading)
+        XCTAssertEqual(rows.map(\.greyscalePercent), [100, 75])
+        XCTAssertEqual(rows, m.readings)
+        XCTAssertEqual(StudioModel(defaults: f.defaults).readings, rows)
+        XCTAssertTrue(WhiteReading.csv(rows).hasSuffix(",75"))
+        try FileManager.default.moveItem(at: backup, to: target)
+        m.retryReadingArchives()
+        m.retryReadingArchives()
+        XCTAssertFalse(m.hasPendingReadingArchives)
+        XCTAssertEqual(try JSONDecoder().decode([WhiteReading].self, from: Data(contentsOf: target)), rows)
+        XCTAssertEqual(m.greyscaleReadings.map(\.reading), rows)
+    }
+
+    @MainActor
+    func testSpotKeepsInlineMeasurementAndIgnoresTrailingReferenceFields() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        f.model.showWhitePatch = false
+        try f.executable("spotread", """
+        print("Result is Yxy: 120 .31 .33, Reference CCT = 4000K")
+        print("Result is Yxy: 90 .31 .32, CCT = 6450K, Reference Yxy: 99 .3 .3")
+        print("Ref. CCT = 5000K")
+        print("Result is XYZ: 1 2 3")
+        print("Yxy: 2 .31 .33")
+        print("  Correlated color temperature = 6502K")
+        """)
+        f.model.startWhiteMeasurement()
+        try await waitUntil { !f.model.running }
+        XCTAssertEqual(f.model.readings.map(\.luminance), [120, 90, 2])
+        XCTAssertEqual(f.model.readings.map(\.cct), [nil, 6450, 6502])
+    }
+}
+
+extension StudioModelTests {
+    @MainActor
+    func testGreyscaleKeepsWhiteSummaryAndAllSignedPatchValues() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let model = f.model
+        let values = [121.5, 63, 26, 6, 1.2, 0.46, 0.2, 0.2.nextDown, 0.08, -0.018]
+        let meter = DirectInstrument.spectrometer
+        for (level, value) in zip(DirectPatchPlan.levels, values) {
+            let sample = NativeMeterReading(x: value, y: value, z: value, spectrum: [],
+                                            minimumChromaticityLuminance: 0.2)
+            let reading = WhiteReading(native: sample, instrument: meter.rawValue,
+                                       meterLuminanceMaximum: meter.displayLuminanceRange?.upperBound)
+            try model.saveReading(reading, greyscalePercent: level)
+            XCTAssertEqual(model.whitePointReading?.greyscalePercent, 100)
+            XCTAssertEqual(model.latestReading?.greyscalePercent, level)
+        }
+        XCTAssertEqual(model.greyscaleSummary, "10 of 10 levels · 3 below range")
+        XCTAssertEqual(model.readings.map(\.luminance), values)
+        XCTAssertEqual(model.readings[6].isBelowMeterLuminanceRange, false)
+        XCTAssertEqual(model.readings[6].chromaticityReliable, true)
+        for item in model.readings.suffix(3) {
+            XCTAssertEqual(item.isBelowMeterLuminanceRange, true)
+            XCTAssertEqual(item.chromaticityReliable, false)
+            XCTAssertNil(item.cct)
+        }
+        let reopened = StudioModel(defaults: f.defaults)
+        XCTAssertEqual(reopened.whitePointReading, model.readings.first)
+        XCTAssertEqual(reopened.greyscaleReadings.map(\.reading), model.readings)
+        let csv = WhiteReading.csv(reopened.readings).components(separatedBy: "\n")
+        XCTAssertEqual(csv.count, 11)
+        XCTAssertTrue(csv[0].hasSuffix(",Over range,Below range,Greyscale %"))
+        XCTAssertTrue(csv[7].hasSuffix(",No,No,3"))
+        XCTAssertTrue(csv[8].hasSuffix(",No,Yes,2"))
+        XCTAssertTrue(csv[10].contains(",-0.018,cd/m²,,,,"))
+        XCTAssertTrue(csv[10].hasSuffix(",No,Yes,0"))
+        reopened.deleteWhiteReadings([model.readings[9].id])
+        XCTAssertEqual(reopened.whitePointReading, model.readings.first)
+        reopened.deleteWhiteReadings([model.readings[0].id])
+        XCTAssertEqual(reopened.whitePointReading, model.readings[8])
+    }
+
+    @MainActor
+    func testGreyscaleDoesNotReuseWhiteFromAnotherRunOrReplaceAManualReading() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let model = f.model
+        func sample(_ y: Double) -> WhiteReading {
+            WhiteReading(native: NativeMeterReading(x: y, y: y, z: y, spectrum: [], minimumChromaticityLuminance: 0),
+                         instrument: DirectInstrument.colorimeter.rawValue)
+        }
+        try model.saveReading(sample(110), greyscalePercent: 100)
+        try model.saveReading(sample(0), greyscalePercent: 0)
+        try model.saveReading(sample(95), greyscalePercent: 100)
+        try model.saveReading(sample(0.1), greyscalePercent: 1)
+        let restored = StudioModel(defaults: f.defaults)
+        XCTAssertEqual(restored.greyscaleReadings.count, 2)
+        XCTAssertEqual(restored.whitePointReading?.luminance, 95)
+        XCTAssertNil(restored.latestReading?.isBelowMeterLuminanceRange)
+        XCTAssertEqual(restored.latestReading?.chromaticityReliable, true)
+        let manual = sample(60)
+        try model.saveReading(manual)
+        XCTAssertEqual(model.whitePointReading, manual)
+        XCTAssertTrue(model.greyscaleReadings.isEmpty)
+    }
+
+    func testGreyscaleFloorUsesPhotometricYAndKeepsLegacyFlagsUnknown() throws {
+        let sample = NativeMeterReading(x: 0.3, y: 0.3, z: 0.3, spectrum: [],
+                                        minimumChromaticityLuminance: 0.2, standardXYZ: SIMD3(0.1, 0.1, 0.1))
+        let reading = WhiteReading(native: sample, instrument: DirectInstrument.spectrometer.rawValue)
+        XCTAssertEqual(reading.isBelowMeterLuminanceRange, true)
+        XCTAssertEqual(reading.luminance, 0.3)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(reading)) as? [String: Any])
+        legacy.removeValue(forKey: "isBelowMeterLuminanceRange")
+        let decoded = try JSONDecoder().decode(WhiteReading.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(decoded.isBelowMeterLuminanceRange)
+        XCTAssertNil(decoded.greyscaleSequenceID)
+    }
+}
+
+extension StudioModelTests {
+    private func legacyGreyscale() throws -> [WhiteReading] {
+        let start = Date(timeIntervalSinceReferenceDate: 100_000)
+        var rows: [WhiteReading] = []
+        for (index, level) in DirectPatchPlan.levels.enumerated() {
+            let y = level == 0 ? -0.01 : Double(level) / 10
+            let sample = NativeMeterReading(x: y, y: y, z: y, spectrum: [], minimumChromaticityLuminance: 0.2)
+            var row = WhiteReading(native: sample, instrument: DirectInstrument.spectrometer.rawValue,
+                                   meterLuminanceMaximum: 5_000)
+            row.date = start.addingTimeInterval(Double(index) * 8)
+            row.greyscalePercent = level
+            row.method? += " · Greyscale \(level)%"
+            rows.append(row)
+        }
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(rows)) as? [[String: Any]])
+        for i in json.indices { json[i].removeValue(forKey: "isBelowMeterLuminanceRange") }
+        return try JSONDecoder().decode([WhiteReading].self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    @MainActor
+    func testLegacyGreyscaleRestoresWholeRunsAndSurvivesDeletingNewerResults() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let first = try legacyGreyscale()
+        let second = try legacyGreyscale()
+        f.defaults.set(try JSONEncoder().encode(first + second), forKey: "whiteReadings")
+        let model = StudioModel(defaults: f.defaults)
+        XCTAssertEqual(model.whitePointReading?.id, second.first?.id)
+        XCTAssertEqual(model.greyscaleReadings.map(\.id), second.map(\.id))
+        XCTAssertEqual(model.greyscaleReadings.map(\.reading.method), second.map(\.method))
+        XCTAssertEqual(model.greyscaleReadings[7].reading.isBelowMeterLuminanceRange, false)
+        XCTAssertEqual(model.greyscaleReadings[8].reading.isBelowMeterLuminanceRange, true)
+        XCTAssertTrue(WhiteReading.csv(model.readings).hasSuffix(",No,Yes,0"))
+        XCTAssertNil(model.whiteReadoutNotice)
+        model.deleteWhiteReadings(Set(second.map(\.id)))
+        XCTAssertEqual(model.whitePointReading?.id, first.first?.id)
+        XCTAssertEqual(model.greyscaleReadings.map(\.id), first.map(\.id))
+        let spot = try XCTUnwrap(WhiteReading(output: "Yxy: 120 0.31 0.33"))
+        try model.saveReading(spot)
+        XCTAssertTrue(model.greyscaleReadings.isEmpty)
+        model.deleteWhiteReadings([spot.id])
+        XCTAssertEqual(model.greyscaleReadings.map(\.id), first.map(\.id))
+        XCTAssertEqual(model.whitePointReading?.id, first.first?.id)
+        model.directInstrument = .colorimeter
+        model.deleteWhiteReadings([first[0].id])
+        XCTAssertEqual(model.whitePointReading?.greyscalePercent, 0)
+        XCTAssertTrue(model.whiteReadoutNotice?.contains("0.2 cd/m²") == true)
+        let reopened = StudioModel(defaults: f.defaults)
+        XCTAssertEqual(reopened.whiteReadoutNotice, model.whiteReadoutNotice)
+        XCTAssertEqual(reopened.greyscaleReadings.map(\.id), Array(first.dropFirst()).map(\.id))
+        reopened.deleteWhiteReadings([first[8].id, first[9].id])
+        XCTAssertNil(reopened.whiteReadoutNotice)
+    }
+
+    func testLegacyGroupingRejectsIncompleteAndMixedHistory() throws {
+        let base = try legacyGreyscale()
+        var partial = Array(base.dropLast())
+        var different = base
+        different[3].observer = "1964_10"
+        var mixed = base
+        mixed[4].greyscaleSequenceID = UUID()
+        var separate = base
+        separate[9].date.addTimeInterval(3_600)
+        partial.append(contentsOf: base.dropFirst())
+        for var rows in [partial, different, mixed, separate] {
+            GreyscaleReading.restoreHistory(&rows)
+            XCTAssertNil(rows[0].greyscaleSequenceID)
+        }
+        XCTAssertNil(different[3].isBelowMeterLuminanceRange)
+        GreyscaleReading.restoreHistory(&different)
+        XCTAssertNil(different[3].isBelowMeterLuminanceRange)
+        var corrected = base
+        for i in corrected.indices {
+            let method = i < 8 ? "Slit corrected" : "Baseline below meter range"
+            corrected[i].method = "Direct USB · 3.33 nm · \(method) · Greyscale \(DirectPatchPlan.levels[i])%"
+        }
+        GreyscaleReading.restoreHistory(&corrected)
+        XCTAssertTrue(corrected.allSatisfy { $0.greyscaleSequenceID == corrected[0].id })
+        let restored = corrected
+        GreyscaleReading.restoreHistory(&corrected)
+        XCTAssertEqual(corrected, restored)
+    }
+
+    func testCCMXColourFloorDoesNotBecomeAColorimeterRangeFlag() throws {
+        let matrix = try CorrectionDocument(text: reviewFixtureCorrection(engine: "REFERENCE \"X-Rite i1Pro3 Plus\""))
+        let raw = NativeMeterReading(x: 0.1, y: 0.1, z: 0.1, spectrum: [], minimumChromaticityLuminance: 0)
+        let corrected = try matrix.correctedReading(raw)
+        for meter in [DirectInstrument.colorimeter, .displayPlusHL] {
+            let reading = WhiteReading(native: corrected, instrument: meter.rawValue)
+            XCTAssertEqual(reading.chromaticityReliable, false)
+            XCTAssertNil(reading.isBelowMeterLuminanceRange)
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(reading)) as? [String: Any])
+            json["isBelowMeterLuminanceRange"] = true
+            var stored = try JSONDecoder().decode(WhiteReading.self, from: JSONSerialization.data(withJSONObject: json))
+            stored.restoreDirectMeterRange()
+            XCTAssertNil(stored.isBelowMeterLuminanceRange)
+            XCTAssertEqual(stored.chromaticityReliable, false)
         }
     }
 }

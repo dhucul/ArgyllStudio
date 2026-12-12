@@ -91,19 +91,14 @@ enum SlitComparisonPatch: String, CaseIterable {
     }
 }
 
-enum DirectInstrument: String, CaseIterable {
-    case spectrometer = "X-Rite i1Pro3 Plus"
-    case colorimeter = "X-Rite i1Display Pro"
-    case displayPlusHL = "Calibrite Display Plus HL"
-
-    var isColorimeter: Bool { self != .spectrometer }
-
-    var displayLuminanceRange: ClosedRange<Double>? {
-        self == .spectrometer ? NativeI1Pro3Plus.displayLuminanceRange : nil
+extension DirectInstrument {
+    func whiteReadoutNotice(photometricY: Double, chromaticityReliable: Bool) -> String? {
+        whiteReadoutNotice(belowRange: displayLuminanceRange.map { photometricY < $0.lowerBound } == true,
+                           chromaticityReliable: chromaticityReliable)
     }
 
-    func whiteReadoutNotice(photometricY: Double, chromaticityReliable: Bool) -> String? {
-        if let minimum = displayLuminanceRange?.lowerBound, photometricY < minimum {
+    func whiteReadoutNotice(belowRange: Bool, chromaticityReliable: Bool) -> String? {
+        if belowRange, displayLuminanceRange != nil {
             return "Below the i1Pro 3 Plus’s specified minimum of 0.2 cd/m². Chromaticity is withheld."
         }
         return chromaticityReliable ? nil : "Chromaticity is unavailable for this reading."
@@ -212,7 +207,8 @@ final class StudioModel: ObservableObject {
     @Published private(set) var printedStripImage: URL?
     struct PrintedStripResult {
         let url: URL
-        let measured: Int
+        let ids: Set<String>
+        var measured: Int { ids.count }
         let total: Int
         let condition: ReflectiveCondition
         let meterSerial: UInt32
@@ -247,7 +243,7 @@ final class StudioModel: ObservableObject {
     @Published var nativeDisplayExposure: NativeDisplayExposure = .standard
     @Published private(set) var i1ProfilerReference: I1ProfilerDisplayReference?
     @Published private(set) var i1ProfilerReferenceName: String?
-    @Published private var i1ProfilerDisplaySpot: (id: UUID, patch: MonitorPatchReading, range: ClosedRange<Double>?)?
+    @Published private var i1ProfilerDisplaySpot: (id: UUID, patches: [MonitorPatchReading], range: ClosedRange<Double>?)?
     @Published var useI1ProfilerWhiteTarget = false
     @Published var i1ProfilerWhiteTarget: I1ProfilerWhitePoint = .d65
     @Published private(set) var nativeMonitorReport: NativeMonitorReport?
@@ -268,6 +264,11 @@ final class StudioModel: ObservableObject {
     var useProfileCurveBypass: Bool {
         nativeWorkflowKind == .profile && !checkingInstalledProfile && bypassProfileCalibration
     }
+    @Published var automaticGreyscale = false {
+        didSet { directPatch?.update(rgb: directSpotRGB) }
+    }
+    @Published private(set) var greyscaleReadings: [GreyscaleReading] = []
+    @Published private(set) var calibrationGreyscaleActive = false
     @Published var directPatchLevel = 100.0 {
         didSet { directPatch?.update(rgb: directSpotRGB) }
     }
@@ -278,8 +279,24 @@ final class StudioModel: ObservableObject {
     var slitFunctionProfileName: String? { slitProfileName(mode: .emissive) }
     @Published private(set) var latestSlitComparison: SlitFunctionComparison?
     @Published private(set) var slitComparisonResults: URL?
-    @Published private(set) var whiteReadoutNotice: String?
+    @Published private var commandReadoutNotice: String?
+    var whiteReadoutNotice: String? {
+        guard let row = whitePointReading,
+              row.method?.hasPrefix(DisplayMeasurementMode.direct.rawValue) == true,
+              let name = row.instrumentName, let meter = DirectInstrument(rawValue: name) else {
+            return commandReadoutNotice
+        }
+        return meter.whiteReadoutNotice(belowRange: row.isBelowMeterLuminanceRange == true,
+                                        chromaticityReliable: row.chromaticityReliable != false)
+    }
     @Published var latestReading: WhiteReading?
+
+    // History and the i1Profiler patch list stay in capture order, ending with black.
+    var whitePointReading: WhiteReading? {
+        guard let sequence = latestReading?.greyscaleSequenceID else { return latestReading }
+        return readings.last { $0.greyscaleSequenceID == sequence && $0.greyscalePercent == 100 } ?? latestReading
+    }
+
     @Published var readings: [WhiteReading] = []
     @Published var profiles: [ProfileFile] = []
     @Published var selectedProfileURL: URL?
@@ -330,6 +347,7 @@ final class StudioModel: ObservableObject {
     private var probeID = UUID()
     private var sessionArchive = SessionReadingArchive()
     private var pendingArchives: [URL: SessionReadingArchive] = [:]
+    var pendingArchiveURLs: Set<URL> { Set(pendingArchives.keys) }
     var hasPendingReadingArchives: Bool { !pendingArchives.isEmpty }
 
     func retryReadingArchives() {
@@ -350,9 +368,19 @@ final class StudioModel: ObservableObject {
         sessionFailure = error.localizedDescription
     }
 
+    var hasActiveWork: Bool { running || runner.isRunning || patchRunner.isRunning || probe.isRunning }
+
     func stopForQuit(since previousFailure: UUID?) async -> String? {
         if running { stop() }
-        while running { try? await Task.sleep(for: .milliseconds(100)) }
+        else { runner.cancel(); patchRunner.cancel() }
+        probe.cancel()
+        // Keep the main queue available for terminal completions and escalation,
+        // including when shutdown itself is cancelled.
+        while hasActiveWork {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { continuation.resume() }
+            }
+        }
         guard lastDisplayRestoreFailure != previousFailure else { return nil }
         return sessionFailure ?? "The previous display calibration could not be confirmed."
     }
@@ -470,7 +498,8 @@ final class StudioModel: ObservableObject {
                 let records = try? decoder.decode([RecoverableReading].self, from: data)
                 readings = records?.compactMap(\.reading) ?? []
             }
-            latestReading = readings.last
+            GreyscaleReading.restoreHistory(&readings)
+            restoreLatestReading()
         }
         importedProfileURLs = (defaults.stringArray(forKey: "importedProfiles") ?? []).map { URL(fileURLWithPath: $0).standardizedFileURL }
         ready = true
@@ -538,11 +567,13 @@ final class StudioModel: ObservableObject {
     var canAdjustDirectSpotPatch: Bool {
         !running || (directMeasurementKind == .display && !nativeWorkflowActive && (directStage == .ready || directStage == .reviewing))
     }
-    private var directSpotRGB: SIMD3<Double> {
+    var directPatchPlan: DirectPatchPlan {
+        if calibrationGreyscaleActive || automaticGreyscale { return .greyscale }
         let patch: SlitComparisonPatch = directInstrument == .spectrometer && emissiveSlitProfile != nil
             && nativeOptions == nil && !checkingInstalledProfile ? slitComparisonPatch : .neutral
-        return patch.rgb * (directPatchLevel / 100)
+        return .single(level: directPatchLevel, colour: patch)
     }
+    private var directSpotRGB: SIMD3<Double> { directPatchPlan.steps[0].rgb }
     var canStart: Bool { canBeginSession && available.contains(.dispcal) && calibrationPreviewError == nil }
     var canStartMeasurement: Bool {
         if measurementMode == .direct {
@@ -1104,7 +1135,7 @@ final class StudioModel: ObservableObject {
             return reference.compare(patches, luminanceRange: range)
         }
         guard let spot = i1ProfilerDisplaySpot, spot.id == latestReading?.id else { return [] }
-        return reference.compare([spot.patch], luminanceRange: spot.range)
+        return reference.compare(spot.patches, luminanceRange: spot.range)
     }
 
     var canStartNativeMeasurement: Bool {
@@ -1122,6 +1153,10 @@ final class StudioModel: ObservableObject {
 
     func startNativeCalibration() {
         guard canStartNativeCalibration else { return }
+        if nativeWorkflowKind == .greyscale {
+            startDirectMeasurement(calibrationGreyscale: true)
+            return
+        }
         let name = settings.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf16.count <= 160 else { error = "Enter a profile name of up to 160 characters."; return }
         let brightness = settings.luminance.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1163,7 +1198,7 @@ final class StudioModel: ObservableObject {
             do {
                 let command = try buildMeasurementCommand()
                 let directory = try newSession(kind: "Display report")
-                latestReading = nil; whiteReadoutNotice = nil
+                latestReading = nil; commandReadoutNotice = nil
                 activeMeasurementMode = measurementMode
                 run([command], directory: directory, white: true)
             } catch { self.error = error.localizedDescription }
@@ -1179,7 +1214,7 @@ final class StudioModel: ObservableObject {
             missedSpotResult = false
             spotInstrument = nil
             whiteRecordID = nil
-            whiteReadoutNotice = SpotreadReadoutPolicy(arguments: command.arguments).notice
+            commandReadoutNotice = SpotreadReadoutPolicy(arguments: command.arguments).notice
             activeMeasurementMode = .spot
             run([command], directory: directory, white: true)
             if showWhitePatch, running {
@@ -1210,7 +1245,8 @@ final class StudioModel: ObservableObject {
         startDirectMeasurement(kind: .ambient)
     }
 
-    private func startDirectMeasurement(options: NativeMonitorOptions? = nil, kind: DirectMeasurementKind = .display) {
+    private func startDirectMeasurement(options: NativeMonitorOptions? = nil, kind: DirectMeasurementKind = .display,
+                                        calibrationGreyscale: Bool = false) {
         do {
             let observer = try options?.observer ?? selectedNativeObserver()
             let correctionURL = kind == .display ? nativeCorrectionURL : nil
@@ -1235,7 +1271,9 @@ final class StudioModel: ObservableObject {
             switch kind {
             case .swatch: directory = try newSession(kind: "Printed swatches", name: "Printed swatches")
             case .ambient: directory = try newSession(kind: "Ambient light", name: "Ambient light")
-            case .display: directory = try newSession(kind: options == nil ? "Direct USB" : "Native monitor calibration")
+            case .display:
+                directory = try newSession(kind: options == nil ? "Direct USB" : "Native monitor calibration",
+                                           name: calibrationGreyscale ? "Greyscale" : nil)
             }
             let instrument = kind == .display ? directInstrument : .spectrometer
             let mode: SlitFunction.Mode
@@ -1260,7 +1298,8 @@ final class StudioModel: ObservableObject {
             directCorrection = correction
             directObserver = observer
             nativeOptions = options
-            nativeWorkflowActive = options != nil
+            calibrationGreyscaleActive = calibrationGreyscale
+            nativeWorkflowActive = options != nil || calibrationGreyscale
             directMeasurementKind = kind
             switch kind {
             case .swatch:
@@ -1273,7 +1312,9 @@ final class StudioModel: ObservableObject {
                 ambientReadings = []
                 showConsole = false
             case .display:
-                latestReading = nil; whiteReadoutNotice = nil; sessionArchive = SessionReadingArchive()
+                latestReading = nil; commandReadoutNotice = nil; sessionArchive = SessionReadingArchive()
+                greyscaleReadings = []
+                i1ProfilerDisplaySpot = nil
                 latestSlitComparison = nil; slitComparisonResults = nil
             }
             if options != nil {
@@ -1420,7 +1461,7 @@ final class StudioModel: ObservableObject {
             nativeWorkflow = workflow
             directPatch = workflow.patch
         } else {
-            directPatch = NativeDisplayPatch(screen: screen, level: directPatchLevel / 100, showsAlignmentTarget: true, onCancel: cancel)
+            directPatch = NativeDisplayPatch(screen: screen, level: directSpotRGB.x, showsAlignmentTarget: true, onCancel: cancel)
             directPatch?.update(rgb: directSpotRGB)
         }
         appendLog("Test patch on \(screen.localizedName).\n")
@@ -1473,74 +1514,120 @@ final class StudioModel: ObservableObject {
     func takeDirectReading() {
         guard directStage == .ready, nativeOptions == nil, !checkingInstalledProfile,
               let patch = directPatch, let directory = currentDirectory else { return }
-        directStage = .reading; currentTitle = "Measure the display patch"
-        let level = directPatchLevel
-        let bypass = bypassDirectCalibration
+        let plan = directPatchPlan
+        let fromCalibration = calibrationGreyscaleActive
+        let bypass = !fromCalibration && bypassDirectCalibration
         let grid = directSpectralGrid
         let slit = directInstrument == .spectrometer ? emissiveSlitProfile?.function : nil
-        let rgb = directSpotRGB
         let exposure = nativeDisplayExposure
+        directStage = .reading
+        currentTitle = "Measure the display patch"
+        greyscaleReadings = []
+        i1ProfilerDisplaySpot = nil
         runDirectOperation {
             guard let screen = NSScreen.screens.first(where: { NativeDisplayPatch.id(of: $0) == self.directDisplayID }) else {
                 throw ArgumentError.invalid("The selected display is disconnected.")
             }
-            let preset = try slit.map { _ in try NativeColorSyncCalibration.presetIdentifier(display: self.directDisplayID) }
+            let display = self.directDisplayID
+            let setup = plan == .greyscale || slit != nil ? try DirectDisplaySetup.current(display: display) : nil
+            if plan == .greyscale { try patch.refreshColorSpace() }
             typealias Sample = (NativeMeterReading, NativeMeterReading?, SlitFunctionComparison?)
-            let measure: @MainActor (DirectCurveBypass?) async throws -> Sample = { curves in
-                try await patch.measure(rgb: rgb) {
-                    if let slit {
-                        let pair = try await self.directMeter.measureSlitComparison(using: slit, observer: self.directObserver, exposure: exposure)
-                        return (pair.baseline, nil, pair)
+            var referencePatches: [MonitorPatchReading] = []
+            var pending: [(DirectPatchPlan.Step, Sample, Date)] = []
+
+            @MainActor func save(_ step: DirectPatchPlan.Step, _ sample: Sample, _ date: Date) throws {
+                let (reading, raw, comparison) = sample
+                var record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue, observer: self.directObserver,
+                                          meterLuminanceMaximum: self.directInstrument.displayLuminanceRange?.upperBound,
+                                          calibrationCurvesBypassed: bypass)
+                record.date = date
+                if let comparison {
+                    record.method? += " · " + comparison.primaryLabel(forCalibration: fromCalibration)
+                }
+                record.correctionPath = self.directCorrection?.url.path ?? ""
+                let rgb = step.rgb
+                let data = DirectReading(date: date, patchPercent: step.percent, calibrationCurvesBypassed: bypass,
+                                         meter: self.directInstrument.rawValue,
+                                         meterSerial: self.directSpectrometerIdentity.map { String($0.serial) } ?? self.directColorimeterSerial,
+                                         measurement: reading, uncorrectedMeasurement: raw, correctionPath: self.directCorrection?.url.path,
+                                         slitComparison: comparison, patchRGB: [rgb.x, rgb.y, rgb.z],
+                                         displayName: screen.localizedName, displayPresetID: setup?.preset,
+                                         displayExposure: self.directInstrument == .spectrometer ? exposure : nil)
+                let samples = self.directReadings + [data]
+                let results = directory.appendingPathComponent("spectra.json")
+                try JSONEncoder().encode(samples).write(to: results, options: .atomic)
+                self.directReadings = samples
+                try self.saveReading(record, greyscalePercent: plan == .greyscale ? Int(step.percent) : nil)
+                if let xyz = reading.standardXYZ ?? (self.directObserver.identity.isStandard ? reading.xyz : nil) {
+                    referencePatches.append(MonitorPatchReading(rgb: rgb, xyz: xyz))
+                    self.i1ProfilerDisplaySpot = (record.id, referencePatches, self.directInstrument.displayLuminanceRange)
+                }
+                if self.whitePointReading?.id == record.id {
+                    self.latestSlitComparison = fromCalibration ? nil : comparison
+                    self.slitComparisonResults = comparison == nil ? nil : results
+                }
+                self.appendLog("Patch \(step.percent)% · XYZ \(reading.x), \(reading.y), \(reading.z).\n")
+            }
+
+            @MainActor func validateSetup() throws {
+                if let setup { try setup.validate(DirectDisplaySetup.current(display: display)) }
+            }
+
+            @MainActor func capture(_ curves: DirectCurveBypass?) async throws {
+                // During bypass, verify the intentional temporary assignment instead
+                // of comparing it with the original ICC until restoration completes.
+                @MainActor func verify() throws {
+                    if let curves { try curves.verify() }
+                    else { try validateSetup() }
+                }
+                try await plan.run(verify: verify) { step, number, total -> Sample in
+                    if plan == .greyscale {
+                        self.currentTitle = "Greyscale \(number) of \(total) · \(Int(step.percent))%"
+                        self.patchProgress = Double(number - 1) / Double(total)
+                    } else {
+                        self.currentTitle = "Measure the display patch"
                     }
-                    let (reading, raw) = try await self.readDirectMeter(grid: grid, exposure: exposure, bypass: curves)
-                    return (reading, raw, nil)
+                    return try await patch.measure(rgb: step.rgb) {
+                        try verify()
+                        if let slit {
+                            let pair = try await self.directMeter.measureSlitComparison(using: slit, observer: self.directObserver, exposure: exposure)
+                            return (pair.primaryReading(forCalibration: fromCalibration), nil, pair)
+                        }
+                        let (reading, raw) = try await self.readDirectMeter(grid: grid, exposure: exposure, bypass: curves)
+                        return (reading, raw, nil)
+                    }
+                } accept: { step, sample in
+                    if curves != nil {
+                        // Publish bypassed samples only after the original curves have been restored.
+                        pending.append((step, sample, Date()))
+                    } else {
+                        try save(step, sample, Date())
+                    }
                 }
             }
-            let (reading, raw, comparison): Sample
+
             if bypass {
+                try validateSetup()
                 self.appendLog("Checking display calibration curves for Direct USB bypass.\n")
                 let curves = try DirectCurveBypass.prepare(display: self.directDisplayID, directory: directory)
                 self.currentTitle = "Check display curves with three gray readings"
-                (reading, raw, comparison) = try await curves.measure(patch: patch, readGray: self.readDirectGray) {
-                    self.currentTitle = "Measure the display patch"
-                    return try await measure(curves)
-                }
+                try await curves.measure(patch: patch, readGray: self.readDirectGray) { try await capture(curves) }
                 try patch.refreshColorSpace()
+                try validateSetup()
+                try Task.checkCancellation()
                 self.appendLog("Optical curve check passed. Original calibration confirmed.\n")
+                for (step, sample, date) in pending { try save(step, sample, date) }
             } else {
-                (reading, raw, comparison) = try await measure(nil)
+                try await capture(nil)
             }
-            if let preset, try preset != NativeColorSyncCalibration.presetIdentifier(display: self.directDisplayID) {
-                throw ArgumentError.invalid("The display preset changed during the slit-function reading.")
+            self.patchProgress = nil
+            let title = plan == .greyscale ? "Greyscale saved · " + self.greyscaleSummary : "Reading saved · patch closed"
+            if fromCalibration {
+                self.notice = title
+                await self.endDirectMeasurement()
+            } else {
+                self.hideDirectSpotPatch(patch, title: title)
             }
-            try Task.checkCancellation()
-            let correction = self.directCorrection
-            var record = WhiteReading(native: reading, instrument: self.directInstrument.rawValue, observer: self.directObserver,
-                                      meterLuminanceMaximum: self.directInstrument.displayLuminanceRange?.upperBound,
-                                      calibrationCurvesBypassed: bypass)
-            record.correctionPath = correction?.url.path ?? ""
-            let sample = DirectReading(date: record.date, patchPercent: level, calibrationCurvesBypassed: bypass,
-                                       meter: self.directInstrument.rawValue,
-                                       meterSerial: self.directSpectrometerIdentity.map { String($0.serial) } ?? self.directColorimeterSerial,
-                                       measurement: reading, uncorrectedMeasurement: raw, correctionPath: correction?.url.path,
-                                       slitComparison: comparison, patchRGB: [rgb.x, rgb.y, rgb.z],
-                                       displayName: screen.localizedName, displayPresetID: preset,
-                                       displayExposure: self.directInstrument == .spectrometer ? exposure : nil)
-            let samples = self.directReadings + [sample]
-            let results = directory.appendingPathComponent("spectra.json")
-            try JSONEncoder().encode(samples).write(to: results, options: .atomic)
-            self.directReadings = samples
-            try self.saveReading(record)
-            if let xyz = reading.standardXYZ ?? (self.directObserver.identity.isStandard ? reading.xyz : nil) {
-                self.i1ProfilerDisplaySpot = (record.id, MonitorPatchReading(rgb: rgb, xyz: xyz),
-                                              self.directInstrument.displayLuminanceRange)
-            }
-            self.latestSlitComparison = comparison
-            if comparison != nil { self.slitComparisonResults = results }
-            self.whiteReadoutNotice = self.directInstrument.whiteReadoutNotice(photometricY: reading.photometricY,
-                                                                              chromaticityReliable: record.chromaticityReliable != false)
-            self.appendLog("Patch \(level)% · XYZ \(reading.x), \(reading.y), \(reading.z).\n")
-            self.hideDirectSpotPatch(patch, title: "Reading saved · patch closed")
         }
     }
 
@@ -1680,7 +1767,11 @@ final class StudioModel: ObservableObject {
                     guard serial == previous.meterSerial else {
                         throw ArgumentError.invalid("Reconnect the original meter (serial \(previous.meterSerial)) to resume this scan. The connected meter is serial \(serial).")
                     }
-                    try FileManager.default.copyItem(at: previous.url, to: directory.appendingPathComponent("strip.ti3"))
+                    let seed = directory.appendingPathComponent("strip.ti3")
+                    try FileManager.default.copyItem(at: previous.url, to: seed)
+                    guard try PrintedStripChart.measuredIDs(at: seed, layout: directory.appendingPathComponent("strip.ti2")) == previous.ids else {
+                        throw ArgumentError.invalid("The saved patch IDs have changed. Check the original scan before resuming.")
+                    }
                 }
                 self.printedStripMeter = (connectionID, serial)
                 self.appendLog("[Strip meter serial \(serial)]\n")
@@ -1782,6 +1873,7 @@ final class StudioModel: ObservableObject {
             stop()
             return
         }
+        patch.update(rgb: directSpotRGB)
         patch.showForAlignment()
         currentTitle = "Center the meter on the display patch"
         directStage = .ready
@@ -1827,6 +1919,10 @@ final class StudioModel: ObservableObject {
     }
 
     func measureNativeChart() {
+        if calibrationGreyscaleActive {
+            takeDirectReading()
+            return
+        }
         if let pending = pendingNativeProfileCheck {
             measureInstalledProfile(pending)
             return
@@ -1908,6 +2004,7 @@ final class StudioModel: ObservableObject {
         directSpectrometerIdentity = nil; directMeasurementKind = .display
         ambientLiftedFromTile = false; ambientDiffuserConfirmed = false
         nativeOptions = nil; nativeWorkflow = nil; nativeWorkflowActive = false
+        calibrationGreyscaleActive = false
         pendingNativeProfileCheck = nil; directStage = nil
         if returnToProfiles { page = .profiles }
         if let message { error = message }
@@ -2226,7 +2323,7 @@ final class StudioModel: ObservableObject {
                     self.instrumentWatch = nil
                     self.waitingForInput = false
                     self.appendLog("\n[\(command.tool.rawValue) exited with status \(code)]\n")
-                    if self.whiteSession, self.activeMeasurementMode == .spot, self.whiteReadoutNotice == nil,
+                    if self.whiteSession, self.activeMeasurementMode == .spot, self.commandReadoutNotice == nil,
                        self.sessionFailure == nil, !self.cancelled {
                         self.receiveSpotLines("", atEOF: true)
                     }
@@ -2237,7 +2334,7 @@ final class StudioModel: ObservableObject {
                     if let failure = CommandResults.failure(for: command, output: self.commandOutput) {
                         self.queue = []; self.finish(success: false); self.error = failure; return
                     }
-                    if self.whiteSession, self.activeMeasurementMode == .spot, self.whiteReadoutNotice == nil,
+                    if self.whiteSession, self.activeMeasurementMode == .spot, self.commandReadoutNotice == nil,
                        self.awaitingSpotResult || self.missedSpotResult {
                         self.failSession("Spotread announced a result without valid absolute Yxy values. See the session log.")
                         self.finish(success: false)
@@ -2254,7 +2351,7 @@ final class StudioModel: ObservableObject {
                         }
                         if self.activeMeasurementMode == .native,
                            self.commandOutput.contains("can't be sure colors are native") {
-                            self.whiteReadoutNotice = "Argyll could not bypass video calibration on this display. These measurements describe the available as-is response; native response is not confirmed. See the warning in the console."
+                            self.commandReadoutNotice = "Argyll could not bypass video calibration on this display. These measurements describe the available as-is response; native response is not confirmed. See the warning in the console."
                             reading.method = "Native requested · bypass unconfirmed"
                         }
                         reading.date = Date()
@@ -2265,7 +2362,7 @@ final class StudioModel: ObservableObject {
                             self.finish(success: false)
                             return
                         }
-                        self.notice = self.whiteReadoutNotice != nil ? "Display report complete · see native-response warning" : self.activeMeasurementMode == .native ? "Native display report complete · dispcal -R -v" : "Current calibration report complete · dispcal -r -v"
+                        self.notice = self.commandReadoutNotice != nil ? "Display report complete · see native-response warning" : self.activeMeasurementMode == .native ? "Native display report complete · dispcal -R -v" : "Current calibration report complete · dispcal -r -v"
                     }
                     let missing = command.expectedFiles.filter { !FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }
                     if !missing.isEmpty {
@@ -2289,14 +2386,18 @@ final class StudioModel: ObservableObject {
                             let port = try PrintedStripChart.meterPort(in: self.commandOutput)
                             try self.identifyPrintedStripMeter(port: port, condition: condition, resuming: previous, directory: directory)
                             return
-                        } else if command.tool == .chartread, case .measure(let condition, let expected, _) = self.printedStripOperation {
+                        } else if command.tool == .chartread, case .measure(let condition, let expected, let prior) = self.printedStripOperation {
                             guard let stripMeter, self.i1Pro3Connections()?.contains(stripMeter.connectionID) == true else {
                                 throw ArgumentError.invalid("The original meter disconnected before the strip scan completed.")
                             }
                             let url = directory.appendingPathComponent("strip.ti3")
-                            let measured = try PrintedStripChart.measuredPatchCount(at: url, layout: directory.appendingPathComponent("strip.ti2"))
+                            let ids = try PrintedStripChart.measuredIDs(at: url, layout: directory.appendingPathComponent("strip.ti2"))
+                            if let prior, !prior.ids.isSubset(of: ids) {
+                                throw ArgumentError.invalid("The resumed scan lost previously measured patches. The previous scan was retained.")
+                            }
+                            let measured = ids.count
                             guard measured <= expected else { throw ArgumentError.invalid("The result has more patches than the chart layout.") }
-                            self.printedStripResult = PrintedStripResult(url: url, measured: measured, total: expected,
+                            self.printedStripResult = PrintedStripResult(url: url, ids: ids, total: expected,
                                                                         condition: condition, meterSerial: stripMeter.serial)
                             self.notice = measured == expected ? "Strip measurements saved" : "Partial strip measurements saved"
                         }
@@ -2361,7 +2462,7 @@ final class StudioModel: ObservableObject {
         waitingForInput = OutputParser.awaitingInput(in: String(promptOutput.suffix(2000)))
         if waitingForInput && !wasWaiting { inputFocusRequest += 1 }
         patchProgress = correctionMenuReady ? nil : OutputParser.progress(in: String(promptOutput.suffix(4000)))
-        if spot, !cancelled, whiteReadoutNotice == nil { receiveSpotLines(text) }
+        if spot, !cancelled, commandReadoutNotice == nil { receiveSpotLines(text) }
     }
 
     private func receiveSpotLines(_ text: String, atEOF: Bool = false) {
@@ -2399,12 +2500,25 @@ final class StudioModel: ObservableObject {
         if let instrument = TextMatch.first(#"(?:Instrument Type|Product Name):[ \t]*([^\r\n]+)"#, in: line) {
             spotInstrument = instrument.trimmingCharacters(in: .whitespaces)
         }
-        if line.localizedCaseInsensitiveContains("Result is") {
+        // A reference may appear before the result on the same line, or between
+        // an announcement and its continuation. Only consume the actual result.
+        let candidate: String
+        if let marker = line.range(of: #"\bResult is\b"#, options: [.regularExpression, .caseInsensitive]) {
             if awaitingSpotResult { missedSpotResult = true }
             awaitingSpotResult = true
             whiteRecordID = nil
+            candidate = String(line[marker.lowerBound...])
+        } else {
+            if awaitingSpotResult, line.range(of: #"^\s*,?\s*(?:XYZ|Yxy)\b"#, options: [.regularExpression, .caseInsensitive]) == nil {
+                return false
+            }
+            candidate = line
         }
-        if var reading = WhiteReading(output: line, observer: activeObserver) {
+        // A reference may also follow a partial XYZ result. Leave the result
+        // pending until its own Yxy continuation arrives.
+        let end = candidate.range(of: #"\b(?:reference|ref)\b"#, options: [.regularExpression, .caseInsensitive])?.lowerBound
+        let measurement = String(candidate[..<(end ?? candidate.endIndex)])
+        if awaitingSpotResult, var reading = WhiteReading(output: measurement, observer: activeObserver) {
             awaitingSpotResult = false
             reading.method = DisplayMeasurementMode.spot.rawValue
             recordMeasurementSettings(on: &reading)
@@ -2412,9 +2526,11 @@ final class StudioModel: ObservableObject {
             whiteRecordID = reading.id
             return true
         } else if let id = whiteRecordID, var last = sessionArchive.latestReading, last.id == id,
-                  let temperature = WhiteReading.temperature(in: line), last.cct != temperature {
+                  measurement.range(of: #"^\s*,?\s*(?:CCT|Correlated\s+color\s+temperature)\s*[:=]"#,
+                                    options: [.regularExpression, .caseInsensitive]) != nil,
+                  let temperature = WhiteReading.temperature(in: measurement), last.cct != temperature {
             last.cct = temperature
-            last.source += "\n" + line
+            last.source += "\n" + measurement
             sessionArchive.record(last)
             if readings.last?.id == id {
                 readings[readings.count - 1] = last
@@ -2455,6 +2571,17 @@ final class StudioModel: ObservableObject {
             .trimmingCharacters(in: .whitespaces)
     }
 
+    private func restoreLatestReading() {
+        latestReading = readings.last
+        guard let sequence = latestReading?.greyscaleSequenceID else {
+            greyscaleReadings = []
+            return
+        }
+        greyscaleReadings = readings.compactMap { row in
+            row.greyscaleSequenceID == sequence ? GreyscaleReading(stored: row) : nil
+        }
+    }
+
     func deleteWhiteReadings(_ ids: Set<UUID>) {
         let remaining = readings.filter { !ids.contains($0.id) }
         guard remaining.count != readings.count else { return }
@@ -2464,17 +2591,36 @@ final class StudioModel: ObservableObject {
             self.error = "Could not delete the reading. " + error.localizedDescription
             return
         }
+        let previousSummary = whitePointReading?.id
         readings = remaining
         if let latestReading, ids.contains(latestReading.id) {
-            self.latestReading = remaining.last
-            whiteReadoutNotice = nil
+            restoreLatestReading()
+            i1ProfilerDisplaySpot = nil
+        } else if greyscaleReadings.contains(where: { ids.contains($0.id) }) {
+            greyscaleReadings.removeAll { ids.contains($0.id) }
+            i1ProfilerDisplaySpot = nil
+        }
+        if previousSummary != whitePointReading?.id {
+            commandReadoutNotice = nil
             latestSlitComparison = nil
             slitComparisonResults = nil
         }
     }
 
-    private func saveReading(_ reading: WhiteReading) throws {
-        appendReading(reading)
+    var greyscaleSummary: String {
+        let below = greyscaleReadings.filter { $0.reading.isBelowMeterLuminanceRange == true }.count
+        let total = "\(greyscaleReadings.count) of \(DirectPatchPlan.levels.count) levels"
+        return below == 0 ? total : "\(total) · \(below) below range"
+    }
+
+    func saveReading(_ reading: WhiteReading, greyscalePercent: Int? = nil) throws {
+        // An archive write can fail after the history commit. Keep the same ID in
+        // both views so retrying the archive needs no second append.
+        if greyscalePercent == nil || greyscalePercent == 100 { greyscaleReadings = [] }
+        let sequence = greyscaleReadings.first?.reading.greyscaleSequenceID
+        let grey = greyscalePercent.map { GreyscaleReading(percent: $0, reading: reading, sequenceID: sequence) }
+        appendReading(grey?.reading ?? reading)
+        if let grey { greyscaleReadings.append(grey) }
         try persistReadings()
     }
 
@@ -2543,6 +2689,14 @@ final class StudioModel: ObservableObject {
         do { try logHandle?.close() }
         catch { logWriteError = error }
         logHandle = nil
+        if let logWriteError {
+            let warning = "Session log incomplete. " + logWriteError.localizedDescription
+            if status == "Complete" {
+                status = "Complete with warnings"
+                currentTitle = "Session log incomplete"
+            }
+            error = [error, warning].compactMap { $0 }.joined(separator: "\n")
+        }
         refreshProfiles()
     }
 
@@ -2853,6 +3007,16 @@ final class StudioModel: ObservableObject {
             do { try completeSessionLog.write(to: url, atomically: true, encoding: .utf8) } catch { self.error = error.localizedDescription }
         }
     }
+    func exportGreyscale() {
+        let rows = greyscaleReadings
+        guard !rows.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "greyscale.csv"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try WhiteReading.csv(rows.map(\.reading)).write(to: url, atomically: true, encoding: .utf8) }
+        catch { self.error = error.localizedDescription }
+    }
+
     func exportReadings() {
         let panel = NSSavePanel(); panel.nameFieldStringValue = "white-point-readings.csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }

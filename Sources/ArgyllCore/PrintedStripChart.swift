@@ -40,6 +40,10 @@ public enum PrintedStripChart {
     }
 
     public static func measuredPatchCount(at url: URL, layout: URL? = nil) throws -> Int {
+        try measuredIDs(at: url, layout: layout).count
+    }
+
+    public static func measuredIDs(at url: URL, layout: URL? = nil) throws -> Set<String> {
         let table = try readTable(at: url, signature: "CTI3", context: "Strip measurements")
         guard table.metadata["NUMBER_OF_FIELDS"].flatMap(Int.init) == table.fields.count,
               let count = table.metadata["NUMBER_OF_SETS"].flatMap(Int.init), count > 0,
@@ -60,7 +64,7 @@ public enum PrintedStripChart {
                 throw ArgumentError.invalid("Strip sample \(id) has invalid XYZ measurements.")
             }
         }
-        return count
+        return seen
     }
 
     private static func readTable(at url: URL, signature: String, context: String) throws -> CGATSTable {

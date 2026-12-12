@@ -245,6 +245,9 @@ public struct CalibrationSettings: Codable {
     }
     public func whiteMeasurement(extra: String) throws -> Command {
         try validateDevices(maximumInstrumentPort: 40)
+        guard CIEObserver.commandValue(observer) != CIEObserver.corrected1964.rawValue else {
+            throw ArgumentError.invalid("spotread 3.5.0 does not support 1964_10c. Choose a different observer or use a display report.")
+        }
         return Command(.spotread, try ["-v", "-e", "-x", "-T"] + instrumentArguments + (try GuidedArguments.parse(extra, tool: .spotread, managed: ["v", "c", "Q", "y", "X", "H"])), title: "Spot measurement · spotread")
     }
     public func whitePatch() -> Command {

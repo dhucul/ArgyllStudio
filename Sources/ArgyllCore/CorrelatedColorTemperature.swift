@@ -1,17 +1,23 @@
 import Foundation
 
-enum CorrelatedColorTemperature {
+struct CorrelatedColorTemperature: Sendable {
     private static let temperatureRange = 1_000.0...20_000.0
     private static let step = 100.0
     private static let maximumDistance = 0.05
 
-    private struct IntegrationPoint {
+    private struct IntegrationPoint: Sendable {
         let exponentFactor: Double
         let weightedXYZ: SIMD3<Double>
     }
 
-    private static let standardCurve = (try? CIE1931.curves.get()).map(integrationPoints)
-    private static let locus = standardCurve.map(makeLocus) ?? []
+    static let standard = (try? CIE1931.curves.get()).map(Self.init)
+    private let observer: [IntegrationPoint]
+    private let locus: [(kelvin: Double, uv: SIMD2<Double>)]
+
+    init(rows: [[Double]]) {
+        observer = Self.integrationPoints(rows)
+        locus = Self.makeLocus(observer)
+    }
 
     private static func integrationPoints(_ observer: [[Double]]) -> [IntegrationPoint] {
         // Apply two-point Gaussian quadrature in each interval of the piecewise-linear CMF.
@@ -43,11 +49,8 @@ enum CorrelatedColorTemperature {
     }
 
     // CIE S 017:2020, 17-23-068. Search in (u′, 2v′/3), equivalent to CIE 1960 (u, v).
-    static func kelvin(for xy: SIMD2<Double>, observer selected: [[Double]]? = nil) -> Double? {
-        let selectedCurve = selected.map(integrationPoints)
-        guard let observer = selectedCurve ?? standardCurve else { return nil }
-        let locus = selectedCurve.map(makeLocus) ?? Self.locus
-        let uv = cie1960UV(SIMD3(xy.x, xy.y, 1 - xy.x - xy.y))
+    func kelvin(for xy: SIMD2<Double>) -> Double? {
+        let uv = Self.cie1960UV(SIMD3(xy.x, xy.y, 1 - xy.x - xy.y))
         func squaredDistance(to point: SIMD2<Double>) -> Double {
             let delta = uv - point
             return delta.x * delta.x + delta.y * delta.y
@@ -60,16 +63,16 @@ enum CorrelatedColorTemperature {
         while upper - lower > 0.001 {
             let left = lower + (upper - lower) / 3
             let right = upper - (upper - lower) / 3
-            if squaredDistance(to: planckianUV(kelvin: left, observer: observer))
-                < squaredDistance(to: planckianUV(kelvin: right, observer: observer)) {
+            if squaredDistance(to: Self.planckianUV(kelvin: left, observer: observer))
+                < squaredDistance(to: Self.planckianUV(kelvin: right, observer: observer)) {
                 upper = right
             } else {
                 lower = left
             }
         }
         let kelvin = (lower + upper) / 2
-        guard temperatureRange.contains(kelvin.rounded()),
-              squaredDistance(to: planckianUV(kelvin: kelvin, observer: observer)) <= maximumDistance * maximumDistance
+        guard Self.temperatureRange.contains(kelvin.rounded()),
+              squaredDistance(to: Self.planckianUV(kelvin: kelvin, observer: observer)) <= Self.maximumDistance * Self.maximumDistance
         else { return nil }
         return kelvin
     }

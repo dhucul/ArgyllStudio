@@ -7,10 +7,11 @@ enum NativeMonitorWorkflowKind: String, CaseIterable, Identifiable {
     case calibrateAndProfile = "Calibrate + profile"
     case calibrate = "Calibrate only"
     case profile = "Profile current response"
+    case greyscale = "Automatic greyscale sequence"
 
     var id: String { rawValue }
-    var includesCalibration: Bool { self != .profile }
-    var includesProfile: Bool { self != .calibrate }
+    var includesCalibration: Bool { self == .calibrate || self == .calibrateAndProfile }
+    var includesProfile: Bool { self == .profile || self == .calibrateAndProfile }
 }
 
 struct NativeMonitorOptions {
