@@ -107,7 +107,8 @@ package struct SpectroKitComparison: Encodable {
             let readings: [NativeMeterReading]
             let selectedReference: ReferenceMode?
         }
-        let data = try Data(contentsOf: url)
+        let data = try MeasurementFile.read(url, maximum: 16_777_216, label: "paired comparison")
+        try Task.checkCancellation()
         guard let source = try? JSONDecoder().decode(Capture.self, from: data),
               source.colorimeter == DirectInstrument.displayPlusHL.rawValue else {
             throw ArgumentError.invalid("Choose a paired comparison.json containing both meters’ readings and the i1Pro spectra.")

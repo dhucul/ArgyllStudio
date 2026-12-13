@@ -114,6 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = pending
             ? "Quitting stops any active work and discards unsaved measurements. Choose Keep working to retry saving."
             : "Quitting will stop the session and any remaining profiling steps."
+        if model?.patchPresentation.interruptedForQuit == true {
+            alert.informativeText += "\n\nThe fullscreen measurement was interrupted. Start a fresh measurement if you keep working."
+        }
         alert.addButton(withTitle: "Keep working")
         let stopButton = alert.addButton(withTitle: pending ? "Discard updates and quit" : "Stop and quit")
         // Use a standalone alert so a system quit event can join a pending local
@@ -129,7 +132,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 button.action = #selector(answerConfirmation(_:))
             }
             alert.window.styleMask.remove(.closable)
-            alert.window.level = .modalPanel
+            // Argyll's positioning marker can sit one level above its screen-saver window.
+            alert.window.level = model?.correctionAlignmentVisible == true
+                ? NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2) : .modalPanel
             alert.window.center()
             NSApp.activate(ignoringOtherApps: true)
             alert.window.makeKeyAndOrderFront(nil)

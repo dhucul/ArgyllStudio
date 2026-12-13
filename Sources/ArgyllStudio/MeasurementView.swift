@@ -34,6 +34,7 @@ struct MeasurementView: View {
                 Toggle("Show i1Profiler comparison", isOn: $model.showI1ProfilerComparison)
                     .toggleStyle(.checkbox)
                 Spacer()
+                if model.loadingComparison { ProgressView().controlSize(.small) }
                 Button("Open paired comparison…") { model.choosePairedComparison() }
                     .buttonStyle(SmallButton()).disabled(model.running || model.detecting || model.hasPendingComparison)
             }
@@ -439,7 +440,9 @@ struct ProfilesView: View {
                 }.buttonStyle(PrimaryButton())
                     .disabled(model.running || model.detecting || !model.profiles.contains { $0.url == model.selectedProfileURL })
             }
-            if model.profiles.isEmpty {
+            if model.refreshingProfiles {
+                ProgressView("Scanning for ICC profiles…").controlSize(.small)
+            } else if model.profiles.isEmpty {
                 VStack(spacing: 13) {
                     Image(systemName: "rectangle.stack.badge.plus").font(.system(size: 36, weight: .ultraLight)).foregroundStyle(Palette.accent)
                     Text("Your first profile starts here.").font(.system(size: 17, weight: .medium))

@@ -146,6 +146,8 @@ final class StudioModelTests: XCTestCase {
             XCTAssertNil(model.pairedResult)
             XCTAssertEqual(try Data(contentsOf: json), data)
             model.openPairedComparison(json)
+            XCTAssertTrue(model.loadingComparison)
+            try await waitUntil { !model.loadingComparison }
             XCTAssertEqual(model.pairedResult?.report.csv, report.csv)
             model.comparisonReference = .i1ProfilerModel
             XCTAssertNotNil(model.pairedResult?.report.evaluation(model.comparisonReference).white)
@@ -722,6 +724,7 @@ final class StudioModelTests: XCTestCase {
         try JSONEncoder().encode(verification).write(to: fixture.root.appendingPathComponent("post-activation-shadow.json"))
         for file in [profile, refined] {
             fixture.model.showProfileInLibrary(file)
+            try await waitUntil { fixture.model.selectedProfileMeasuredDisplay != nil }
             XCTAssertEqual(fixture.model.selectedProfileMeasuredDisplay, "Offline review display")
             fixture.model.runProfile(file, action: "install")
             try await waitUntil { !fixture.model.running }
@@ -775,7 +778,7 @@ final class StudioModelTests: XCTestCase {
     }
 
     @MainActor
-    func testFixturePreferencesAreIsolatedAndRestoreSettingsAcrossModelRecreation() throws {
+    func testFixturePreferencesAreIsolatedAndRestoreSettingsAcrossModelRecreation() async throws {
         let first = try fixture(); defer { first.cleanup() }
         let second = try fixture(); defer { second.cleanup() }
         first.model.settings.instrument = 7
@@ -787,6 +790,7 @@ final class StudioModelTests: XCTestCase {
         XCTAssertEqual(restored.settings.instrument, 7)
         XCTAssertEqual(restored.correctionSettings.name, "Fixture correction")
         XCTAssertEqual(restored.outputPath, first.model.outputPath)
+        try await waitUntil { !restored.refreshingProfiles && !second.model.refreshingProfiles }
         XCTAssertEqual(restored.profiles.map(\.url), [first.externalProfile])
         XCTAssertNotEqual(second.model.settings.instrument, 7)
         XCTAssertNotEqual(second.model.correctionSettings.name, "Fixture correction")
@@ -1757,17 +1761,89 @@ final class StudioModelTests: XCTestCase {
         try fixture.model.addProfile(fixture.externalProfile)
         try fixture.executable("dispwin", "print('Calibration set',flush=True)")
         fixture.model.runProfile(fixture.externalProfile, action: "load")
-        try await waitUntil { !fixture.model.running }
+        try await waitUntil { !fixture.model.running && !fixture.model.refreshingProfiles }
         XCTAssertEqual(fixture.model.profiles.map(\.url), [fixture.externalProfile])
         let reopened = StudioModel(defaults: fixture.defaults)
+        try await waitUntil { !reopened.refreshingProfiles }
         XCTAssertEqual(reopened.profiles.map(\.url), [fixture.externalProfile])
     }
 
     @MainActor
-    func testRefreshDeduplicatesImportsAndKeepsThemWithMissingOutputFolder() throws {
+    func testLibraryReadRunsOffMainThreadAndCancelsInFlightDelivery() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let started = expectation(description: "Reading file")
+        let gate = DispatchSemaphore(value: 0)
+        let task = f.model.readInBackground({
+            XCTAssertFalse(Thread.isMainThread)
+            started.fulfill()
+            XCTAssertEqual(gate.wait(timeout: .now() + 3), .success)
+            return 42
+        }) { _, _ in XCTFail("A cancelled read must not publish a value or error") }
+        await fulfillment(of: [started], timeout: 2)
+        task.cancel()
+        gate.signal()
+        await task.value
+    }
+
+    @MainActor
+    func testProfileScanOnlyPublishesLatestFolderAndFiltersFiles() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let next = f.root.appendingPathComponent("new")
+        let nested = next.appendingPathComponent("nested")
+        let old = f.output.appendingPathComponent("old.icc")
+        let profile = nested.appendingPathComponent("new.ICM")
+        try FileManager.default.createDirectory(at: f.output, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: nested.appendingPathComponent("folder.icc"), withIntermediateDirectories: true)
+        for url in [old, profile, nested.appendingPathComponent(".hidden.icc"), next.appendingPathComponent("other.json")] {
+            try Data("sample".utf8).write(to: url)
+        }
+        let model = f.model
+        model.refreshProfiles()
+        XCTAssertTrue(model.refreshingProfiles)
+        model.outputPath = next.path
+        try await waitUntil { !model.refreshingProfiles }
+        XCTAssertEqual(model.profiles.map(\.url), [profile])
+        XCTAssertEqual(model.profiles.first?.size, 6)
+    }
+
+    @MainActor
+    func testComparisonLoadSupersedesOldRequestsAndPreservesResultsOnError() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let sample = NativeMeterReading(x: 98, y: 100, z: 110, spectrum: [], minimumChromaticityLuminance: 0,
+                                        observer: NativeObserver.standard.identity)
+        let reference = try pairedReferenceFixture()
+        let report = try SpectroKitComparison(reference: reference, meter: .init(serial: "HL", edr: "typeA.edr"),
+                                             readings: Array(repeating: sample, count: reference.patches.count))
+        let json = f.root.appendingPathComponent("comparison.json")
+        let bad = f.root.appendingPathComponent("bad.json")
+        try JSONEncoder().encode(report).write(to: json)
+        try Data("invalid".utf8).write(to: bad)
+        let model = f.model
+        model.openPairedComparison(bad)
+        model.openPairedComparison(json)
+        try await waitUntil { !model.loadingComparison }
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.pairedResult?.report.csv, report.csv)
+        model.openPairedComparison(bad)
+        try await waitUntil { !model.loadingComparison }
+        XCTAssertNotNil(model.error)
+        XCTAssertEqual(model.pairedResult?.report.csv, report.csv)
+        model.clearPairedComparison()
+        model.openPairedComparison(json)
+        model.page = .profiles
+        XCTAssertFalse(model.loadingComparison)
+        XCTAssertNil(model.pairedResult)
+    }
+
+    @MainActor
+    func testRefreshDeduplicatesImportsAndKeepsThemWithMissingOutputFolder() async throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
         try fixture.model.addProfile(fixture.externalProfile)
         fixture.model.refreshProfiles()
+        try await waitUntil { !fixture.model.refreshingProfiles }
         XCTAssertEqual(fixture.model.profiles.count, 1)
         let profile = fixture.output.appendingPathComponent("nested.icc")
         try FileManager.default.createDirectory(at: fixture.output, withIntermediateDirectories: true)
@@ -1775,10 +1851,12 @@ final class StudioModelTests: XCTestCase {
         try fixture.model.addProfile(profile)
         try fixture.model.addProfile(profile)
         fixture.model.refreshProfiles()
+        try await waitUntil { !fixture.model.refreshingProfiles }
         XCTAssertEqual(fixture.model.profiles.count, 2)
         XCTAssertEqual(Set(fixture.model.profiles.map(\.url)).count, 2)
         try FileManager.default.removeItem(at: profile)
         fixture.model.refreshProfiles()
+        try await waitUntil { !fixture.model.refreshingProfiles }
         XCTAssertEqual(fixture.model.profiles.map(\.url), [fixture.externalProfile])
     }
 }
@@ -2014,6 +2092,37 @@ extension StudioModelTests {
         try await waitUntil { !f.model.running }
         XCTAssertEqual(f.model.status, "Stopped")
         XCTAssertNil(f.model.patchProgress)
+    }
+
+    @MainActor
+    func testQuitHidesFullscreenPatchBeforeConfirmationAndInvalidatesPendingRead() async throws {
+        var cursorBalance = 0, visible = false, resumed = false
+        let presentation = NativePatchPresentation(hideCursor: { cursorBalance += 1 }, restoreCursor: { cursorBalance -= 1 })
+        let model = StudioModel(defaults: InMemoryPreferences(), patchPresentation: presentation)
+        let delegate = AppDelegate()
+        delegate.model = model
+        model.running = true
+        try presentation.begin { visible = false }
+        visible = true
+        XCTAssertEqual(cursorBalance, 1)
+        let response = delegate.requestTermination(confirmStop: {
+            XCTAssertFalse(visible)
+            XCTAssertTrue(presentation.interruptedForQuit)
+            XCTAssertEqual(cursorBalance, 0)
+            return false
+        }, reportRestoreFailure: { XCTFail($0) }, resume: { resumed = true }, terminate: { XCTFail("Unexpected quit") })
+        XCTAssertEqual(response, .terminateCancel)
+        XCTAssertThrowsError(try presentation.check())
+        XCTAssertThrowsError(try presentation.begin())
+        try await waitUntil { resumed }
+        XCTAssertThrowsError(try presentation.check())
+        XCTAssertFalse(presentation.interruptedForQuit)
+        presentation.end()
+        try presentation.begin()
+        XCTAssertNoThrow(try presentation.check())
+        presentation.end()
+        XCTAssertEqual(cursorBalance, 0)
+        model.running = false
     }
 
     @MainActor
@@ -2699,6 +2808,31 @@ extension StudioModelTests {
             XCTAssertNil(model.whitePointReading)
             XCTAssertEqual(model.readings, history)
         }
+    }
+
+    @MainActor
+    func testHistoryExportUsesRetainedSequenceAcrossPresentationResetAndRelaunch() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let model = f.model
+        model.measurementMode = .direct
+        try saveGreyscale(model)
+        let full = try XCTUnwrap(model.greyscaleExport)
+        XCTAssertTrue(full.isComplete)
+        XCTAssertEqual(full.filename, "greyscale.csv")
+        model.automaticGreyscale.toggle()
+        model.deleteWhiteReadings([full.rows[2].id])
+        XCTAssertNil(model.latestReading)
+        XCTAssertTrue(model.greyscaleReadings.isEmpty)
+        let partial = try XCTUnwrap(model.greyscaleExport)
+        XCTAssertFalse(partial.isComplete)
+        XCTAssertEqual(partial.filename, "greyscale-partial.csv")
+        XCTAssertEqual(partial.rows, model.readings)
+        let reopened = StudioModel(defaults: f.defaults)
+        XCTAssertEqual(reopened.greyscaleReadings.map(\.reading), partial.rows)
+        XCTAssertEqual(reopened.greyscaleExport?.rows, partial.rows)
+        XCTAssertEqual(reopened.greyscaleExport?.filename, partial.filename)
+        XCTAssertEqual(reopened.whitePointReading, partial.rows.first)
     }
 
     @MainActor

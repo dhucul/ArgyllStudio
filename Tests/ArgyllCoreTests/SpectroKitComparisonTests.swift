@@ -241,6 +241,18 @@ final class SpectroKitComparisonTests: XCTestCase {
         }
     }
 
+    func testComparisonRejectsOversizedReportBeforeDecoding() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data().write(to: url)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: 16_777_217)
+        try handle.close()
+        XCTAssertThrowsError(try SpectroKitComparison.load(from: url)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("16777216"))
+        }
+    }
+
     func testReopenLegacyReportRecomputesFromSpectraAndValidatesChart() throws {
         let report = try SpectroKitComparison(reference: pass(Array(repeating: reference(100), count: 12)),
                                              meter: meter, readings: Array(repeating: hl(98), count: 12),

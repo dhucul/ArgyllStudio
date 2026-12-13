@@ -52,6 +52,7 @@ final class NativeCorrelationCapture {
     private let bypassCurves: Bool
     private let filename: String?
     private let onCancel: () -> Void
+    private let presentation: NativePatchPresentation
     private var patch: NativeDisplayPatch?
     private let connection = ReferenceConnection()
     private var referenceReadings: [NativeMeterReading] = []
@@ -67,7 +68,8 @@ final class NativeCorrelationCapture {
         let referenceColorimetry: NativeCorrelationReferenceColorimetry?
     }
 
-    init(screen: NSScreen, measurementProtocol: DirectPatchProtocol, directory: URL, colorimeterName: String, settings: CorrectionSettings, bypassCurves: Bool,
+    init(screen: NSScreen, measurementProtocol: DirectPatchProtocol, presentation: NativePatchPresentation,
+         directory: URL, colorimeterName: String, settings: CorrectionSettings, bypassCurves: Bool,
          reference: NativeI1Pro3Plus, referenceGrid: NativeSpectralGrid, slitFunction: SlitFunction?, observer: NativeObserver,
          colorimeter: NativeI1DisplayPro, comparisonChart: SpectroKitComparison.Chart? = nil, onCancel: @escaping () -> Void) throws {
         let display = NativeDisplayPatch.id(of: screen)
@@ -82,6 +84,7 @@ final class NativeCorrelationCapture {
                 throw ArgumentError.invalid("Use Studio Display XDR with CIE 1931 and standard Direct USB reference readings.")
             }
         }
+        self.presentation = presentation
         self.measurementProtocol = measurementProtocol
         self.directory = directory
         self.colorimeterName = colorimeterName
@@ -125,7 +128,7 @@ final class NativeCorrelationCapture {
                 throw ArgumentError.invalid("The selected display disconnected.")
             }
             patch = NativeDisplayPatch(screen: screen, level: 1, measurementProtocol: measurementProtocol,
-                                       showsAlignmentTarget: true, onCancel: onCancel)
+                                       presentation: presentation, showsAlignmentTarget: true, onCancel: onCancel)
         }
     }
 

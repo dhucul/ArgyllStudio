@@ -12,7 +12,7 @@ final class NativeDisplayPatch {
     private let window: NativePatchPanel
     private let content: NativePatchView
     private weak var priorKeyWindow: NSWindow?
-    private let presentation = NativePatchPresentation()
+    private let presentation: NativePatchPresentation
     private var presentationObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private var wasVisible = false
 
@@ -40,9 +40,10 @@ final class NativeDisplayPatch {
         return displays[number - 1]
     }
 
-    init(screen: NSScreen, level: Double, measurementProtocol: DirectPatchProtocol,
+    init(screen: NSScreen, level: Double, measurementProtocol: DirectPatchProtocol, presentation: NativePatchPresentation,
          showsAlignmentTarget: Bool = false, windowLevel: NSWindow.Level = .floating,
          onCancel: (() -> Void)? = nil) {
+        self.presentation = presentation
         self.measurementProtocol = measurementProtocol
         displayID = Self.id(of: screen)
         displayFrame = screen.frame
@@ -111,6 +112,7 @@ final class NativeDisplayPatch {
         guard NSApp.isActive, !NSApp.isHidden else {
             throw ArgumentError.invalid("Bring Argyll Studio to the foreground before measuring the display.")
         }
+        try presentation.begin { [weak window] in window?.orderOut(nil) }
         priorKeyWindow = NSApp.keyWindow
         content.showsSurround = true
         window.level = .screenSaver
@@ -118,7 +120,6 @@ final class NativeDisplayPatch {
         window.collectionBehavior = [.stationary, .ignoresCycle]
         window.onCancel = onCancel
         window.setFrame(displayFrame, display: false)
-        presentation.begin()
         window.makeKeyAndOrderFront(nil)
         wasVisible = patchIsVisible
         observePresentation()
@@ -160,7 +161,7 @@ final class NativeDisplayPatch {
     }
 
     private func interruptPresentation() {
-        if presentation.interrupt() { window.orderOut(nil) }
+        _ = presentation.interrupt()
     }
 
     func refreshColorSpace() throws {
@@ -171,9 +172,9 @@ final class NativeDisplayPatch {
     func close() {
         for (center, token) in presentationObservers { center.removeObserver(token) }
         presentationObservers.removeAll()
-        presentation.end()
-        wasVisible = false
         let restoreFocus = window.isKeyWindow && NSApp.isActive
+        if content.showsSurround { presentation.end() }
+        wasVisible = false
         window.orderOut(nil)
         window.onCancel = nil
         content.showsSurround = false
@@ -194,6 +195,9 @@ final class NativePatchPresentation {
     private var pendingDelay: Task<Void, Error>?
     private enum State { case idle, presenting, interrupted }
     private var state = State.idle
+    private var hidePatch: (() -> Void)?
+    private var quitPending = false
+    private(set) var interruptedForQuit = false
     private let hideCursor: () -> Void
     private let restoreCursor: () -> Void
 
@@ -203,10 +207,19 @@ final class NativePatchPresentation {
         self.restoreCursor = restoreCursor
     }
 
-    func begin() {
+    func begin(hidePatch: @escaping () -> Void = {}) throws {
+        guard !quitPending else { throw ArgumentError.invalid("Close the quit confirmation before measuring.") }
         guard state == .idle else { return }
+        self.hidePatch = hidePatch
         state = .presenting
         hideCursor()
+    }
+
+    // A pending meter read must fail its post-read check even if the user keeps working.
+    // Block the next patch too, including one still waiting for the meter to connect.
+    func setQuitPending(_ pending: Bool) {
+        quitPending = pending
+        interruptedForQuit = pending && interrupt()
     }
 
     func interrupt() -> Bool {
@@ -214,6 +227,8 @@ final class NativePatchPresentation {
         state = .interrupted
         pendingDelay?.cancel()
         restoreCursor()
+        hidePatch?()
+        hidePatch = nil
         return true
     }
 

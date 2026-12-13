@@ -66,8 +66,8 @@ final class NativeDisplayPatchTests: XCTestCase {
         var hidden = 0
         var restored = 0
         let presentation = NativePatchPresentation(hideCursor: { hidden += 1 }, restoreCursor: { restored += 1 })
-        presentation.begin()
-        presentation.begin()
+        try presentation.begin()
+        try presentation.begin()
         XCTAssertEqual(hidden, 1)
         XCTAssertNoThrow(try presentation.check(isVisible: true))
         XCTAssertThrowsError(try presentation.check(isVisible: false))
@@ -78,7 +78,7 @@ final class NativeDisplayPatchTests: XCTestCase {
         presentation.end()
         XCTAssertEqual(restored, 1)
 
-        presentation.begin()
+        try presentation.begin()
         XCTAssertNoThrow(try presentation.check(isVisible: true))
         presentation.end()
         presentation.end()
@@ -94,7 +94,7 @@ final class NativeDisplayPatchTests: XCTestCase {
             let target = NativePatchPresentation(hideCursor: { balance += 1 }, restoreCursor: { balance -= 1 })
             let bypass = DirectCurveBypass(linear: try .identity(count: 256), apply: { _ in },
                                            verifyTable: { _ in }, restore: { restores += 1 })
-            target.begin()
+            try target.begin()
             let start = ContinuousClock.now
             do {
                 try await bypass.measure(gray: { _ in
@@ -118,9 +118,36 @@ final class NativeDisplayPatchTests: XCTestCase {
     }
 
     @MainActor
+    func testQuitInterruptsSettlingAndRestoresBypassBeforeAnyRead() async throws {
+        var restores = 0, hidden = false
+        let presentation = NativePatchPresentation(hideCursor: {}, restoreCursor: {})
+        let bypass = DirectCurveBypass(linear: try .identity(count: 256), apply: { _ in },
+                                       verifyTable: { _ in }, restore: { restores += 1 })
+        try presentation.begin { hidden = true }
+        do {
+            try await bypass.measure(gray: { _ in
+                Task { @MainActor in presentation.setQuitPending(true) }
+                try await presentation.settle(for: .seconds(5))
+                XCTFail("Quit should interrupt the settling delay")
+                return 10
+            }, { XCTFail("Do not publish a reading") })
+            XCTFail("Interrupted measurement succeeded")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("interrupted"))
+        }
+        XCTAssertTrue(hidden)
+        XCTAssertEqual(restores, 1)
+        presentation.end()
+        XCTAssertThrowsError(try presentation.begin())
+        presentation.setQuitPending(false)
+        XCTAssertNoThrow(try presentation.begin())
+        presentation.end()
+    }
+
+    @MainActor
     func testParentCancellationStillCancelsSettling() async throws {
         let target = NativePatchPresentation(hideCursor: {}, restoreCursor: {})
-        target.begin()
+        try target.begin()
         defer { target.end() }
         let task = Task { @MainActor in try await target.settle(for: .seconds(60)) }
         await Task.yield()

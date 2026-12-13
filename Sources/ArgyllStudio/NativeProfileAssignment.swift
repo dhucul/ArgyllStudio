@@ -300,7 +300,7 @@ enum NativeProfileAssignment {
         activeProfile(display).map(fingerprint)
     }
 
-    static func fingerprint(_ data: Data) -> String {
+    nonisolated static func fingerprint(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 

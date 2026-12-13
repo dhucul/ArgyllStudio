@@ -15,14 +15,11 @@ struct GreyscaleExportButton: View {
 
     var body: some View {
         Group {
-            if !model.greyscaleExportRows.isEmpty {
-                Button(model.greyscaleReadings.isEmpty ? "Export last greyscale CSV…" : "Export greyscale CSV…") {
-                    model.exportGreyscale()
-                }
-            } else if !model.lastGreyscaleRows.isEmpty {
-                Button("Export partial greyscale CSV (\(model.lastGreyscaleRows.count)/\(DirectPatchPlan.levels.count))…") {
-                    model.exportGreyscale(partial: true)
-                }
+            if let export = model.greyscaleExport {
+                let title = export.isComplete
+                    ? (model.greyscaleReadings.isEmpty ? "Export last greyscale CSV…" : "Export greyscale CSV…")
+                    : "Export partial greyscale CSV (\(export.rows.count)/\(DirectPatchPlan.levels.count))…"
+                Button(title, action: model.exportGreyscale)
             }
         }.buttonStyle(SmallButton()).disabled(model.running)
     }

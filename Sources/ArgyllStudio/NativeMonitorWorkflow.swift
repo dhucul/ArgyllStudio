@@ -56,7 +56,7 @@ struct NativeMonitorReport: Codable {
     var profileSHA256: String? = nil
     var calibrationCurvesBypassed: Bool? = nil
 
-    @MainActor func validateProfileData(_ data: Data) throws {
+    func validateProfileData(_ data: Data) throws {
         guard let profileSHA256 else {
             throw ArgumentError.invalid("This session predates ICC fingerprinting. Remeasure to use automatic display selection.")
         }
@@ -119,7 +119,8 @@ final class NativeMonitorWorkflow {
     private var colorSyncCalibration: NativeColorSyncCalibration?
     private var profileBypass: DirectCurveBypass?
 
-    init(screen: NSScreen, measurementProtocol: DirectPatchProtocol, meter: String, correction: String?, spectralGrid: NativeSpectralGrid?,
+    init(screen: NSScreen, measurementProtocol: DirectPatchProtocol, presentation: NativePatchPresentation,
+         meter: String, correction: String?, spectralGrid: NativeSpectralGrid?,
          correctionReferenceSpectralGrid: NativeSpectralGrid?, correctionReferenceColorimetry: NativeCorrelationReferenceColorimetry?,
          verificationSlitFunctionID: String?, lowLightLimit: Double,
          observer: NativeObserver, onCancel: @escaping () -> Void,
@@ -147,7 +148,7 @@ final class NativeMonitorWorkflow {
         self.observer = observer
         self.read = read
         patch = NativeDisplayPatch(screen: screen, level: 1, measurementProtocol: measurementProtocol,
-                                   showsAlignmentTarget: true, onCancel: onCancel)
+                                   presentation: presentation, showsAlignmentTarget: true, onCancel: onCancel)
     }
 
     func run(name: String, target: MonitorCalibrationTarget?, profile: Bool, bypassCurves: Bool,

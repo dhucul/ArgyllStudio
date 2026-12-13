@@ -26,13 +26,6 @@ enum Page: String, CaseIterable, Identifiable {
     }
 }
 
-struct ProfileFile: Identifiable {
-    var id: String { url.path }
-    var url: URL
-    var date: Date
-    var size: Int
-}
-
 struct NativeCorrectionSetup: Codable {
     let display: String
     let preset: String
@@ -154,7 +147,9 @@ extension UserDefaults: StudioPreferences {}
 
 @MainActor
 final class StudioModel: ObservableObject {
-    @Published var page: Page = .calibration
+    @Published var page: Page = .calibration {
+        didSet { if oldValue != page { cancelComparisonLoad() } }
+    }
     @Published var settings = CalibrationSettings() {
         didSet {
             persist()
@@ -218,11 +213,22 @@ final class StudioModel: ObservableObject {
         var exportError: String?
     }
     @Published private(set) var pairedResult: PairedResult?
+    @Published private(set) var loadingComparison = false
+    private var comparisonLoad: Task<Void, Never>? {
+        didSet { loadingComparison = comparisonLoad != nil }
+    }
     var hasPendingComparison: Bool { pairedResult?.exportError != nil }
     var comparingMeters: Bool { nativeCorrelationCapture?.comparisonChart != nil }
     @Published var correlationColorimeter: DirectInstrument = .colorimeter { didSet { persist() } }
     @Published var binaryPath = "/opt/homebrew/bin" { didSet { persist() } }
-    @Published var outputPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/ArgyllStudio").path { didSet { persist() } }
+    @Published var outputPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/ArgyllStudio").path {
+        didSet {
+            guard ready, outputPath != oldValue else { return }
+            persist()
+            profiles = []
+            refreshProfiles(after: .milliseconds(250))
+        }
+    }
     @Published var discovery = Discovery(help: "")
     @Published var available: [ArgyllTool] = []
     @Published var detecting = false
@@ -371,7 +377,6 @@ final class StudioModel: ObservableObject {
     @Published var automaticGreyscale = false {
         didSet { if oldValue != automaticGreyscale { directSettingsChanged() } }
     }
-    @Published private(set) var greyscaleReadings: [GreyscaleReading] = []
     @Published private(set) var calibrationGreyscaleActive = false
     @Published var directPatchArea: DirectPatchProtocol.Area? {
         didSet {
@@ -407,13 +412,12 @@ final class StudioModel: ObservableObject {
         return meter.whiteReadoutNotice(belowRange: row.isBelowMeterLuminanceRange == true,
                                         chromaticityReliable: row.chromaticityReliable != false)
     }
-    @Published var latestReading: WhiteReading?
-
-    // History and the i1Profiler patch list stay in capture order, ending with black.
-    var whitePointReading: WhiteReading? {
-        guard let sequence = latestReading?.greyscaleSequenceID else { return latestReading }
-        return readings.last { $0.greyscaleSequenceID == sequence && $0.greyscalePercent == 100 } ?? latestReading
-    }
+    @Published private var readingHistory = WhiteReadingHistory()
+    var readings: [WhiteReading] { readingHistory.rows }
+    var latestReading: WhiteReading? { readingHistory.latest }
+    var whitePointReading: WhiteReading? { readingHistory.whitePoint }
+    var greyscaleReadings: [GreyscaleReading] { readingHistory.displayedGreyscale }
+    var greyscaleExport: WhiteReadingHistory.GreyscaleExport? { readingHistory.greyscaleExport }
 
     // A restored Direct USB patch can be shown while a report mode is selected.
     var presentingPatchResult: Bool {
@@ -467,13 +471,28 @@ final class StudioModel: ObservableObject {
         return message
     }
 
-    @Published var readings: [WhiteReading] = []
-    @Published var profiles: [ProfileFile] = []
-    @Published var selectedProfileURL: URL?
+    @Published private(set) var profiles: [ProfileFile] = []
+    @Published private(set) var refreshingProfiles = false
+    private var profileScan: Task<Void, Never>? {
+        didSet { refreshingProfiles = profileScan != nil }
+    }
+    private var profilePreview: Task<Void, Never>?
+    @Published private(set) var selectedProfileMeasuredDisplay: String?
+    @Published var selectedProfileURL: URL? {
+        didSet { refreshProfilePreview() }
+    }
     @Published var log = ""
-    @Published var running = false
+    @Published var running = false {
+        didSet { if running { cancelComparisonLoad() } }
+    }
     enum QuitState { case idle, pending, approved }
-    @Published var quitState: QuitState = .idle
+    let patchPresentation: NativePatchPresentation
+    @Published var quitState: QuitState = .idle {
+        didSet {
+            patchPresentation.setQuitPending(quitState != .idle)
+            if quitState != .idle { cancelComparisonLoad() }
+        }
+    }
     private var canBeginOperation: Bool { quitState == .idle && !running && !detecting }
     private var canBeginSession: Bool { canBeginOperation && !runner.isRunning && !patchRunner.isRunning }
     @Published var whiteSession = false
@@ -672,8 +691,10 @@ final class StudioModel: ObservableObject {
     }
 
     init(defaults: any StudioPreferences = UserDefaults.standard,
+         patchPresentation: NativePatchPresentation? = nil,
          i1Pro3Connections: @escaping () -> Set<UInt64>? = I1Pro3USB.connectionIDs,
          readPrintedStripMeterSerial: @escaping () async throws -> UInt32 = StudioModel.connectedStripMeterSerial) {
+        self.patchPresentation = patchPresentation ?? NativePatchPresentation()
         self.defaults = defaults
         self.i1Pro3Connections = i1Pro3Connections
         self.readPrintedStripMeterSerial = readPrintedStripMeterSerial
@@ -698,14 +719,12 @@ final class StudioModel: ObservableObject {
         if let data = defaults.data(forKey: "whiteReadings") {
             let decoder = JSONDecoder()
             if let saved = try? decoder.decode([WhiteReading].self, from: data) {
-                readings = saved
+                readingHistory = WhiteReadingHistory(restoring: saved)
             } else {
                 defaults.set(data, forKey: "whiteReadingsBeforeRecovery")
                 let records = try? decoder.decode([RecoverableReading].self, from: data)
-                readings = records?.compactMap(\.reading) ?? []
+                readingHistory = WhiteReadingHistory(restoring: records?.compactMap(\.reading) ?? [])
             }
-            GreyscaleReading.restoreHistory(&readings)
-            restoreLatestReading()
         }
         importedProfileURLs = (defaults.stringArray(forKey: "importedProfiles") ?? []).map { URL(fileURLWithPath: $0).standardizedFileURL }
         ready = true
@@ -715,6 +734,12 @@ final class StudioModel: ObservableObject {
         if !correctionPath.isEmpty { try? loadCorrection(URL(fileURLWithPath: correctionPath)) }
         refreshSelectedCorrectionPatch()
         refreshProfiles()
+    }
+
+    deinit {
+        profileScan?.cancel()
+        profilePreview?.cancel()
+        comparisonLoad?.cancel()
     }
 
     func persist() {
@@ -806,8 +831,7 @@ final class StudioModel: ObservableObject {
     // Only reset the presentation. The session archive, meter calibration, and
     // saved history remain valid when the next capture uses different settings.
     private func clearWhitePresentation() {
-        latestReading = nil
-        greyscaleReadings = []
+        readingHistory.clearPresentation()
         latestSlitComparison = nil
         slitComparisonResults = nil
         i1ProfilerDisplaySpot = nil
@@ -1059,17 +1083,33 @@ final class StudioModel: ObservableObject {
         openPairedComparison(url)
     }
 
+    private func cancelComparisonLoad() {
+        guard let comparisonLoad else { return }
+        comparisonLoad.cancel()
+        self.comparisonLoad = nil
+    }
+
     func openPairedComparison(_ url: URL) {
         guard canBeginOperation, !hasPendingComparison else { return }
-        do {
-            let report = try SpectroKitComparison.load(from: url)
-            comparisonReference = report.selectedReference
-            pairedResult = PairedResult(report: report, directory: url.deletingLastPathComponent())
-            page = .measure
-        } catch { self.error = error.localizedDescription }
+        comparisonLoad?.cancel()
+        comparisonLoad = readInBackground({
+            try SpectroKitComparison.load(from: url)
+        }) { model, result in
+            model.comparisonLoad = nil
+            guard model.canBeginOperation, !model.hasPendingComparison else { return }
+            switch result {
+            case .success(let report):
+                model.comparisonReference = report.selectedReference
+                model.pairedResult = PairedResult(report: report, directory: url.deletingLastPathComponent())
+                model.page = .measure
+            case .failure(let error):
+                model.error = error.localizedDescription
+            }
+        }
     }
 
     func clearPairedComparison(discardUnsaved: Bool = false) {
+        cancelComparisonLoad()
         guard canBeginOperation, let result = pairedResult, !hasPendingComparison || discardUnsaved else { return }
         if hasPendingComparison, result.directory == currentDirectory, logWriteError == nil {
             currentTitle = "Unsaved comparison discarded"
@@ -1099,6 +1139,7 @@ final class StudioModel: ObservableObject {
                 : try newSession(kind: "Direct USB correction", root: measurementChartsDirectory, name: screen.localizedName)
             try slit?.archive(in: directory)
             let capture = try NativeCorrelationCapture(screen: screen, measurementProtocol: presentation,
+                                                       presentation: patchPresentation,
                                                        directory: directory, colorimeterName: paired ? DirectInstrument.displayPlusHL.rawValue : correlationColorimeter.rawValue,
                                                        settings: draft, bypassCurves: !paired && bypassCorrectionCalibration,
                                                        reference: directMeter, referenceGrid: grid,
@@ -1404,7 +1445,7 @@ final class StudioModel: ObservableObject {
         // Argyll places its positioning window at screen-saver level.
         let level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
         correctionAlignmentPatch = NativeDisplayPatch(screen: screen, level: 1, measurementProtocol: .legacy,
-                                                      showsAlignmentTarget: true, windowLevel: level)
+                                                      presentation: patchPresentation, showsAlignmentTarget: true, windowLevel: level)
     }
 
     private func clearCorrectionAlignment() {
@@ -1994,7 +2035,7 @@ final class StudioModel: ObservableObject {
             guard let recorded = pending.session.recordedPatchProtocol else {
                 throw ArgumentError.invalid("The original patch settings are missing or unsupported.")
             }
-            directPatch = NativeDisplayPatch(screen: screen, level: 1, measurementProtocol: recorded,
+            directPatch = NativeDisplayPatch(screen: screen, level: 1, measurementProtocol: recorded, presentation: patchPresentation,
                                              showsAlignmentTarget: true, onCancel: cancel)
             appendLog("ICC verification using recorded patch settings · \(recorded.id)\n")
             currentTitle = "Center the i1Pro3 Plus on the white patch"
@@ -2023,7 +2064,7 @@ final class StudioModel: ObservableObject {
             let grid = options.spectralGrid
             let slit = options.slitFunction
             let workflow = try NativeMonitorWorkflow(screen: screen, measurementProtocol: options.measurementProtocol,
-                                                     meter: meter.rawValue,
+                                                     presentation: patchPresentation, meter: meter.rawValue,
                                                      correction: directCorrection?.url.lastPathComponent, spectralGrid: grid,
                                                      correctionReferenceSpectralGrid: directCorrection?.document.referenceSpectralGrid,
                                                      correctionReferenceColorimetry: directCorrection?.document.referenceColorimetry,
@@ -2045,7 +2086,7 @@ final class StudioModel: ObservableObject {
             }
             directPatch = NativeDisplayPatch(screen: screen, level: directSpotRGB.x,
                                              measurementProtocol: resolvedPatchProtocol(displayName: screen.localizedName),
-                                             showsAlignmentTarget: true, onCancel: cancel)
+                                             presentation: patchPresentation, showsAlignmentTarget: true, onCancel: cancel)
             directPatch?.update(rgb: directSpotRGB)
         }
         appendLog("Test patch on \(screen.localizedName).\n")
@@ -2843,7 +2884,8 @@ final class StudioModel: ObservableObject {
     func runProfile(_ url: URL, action: String) {
         guard canBeginOperation else { return }
         do {
-            let report = try nativeProfileReport(for: url)
+            // Always revalidate the current files before an action, independent of the UI preview.
+            let report = try Self.nativeProfileReport(for: url)
             if report != nil || useNativeCalibration {
                 if action == "install" { installNativeProfile(url, report: report); return }
                 let display: UInt32
@@ -2870,9 +2912,17 @@ final class StudioModel: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    var selectedProfileMeasuredDisplay: String? {
-        guard let selectedProfileURL else { return nil }
-        return (try? nativeProfileReport(for: selectedProfileURL))?.displayName
+    private func refreshProfilePreview() {
+        profilePreview?.cancel()
+        profilePreview = nil
+        selectedProfileMeasuredDisplay = nil
+        guard let url = selectedProfileURL else { return }
+        profilePreview = readInBackground({
+            try Self.nativeProfileReport(for: url)?.displayName
+        }) { model, result in
+            model.selectedProfileMeasuredDisplay = try? result.get()
+            model.profilePreview = nil
+        }
     }
 
     func showProfileInLibrary(_ url: URL) {
@@ -2880,10 +2930,11 @@ final class StudioModel: ObservableObject {
         page = .profiles
     }
 
-    private func nativeProfileReport(for url: URL) throws -> NativeMonitorReport? {
+    private nonisolated static func nativeProfileReport(for url: URL) throws -> NativeMonitorReport? {
         if url.lastPathComponent == "monitor-shadow-refined.icc" {
             let metadata = url.deletingLastPathComponent().appendingPathComponent("post-activation-shadow.json")
-            guard let verification = try? JSONDecoder().decode(NativeInstalledProfileReport.self, from: Data(contentsOf: metadata)),
+            guard let data = try? MeasurementFile.read(metadata, maximum: 16_777_216, label: "verification report"),
+                  let verification = try? JSONDecoder().decode(NativeInstalledProfileReport.self, from: data),
                   verification.keptCorrection, let measured = verification.measuredSession else {
                 throw ArgumentError.invalid("This refined ICC has no verified display identity. Repeat verification with the original monitor.icc.")
             }
@@ -2894,7 +2945,8 @@ final class StudioModel: ObservableObject {
         let reportURL = url.deletingLastPathComponent().appendingPathComponent("monitor-report.json")
         let report: NativeMonitorReport
         do {
-            report = try JSONDecoder().decode(NativeMonitorReport.self, from: Data(contentsOf: reportURL))
+            let data = try MeasurementFile.read(reportURL, maximum: 16_777_216, label: "monitor report")
+            report = try JSONDecoder().decode(NativeMonitorReport.self, from: data)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         } catch {
@@ -3213,10 +3265,7 @@ final class StudioModel: ObservableObject {
             last.cct = temperature
             last.source += "\n" + measurement
             sessionArchive.record(last)
-            if readings.last?.id == id {
-                readings[readings.count - 1] = last
-                latestReading = last
-            }
+            readingHistory.updateLatest(last)
             return true
         }
         return false
@@ -3252,35 +3301,21 @@ final class StudioModel: ObservableObject {
             .trimmingCharacters(in: .whitespaces)
     }
 
-    private func restoreLatestReading() {
-        latestReading = readings.last
-        guard let sequence = latestReading?.greyscaleSequenceID else {
-            greyscaleReadings = []
-            return
-        }
-        greyscaleReadings = readings.compactMap { row in
-            row.greyscaleSequenceID == sequence ? GreyscaleReading(stored: row) : nil
-        }
-    }
-
     func deleteWhiteReadings(_ ids: Set<UUID>) {
-        let remaining = readings.filter { !ids.contains($0.id) }
-        guard remaining.count != readings.count else { return }
+        var updated = readingHistory
+        updated.remove(ids)
+        guard updated.rows.count != readings.count else { return }
         do {
-            try persistReadingHistory(remaining)
+            try persistReadingHistory(updated.rows)
         } catch {
             self.error = "Could not delete the reading. " + error.localizedDescription
             return
         }
         let previousSummary = whitePointReading?.id
-        readings = remaining
-        if let latestReading, ids.contains(latestReading.id) {
-            restoreLatestReading()
-            i1ProfilerDisplaySpot = nil
-        } else if greyscaleReadings.contains(where: { ids.contains($0.id) }) {
-            greyscaleReadings.removeAll { ids.contains($0.id) }
+        if latestReading?.id != updated.latest?.id || greyscaleReadings.contains(where: { ids.contains($0.id) }) {
             i1ProfilerDisplaySpot = nil
         }
+        readingHistory = updated
         if previousSummary != whitePointReading?.id {
             commandReadoutNotice = nil
             latestSlitComparison = nil
@@ -3297,19 +3332,13 @@ final class StudioModel: ObservableObject {
     func saveReading(_ reading: WhiteReading, greyscalePercent: Int? = nil) throws {
         // An archive write can fail after the history commit. Keep the same ID in
         // both views so retrying the archive needs no second append.
-        if greyscalePercent == nil || greyscalePercent == 100 { greyscaleReadings = [] }
-        let sequence = greyscaleReadings.first?.reading.greyscaleSequenceID
-        let grey = greyscalePercent.map { GreyscaleReading(percent: $0, reading: reading, sequenceID: sequence) }
-        appendReading(grey?.reading ?? reading)
-        if let grey { greyscaleReadings.append(grey) }
+        appendReading(reading, greyscalePercent: greyscalePercent)
         try persistReadings()
     }
 
-    private func appendReading(_ reading: WhiteReading) {
-        sessionArchive.record(reading)
-        readings.append(reading)
-        if readings.count > 100 { readings.removeFirst(readings.count - 100) }
-        latestReading = reading
+    private func appendReading(_ reading: WhiteReading, greyscalePercent: Int? = nil) {
+        let row = readingHistory.append(reading, greyscalePercent: greyscalePercent)
+        sessionArchive.record(row)
     }
 
     private func persistReadings() throws {
@@ -3523,18 +3552,36 @@ final class StudioModel: ObservableObject {
         return directory
     }
 
-    func refreshProfiles() {
-        let enumerator = FileManager.default.enumerator(at: outputURL, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles])
-        let discovered = enumerator?.compactMap { $0 as? URL } ?? []
-        var unique: [String: ProfileFile] = [:]
-        for item in discovered + importedProfileURLs {
-            let url = item.standardizedFileURL
-            guard ["icc", "icm"].contains(url.pathExtension.lowercased()),
-                  let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]),
-                  values.isRegularFile == true else { continue }
-            unique[url.path] = ProfileFile(url: url, date: values.contentModificationDate ?? .distantPast, size: values.fileSize ?? 0)
+    // A newer request cancels both the worker and delivery, including errors from obsolete files.
+    func readInBackground<Value>(_ read: @escaping @Sendable () throws -> Value,
+                                         priority: TaskPriority = .userInitiated, after delay: Duration = .zero,
+                                         completion: @escaping @MainActor (StudioModel, Result<Value, Error>) -> Void) -> Task<Void, Never> {
+        Task { [weak self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            guard !Task.isCancelled else { return }
+            let worker = Task.detached(priority: priority, operation: read)
+            let result = await withTaskCancellationHandler {
+                await worker.result
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, let self else { return }
+            completion(self, result)
         }
-        profiles = unique.values.sorted { $0.date == $1.date ? $0.url.path < $1.url.path : $0.date > $1.date }
+    }
+
+    func refreshProfiles(after delay: Duration = .zero) {
+        let root = outputURL, imported = importedProfileURLs
+        profileScan?.cancel()
+        profileScan = readInBackground({
+            try ProfileFile.discover(in: root, imported: imported)
+        }, priority: .utility, after: delay) { model, result in
+            model.profileScan = nil
+            if case .success(let profiles) = result {
+                model.profiles = profiles
+                if model.selectedProfileURL != nil { model.refreshProfilePreview() }
+            }
+        }
     }
 
     func chooseFolder(for target: String) {
@@ -3718,28 +3765,18 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    var lastGreyscaleRows: [WhiteReading] {
-        // Only rows retained in history are eligible for export, even during a legacy spot session.
-        guard let id = readings.last(where: { $0.greyscaleSequenceID != nil })?.greyscaleSequenceID else { return [] }
-        return readings.filter { $0.greyscaleSequenceID == id }
-    }
-
-    // History can lose individual levels to deletion or its 100-reading limit.
-    // Never substitute a different sequence or silently export a fragment as a full run.
+    var lastGreyscaleRows: [WhiteReading] { greyscaleExport?.rows ?? [] }
     var greyscaleExportRows: [WhiteReading] {
-        let rows = lastGreyscaleRows
-        guard rows.count == DirectPatchPlan.levels.count,
-              rows.compactMap(\.greyscalePercent) == DirectPatchPlan.levels else { return [] }
-        return rows
+        guard let export = greyscaleExport, export.isComplete else { return [] }
+        return export.rows
     }
 
-    func exportGreyscale(partial: Bool = false) {
-        let rows = partial ? lastGreyscaleRows : greyscaleExportRows
-        guard !rows.isEmpty else { return }
+    func exportGreyscale() {
+        guard let export = greyscaleExport else { return }
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = partial ? "greyscale-partial.csv" : "greyscale.csv"
+        panel.nameFieldStringValue = export.filename
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try WhiteReading.csv(rows).write(to: url, atomically: true, encoding: .utf8) }
+        do { try WhiteReading.csv(export.rows).write(to: url, atomically: true, encoding: .utf8) }
         catch { self.error = error.localizedDescription }
     }
 
