@@ -156,6 +156,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public var d65DeltaUVPrime: Double?
     // An empty path records a session run without a correction option.
     public var correctionPath: String?
+    package var spectroKitEDR: String?
     // Only present for actual full-scale, neutral Direct USB measurements.
     // Older records cannot establish these conditions from their method labels.
     package var directWhite: DirectWhiteConditions?
@@ -171,6 +172,7 @@ public struct WhiteReading: Identifiable, Codable, Equatable {
     public var mcCamyCCT: Double? { uvPrime == nil ? nil : Chromaticity.mcCamyCCT(x: x, y: y) }
     public var observerDescription: String { observerName ?? observer ?? "Observer not recorded" }
     public var correctionDescription: String {
+        if let spectroKitEDR { return "SpectroKit EDR · " + spectroKitEDR }
         guard let correctionPath else { return "Correction not recorded" }
         guard !correctionPath.isEmpty else { return "No correction selected" }
         let status = method?.hasPrefix(DisplayMeasurementMode.direct.rawValue) == true ? "CCMX applied" : "Correction selected"

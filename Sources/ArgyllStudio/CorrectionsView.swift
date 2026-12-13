@@ -14,7 +14,9 @@ struct CorrectionsView: View {
             Button("Open Corrections folder") { model.openCorrectionsFolder() }.buttonStyle(SmallButton())
             if model.nativeCorrelationStage == nil { createButton }
         }
-        if model.nativeCorrelationStage != nil { nativeCaptureGuide }
+        if model.comparingMeters {
+            Button("Return to paired comparison") { model.page = .measure }.buttonStyle(SmallButton())
+        } else if model.nativeCorrelationStage != nil { nativeCaptureGuide }
         measurementCorrection
         if model.visibleSavedCorrectionURL != nil {
             Panel(title: "Last saved correction", icon: "checkmark.circle.fill") {

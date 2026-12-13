@@ -1,5 +1,6 @@
 module CMonitorUSB {
     header "MonitorUSB.h"
     header "MonitorHID.h"
+    header "SpectroKitSpot.h"
     export *
 }

@@ -20,6 +20,50 @@ With bypass on, Argyll Studio checks the display response with the meter, verifi
 
 Do not confuse lowercase `-v` (verbose text) with uppercase `-V` in `dispwin` (verify loaded calibration curves). Likewise `-R` in `spotread` means a reference spectrum file, not a monitor report.
 
+### SpectroKit spot readings
+
+In **White point → Direct USB**, select **Calibrite Display Plus HL** and enable **Use SpectroKit for spots and comparisons** before starting a session. Quit other meter apps and connect just one HL. Swing its diffuser away from the lens. Select the display, start the session and check the **SpectroKit EDR** name. Center the meter over the crosshair and choose **Take reading**. Use **Show patch** to repeat.
+
+**Studio Display XDR** uses `typeA.edr`. The selected display’s hardware IDs determine this choice. On macOS 27.2.1 (26B131), Pro Display Calibrator build 214.3.3 maps Apple vendor `0x0610` and product IDs `0xAE40–0xAE43` to project J427. Its Calibrite path calls `connectedDevicesWithDisplayType:` with `typeA`. The tested XDR reported `0xAE42`.
+
+SpectroKit labels custom corrections `CustomEDR`. Argyll Studio checks the active EDR descriptor for `typeA` when the session starts and before each measurement. If it cannot confirm the correction, it stops without saving a reading. On the tested Mac, all four loaded spectra matched the 381 samples per spectrum in SpectroKit’s `Resources/custom/typeA.edr`. Older RG Phosphor readings keep their original labels. Other display families continue to use the framework default, which may not match their backlight.
+
+SpectroKit reports luminance and CIE 1931 2° x/y. The app calculates XYZ and records the EDR in history, CSV and `spectra.json`. Each reading checks the meter serial and EDR against the start of the session. The selected CCMX, alternate observer, greyscale sequence and curve bypass are inactive for these spots. Their settings are preserved. Calibration, profiling, CCMX capture and i1Pro 3 Plus measurements keep their native readers.
+
+SpectroKit is a private macOS framework. Availability and results can change with system updates. If it is unavailable or a reading fails, turn off the option and start a native session.
+
+### Paired meter comparison
+
+In **White point → Direct USB**, select **Calibrite Display Plus HL**, enable **Use SpectroKit for spots and comparisons**, and select **Studio Display XDR**. Finish any active spot session first. Under **Paired comparison**, choose **Quick** or **Full**.
+
+- **Quick** measures 12 patches in order. White, 75%, 50%, 25% and 10% grey, red, green, blue, cyan, magenta, yellow, then white again.
+- **Full** uses the 43-patch correlation chart, including repeated whites, several intensities of the primaries and secondaries, mixed colours and repeated 4–10% greys.
+
+Use **i1Pro reference** to choose the initial calculation. **Direct USB** uses the measured XYZ. **i1Profiler model** uses the same spectral calculation as **Show i1Profiler comparison** for spots. Argyll Studio calculates both from one i1Pro pass. Switch between them in the results to update the white point, group analysis and patch details. The HL readings and `typeA.edr` stay fixed. The modeled values are calculated locally from the measured spectra and do not require i1Profiler.
+
+1. Set patch area and settling time. Automatic uses 25% area and five seconds per patch on Studio Display XDR. Choose **Start paired comparison**. Keep the brightness, room lighting and display preset fixed throughout.
+2. Connect the i1Pro 3 Plus. Fit its standard aperture, remove the diffuser, seat it on its matching white tile and open the slider. Click **Calibrate on tile**. Center its aperture on the crosshair and choose **Measure i1Pro 3 Plus chart**.
+3. When the chart closes, remove the spectrometer and connect the Display Plus HL. Choose **Show Display Plus HL placement patch**. Swing the diffuser away and center the sensor flush against the same mark. Click **Measure Display Plus HL chart**. The app verifies `typeA.edr` and the HL serial throughout this pass.
+4. Keep Argyll Studio in the foreground during each pass. Press Esc during measurement or **Stop capture** to cancel. If SpectroKit returns invalid luminance or chromaticity, the app retries that patch up to twice without advancing the chart. A device error, changed meter, wrong correction or changed display setup stops the pass. If the HL pass fails and the display setup is still valid, retry the HL chart without repeating the reference pass.
+
+Both passes use the same RGB sequence, patch geometry, delay, current display calibration and CIE 1931 2° observer. The reference uses standard 10 nm Direct USB readings and standard exposure without slit correction. The comparison does not create or apply a CCMX, bypass curves, or install a profile.
+
+**Reading the report.** ΔY is HL luminance minus the selected reference, in cd/m². ΔY % divides that gap by the selected reference Y and multiplies by 100. A positive bias means the HL reads brighter on average. Bias can hide opposite errors, so the table also averages the absolute gaps in percent and cd/m². A small absolute gap can look large as a percentage near black. Δu′v′ measures chromaticity distance independently of brightness.
+
+**Meter agreement.** Both references use identical patches for each metric. Luminance includes every in-range patch with a usable Y comparison for both references. Chromaticity separately includes patches with usable Δu′v′ for both references. The panel shows how many patches were excluded for each metric. The other rows split the selected reference into white, greys above 10%, greys up to 10% and colours. Grey groups use RGB drive level. Counts show usable Y and chromaticity pairs separately. Each occurrence of a repeated patch counts once. The closest-reference summary uses the same mean absolute percentage and mean Δu′v′ shown in the top two rows. The group averages and largest gaps follow the same inclusion rules. A smaller gap indicates closer agreement with the HL. Establishing absolute accuracy requires an independent reference.
+
+Direct USB readings outside 0.2–5,000 cd/m² retain raw XYZ and are excluded from both calculations. The model uses the measured luminance to check that range. If a saturated colour has a slightly negative X or Z after spectral integration, its positive Y can still count toward luminance. The affected calculation leaves x, y and Δu′v′ blank. Patch details keep any available individual differences, including values omitted from the shared scores.
+
+**White repeatability.** Each meter’s white readings must stay within 3% luminance and 0.0008 Δu′v′ of its own mean. If either pass is unstable or lacks usable white readings, the app hides the mean white comparison and identifies the affected meter. Individual readings remain in the table. White rows in the CSV include warnings in **Status**. The JSON records `referenceWhite` and `hlWhite` for each calculation as `stable`, `unstable` or `unavailable`.
+
+**Saved files.** Under the working folder, **Meter Comparisons** contains one folder per session. The first pass saves `reference.json`. A completed pair adds `comparison.csv` with RGB, both XYZ and x/y results, differences and range flags, and `comparison.json` with the original measurements, reference spectra, serial numbers and display setup. The CSV keeps the original Direct USB columns and appends the i1Profiler model values, differences, group, initial reference and **Included in Y** and **Included in colour** flags. The JSON includes both summaries and the shared-patch comparison. Use **Reveal comparison CSV** or **Open session folder** in the result panel.
+
+**Clear and reopen.** **Clear chart** removes the displayed comparison while keeping its files. Under **White point → Measurement method**, choose **Open paired comparison…** and select a saved `comparison.json` to recalculate both references, including for older sessions. Keep this file if you want to revisit the chart. It contains both meters’ data and the spectra. **Export both references…** creates a separate folder for updated results.
+
+If `reference.json` cannot be saved, the app keeps the i1Pro spectra in memory and pauses before the meter swap. Choose **Retry saving reference** or **Save in another folder…**. A new folder receives the reference, session log and subsequent comparison files. Keep the display settings unchanged. After saving, continue with the HL. Discarding the unsaved reference ends the capture.
+
+If the final JSON or CSV export fails, the result panel keeps the full report in memory. Choose **Retry export** to save both files in the session folder or **Save in another folder…** to create a new folder containing the CSV and JSON. Save the pending report before starting another comparison, or choose **Clear chart** and confirm **Discard**. Discarding leaves any files already written on disk.
+
 ## Shared monitor and instrument controls
 
 | Control | Generated argument | Where it applies |

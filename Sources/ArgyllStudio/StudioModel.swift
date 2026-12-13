@@ -206,6 +206,20 @@ final class StudioModel: ObservableObject {
     @Published private(set) var correlationWhiteCheck: NativeCorrelationChart.WhiteCheck?
     @Published private(set) var correlationSpotWhite: NativeCorrelationChart.WhiteComparison?
     @Published private(set) var nativeCorrelationStage: NativeCorrelationStage?
+    @Published var comparisonChart: SpectroKitComparison.Chart = .quick
+    @Published var comparisonReference: SpectroKitComparison.ReferenceMode = .directUSB
+    private(set) var pairedReference: (pass: SpectroKitComparison.Reference, directory: URL)?
+    @Published private(set) var referenceSaveError: String?
+    @Published var confirmingReferenceDiscard = false
+    struct PairedResult {
+        let report: SpectroKitComparison
+        let directory: URL
+        var csv: URL?
+        var exportError: String?
+    }
+    @Published private(set) var pairedResult: PairedResult?
+    var hasPendingComparison: Bool { pairedResult?.exportError != nil }
+    var comparingMeters: Bool { nativeCorrelationCapture?.comparisonChart != nil }
     @Published var correlationColorimeter: DirectInstrument = .colorimeter { didSet { persist() } }
     @Published var binaryPath = "/opt/homebrew/bin" { didSet { persist() } }
     @Published var outputPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/ArgyllStudio").path { didSet { persist() } }
@@ -284,8 +298,32 @@ final class StudioModel: ObservableObject {
         }
     }
     @Published var directInstrument: DirectInstrument = .spectrometer {
-        didSet { if oldValue != directInstrument { directSettingsChanged() } }
+        didSet {
+            guard oldValue != directInstrument else { return }
+            useSpectroKit = false
+            directSettingsChanged()
+        }
     }
+    @Published var useSpectroKit = false {
+        didSet { if oldValue != useSpectroKit { directSettingsChanged() } }
+    }
+    @Published private(set) var spectroKitMeter: SpectroKitSpot.Meter?
+    var spectroKitSpot: Bool {
+        directInstrument == .displayPlusHL && useSpectroKit && !nativeWorkflowActive
+    }
+    func spectroKitCorrection(for screen: NSScreen) throws -> SpectroKitSpot.Correction {
+        let correction = SpectroKitSpot.Correction(display: NativeDisplayPatch.id(of: screen))
+        if screen.localizedName == "Studio Display XDR", correction != .studioDisplayXDR {
+            throw ArgumentError.invalid("The Studio Display XDR product ID is unrecognized. SpectroKit cannot confirm the correct EDR.")
+        }
+        return correction
+    }
+
+    var spectroKitUsesXDR: Bool {
+        guard let screen = try? selectedNativeDisplay() else { return false }
+        return (try? spectroKitCorrection(for: screen)) == .studioDisplayXDR
+    }
+
     @Published var directDisplayID: UInt32 = 0 {
         didSet { if oldValue != directDisplayID { directSettingsChanged() } }
     }
@@ -350,7 +388,7 @@ final class StudioModel: ObservableObject {
         }
     }
     @Published var directPatchLevel = 100.0 {
-        didSet { if !automaticGreyscale && oldValue != directPatchLevel { directSettingsChanged() } }
+        didSet { if (!automaticGreyscale || spectroKitSpot) && oldValue != directPatchLevel { directSettingsChanged() } }
     }
     @Published var slitComparisonPatch: SlitComparisonPatch = .neutral {
         didSet { if !automaticGreyscale && directInstrument == .spectrometer && emissiveSlitProfile != nil && oldValue != slitComparisonPatch { directSettingsChanged() } }
@@ -397,6 +435,7 @@ final class StudioModel: ObservableObject {
         if setup.grid != old.grid { differences.append("spectral grid") }
         if setup.exposure != old.exposure { differences.append("exposure mode") }
         if setup.slit != old.slit { differences.append("slit profile") }
+        if current.spectroKitEDR != previous.spectroKitEDR { differences.append("SpectroKit correction") }
         if setup.correction != old.correction { differences.append("CCMX") }
         if setup.patchProtocol != old.patchProtocol {
             if let before = previous.recordedPatch, let after = current.recordedPatch {
@@ -494,7 +533,14 @@ final class StudioModel: ObservableObject {
     private var probeID = UUID()
     private var sessionArchive = SessionReadingArchive()
     private var pendingArchives: [URL: SessionReadingArchive] = [:]
-    var pendingArchiveURLs: Set<URL> { Set(pendingArchives.keys) }
+    var unsavedMeasurementURLs: Set<URL> {
+        var urls = Set(pendingArchives.keys)
+        if referenceSaveError != nil, let pairedReference {
+            urls.insert(pairedReference.directory.appendingPathComponent("reference.json", isDirectory: false))
+        }
+        if hasPendingComparison, let result = pairedResult { urls.insert(result.directory) }
+        return urls
+    }
     var hasPendingReadingArchives: Bool { !pendingArchives.isEmpty }
 
     func retryReadingArchives() {
@@ -518,7 +564,7 @@ final class StudioModel: ObservableObject {
     var hasActiveWork: Bool { running || runner.isRunning || patchRunner.isRunning || probe.isRunning }
 
     func stopForQuit(since previousFailure: UUID?) async -> String? {
-        if running { stop() }
+        if running { stop(discardUnsavedReference: true) }
         else { runner.cancel(); patchRunner.cancel() }
         probe.cancel()
         // Keep the main queue available for terminal completions and escalation,
@@ -584,6 +630,7 @@ final class StudioModel: ObservableObject {
         let calibrationCurvesBypassed: Bool
         let meter: String
         let meterSerial: String?
+        let spectroKitEDR: String?
         let measurement: NativeMeterReading
         let uncorrectedMeasurement: NativeMeterReading?
         let correctionPath: String?
@@ -730,7 +777,7 @@ final class StudioModel: ObservableObject {
         !running || (directMeasurementKind == .display && !nativeWorkflowActive && (directStage == .ready || directStage == .reviewing))
     }
     var directPatchPlan: DirectPatchPlan {
-        if calibrationGreyscaleActive || automaticGreyscale { return .greyscale }
+        if calibrationGreyscaleActive || (automaticGreyscale && !spectroKitSpot) { return .greyscale }
         let patch: SlitComparisonPatch = directInstrument == .spectrometer && emissiveSlitProfile != nil
             && nativeOptions == nil && !checkingInstalledProfile ? slitComparisonPatch : .neutral
         return .single(level: directPatchLevel, colour: patch)
@@ -750,7 +797,7 @@ final class StudioModel: ObservableObject {
         let presentation = resolvedPatchProtocol(displayName: try? selectedNativeDisplay().localizedName)
         let spectral = directInstrument == .spectrometer
         return DirectPatchSettings(plan: directPatchPlan,
-                                   bypass: !calibrationGreyscaleActive && bypassDirectCalibration,
+                                   bypass: !calibrationGreyscaleActive && !spectroKitSpot && bypassDirectCalibration,
                                    grid: spectral ? emissiveSpectralGrid : nil,
                                    exposure: spectral ? nativeDisplayExposure : nil,
                                    presentation: presentation)
@@ -887,38 +934,203 @@ final class StudioModel: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    private func startNativeCorrelationCapture() {
+    func startSpectroKitComparison() {
+        guard canBeginSession, measurementMode == .direct, spectroKitSpot else { return }
+        guard !hasPendingComparison else {
+            error = "Save or discard the previous comparison before starting a new one."
+            return
+        }
+        startNativeCorrelationCapture(comparison: comparisonChart)
+    }
+
+    func completePairedReference(_ pass: SpectroKitComparison.Reference, in directory: URL) {
+        pairedReference = (pass, directory)
+        patchProgress = nil
+        savePairedReference()
+    }
+
+    private func savePairedReference(alternateFolder: URL? = nil) {
+        guard let reference = pairedReference else { return }
         do {
-            let modeled = correctionSettings.referenceColorimetry == .i1ProfilerModel
-            let observer = modeled ? .standard : try selectedNativeObserver()
-            let grid = modeled ? NativeSpectralGrid.standard : emissiveSpectralGrid
-            let slit = modeled ? nil : emissiveSlitProfile
+            let destination = try alternateFolder.map {
+                try newSession(kind: "Paired comparison", root: $0, name: "Meter Comparison")
+            } ?? reference.directory
+            try JSONEncoder().encode(reference.pass).write(
+                to: destination.appendingPathComponent("reference.json", isDirectory: false), options: .atomic)
+            if destination != reference.directory {
+                pairedReference = (reference.pass, destination)
+                currentDirectory = destination
+                try? logHandle?.close()
+                openSessionLog(destination.appendingPathComponent("comparison.log"))
+                do { try logHandle?.write(contentsOf: Data(log.utf8)) }
+                catch { logWriteError = error }
+            }
+            referenceSaveError = nil
+            appendLog("Saved reference.json.\n")
+            currentTitle = "Reference saved. Remove the i1Pro 3 Plus and connect the Display Plus HL."
+            nativeCorrelationStage = .betweenMeters
+        } catch {
+            if alternateFolder == nil, !FileManager.default.fileExists(atPath: reference.directory.path) {
+                referenceSaveError = "The session folder is unavailable. Restore it or choose another folder."
+            } else {
+                referenceSaveError = error.localizedDescription
+            }
+            appendLog("Reference save failed. \(error.localizedDescription)\n")
+            currentTitle = "Save the i1Pro 3 Plus readings before switching meters"
+            nativeCorrelationStage = .referenceSaveFailed
+        }
+    }
+
+    func retryPairedReferenceSave(in alternateFolder: URL? = nil) {
+        guard nativeCorrelationStage == .referenceSaveFailed, quitState == .idle else { return }
+        savePairedReference(alternateFolder: alternateFolder)
+    }
+
+    func completePairedComparison(_ report: SpectroKitComparison, in directory: URL) {
+        pairedResult = PairedResult(report: report, directory: directory)
+        page = .measure
+        savePairedComparison()
+        if let failure = pairedResult?.exportError {
+            appendLog("Comparison export failed. \(failure)\n")
+        } else {
+            appendLog("Saved comparison.csv and comparison.json.\n")
+        }
+    }
+
+    private func savePairedComparison(alternateFolder: URL? = nil) {
+        guard var result = pairedResult, result.csv == nil else { return }
+        do {
+            // Use a fresh subfolder so a recovery export cannot replace another session.
+            let destination = try alternateFolder.map {
+                try newSession(kind: "Paired comparison", root: $0, name: "Meter Comparison")
+            } ?? result.directory
+            result.csv = try result.report.save(in: destination)
+            result.exportError = nil
+            notice = "Saved \(result.report.direct.rows.count) paired readings · typeA.edr"
+        } catch {
+            result.exportError = error.localizedDescription
+            notice = "Comparison complete · Export pending"
+        }
+        pairedResult = result
+    }
+
+    func retryPairedExport(in alternateFolder: URL? = nil) {
+        guard canBeginOperation, hasPendingComparison else { return }
+        savePairedComparison(alternateFolder: alternateFolder)
+        if let result = pairedResult, let csv = result.csv, result.directory == currentDirectory {
+            appendLog("Exported comparison.csv and comparison.json to \(csv.deletingLastPathComponent().path)\n")
+            if logWriteError == nil {
+                status = "Complete"
+                currentTitle = notice ?? "Comparison saved"
+            }
+        }
+    }
+
+    func choosePairedExportFolder() {
+        let savingReference = nativeCorrelationStage == .referenceSaveFailed
+        guard savingReference || (canBeginOperation && pairedResult != nil) else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.message = savingReference
+            ? "Choose where to save the reference and the rest of this comparison."
+            : "Choose where to create a folder for the comparison CSV and JSON."
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        if savingReference {
+            retryPairedReferenceSave(in: folder)
+        } else if hasPendingComparison {
+            retryPairedExport(in: folder)
+        } else if let result = pairedResult {
+            do {
+                let destination = try newSession(kind: "Paired comparison", root: folder, name: "Meter Comparison")
+                reveal(try result.report.save(in: destination))
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func choosePairedComparison() {
+        guard canBeginOperation, !hasPendingComparison else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.directoryURL = outputURL.appendingPathComponent("Meter Comparisons")
+        panel.message = "Open comparison.json from a saved paired session to recalculate both references."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        openPairedComparison(url)
+    }
+
+    func openPairedComparison(_ url: URL) {
+        guard canBeginOperation, !hasPendingComparison else { return }
+        do {
+            let report = try SpectroKitComparison.load(from: url)
+            comparisonReference = report.selectedReference
+            pairedResult = PairedResult(report: report, directory: url.deletingLastPathComponent())
+            page = .measure
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func clearPairedComparison(discardUnsaved: Bool = false) {
+        guard canBeginOperation, let result = pairedResult, !hasPendingComparison || discardUnsaved else { return }
+        if hasPendingComparison, result.directory == currentDirectory, logWriteError == nil {
+            currentTitle = "Unsaved comparison discarded"
+            status = "Stopped"
+            notice = nil
+        }
+        pairedResult = nil
+    }
+
+    private func startNativeCorrelationCapture(comparison: SpectroKitComparison.Chart? = nil) {
+        do {
+            let paired = comparison != nil
             let screen = try selectedNativeDisplay()
+            if paired, try spectroKitCorrection(for: screen) != .studioDisplayXDR {
+                throw ArgumentError.invalid("Select Studio Display XDR for the typeA.edr comparison.")
+            }
+            let draft = paired ? CorrectionSettings() : correctionSettings
+            let modeled = draft.referenceColorimetry == .i1ProfilerModel
+            let standard = modeled || paired
+            let observer = standard ? .standard : try selectedNativeObserver()
+            let grid = standard ? NativeSpectralGrid.standard : emissiveSpectralGrid
+            let slit = standard ? nil : emissiveSlitProfile
             let presentation = resolvedPatchProtocol(displayName: screen.localizedName)
-            try presentation.validateSpectrometerChart(minimumReadings: NativeCorrelationChart.patches.count)
-            let directory = try newSession(kind: "Direct USB correction", root: measurementChartsDirectory, name: screen.localizedName)
+            try presentation.validateSpectrometerChart(minimumReadings: (comparison?.patches ?? NativeCorrelationChart.patches).count)
+            let directory = paired
+                ? try newSession(kind: "Paired comparison", root: outputURL.appendingPathComponent("Meter Comparisons"), name: screen.localizedName)
+                : try newSession(kind: "Direct USB correction", root: measurementChartsDirectory, name: screen.localizedName)
             try slit?.archive(in: directory)
             let capture = try NativeCorrelationCapture(screen: screen, measurementProtocol: presentation,
-                                                       directory: directory, colorimeterName: correlationColorimeter.rawValue,
-                                                       settings: correctionSettings, bypassCurves: bypassCorrectionCalibration,
+                                                       directory: directory, colorimeterName: paired ? DirectInstrument.displayPlusHL.rawValue : correlationColorimeter.rawValue,
+                                                       settings: draft, bypassCurves: !paired && bypassCorrectionCalibration,
                                                        reference: directMeter, referenceGrid: grid,
                                                        slitFunction: slit?.function, observer: observer,
-                                                       colorimeter: directColorimeter, onCancel: { [weak self] in self?.stop() })
-            resetCorrectionProgress()
-            pendingCorrectionObserver = nil
-            correlationResult = nil; correlationReportURL = nil; correlationWhiteCheck = nil; correlationSpotWhite = nil
-            correlationChartsURL = directory
+                                                       colorimeter: directColorimeter, comparisonChart: comparison,
+                                                       onCancel: { [weak self] in self?.stop() })
+            if paired {
+                clearWhitePresentation()
+                pairedResult = nil
+            } else {
+                resetCorrectionProgress()
+                pendingCorrectionObserver = nil
+                correlationResult = nil; correlationReportURL = nil; correlationWhiteCheck = nil; correlationSpotWhite = nil
+                correlationChartsURL = directory
+            }
             nativeCorrelationCapture = capture
             running = true; cancelled = false; sessionFailure = nil
             currentDirectory = directory; currentTitle = "Connect the i1Pro3 Plus and place it on its calibration tile"
             status = "Running"; error = nil; notice = nil; log = ""; patchProgress = nil
             stageIndex = 0; stageCount = 0
-            let logURL = directory.appendingPathComponent("correlation.log")
+            let logURL = directory.appendingPathComponent(paired ? "comparison.log" : "correlation.log")
             openSessionLog(logURL)
-            appendLog("CCMX patch settings for both meters and the white check · \(presentation.id)\n")
-            appendLog(bypassCorrectionCalibration ? "CCMX capture requested linear display curves for all three passes.\n"
-                                                  : "CCMX capture uses the current display calibration.\n")
-            if modeled { appendLog("CCMX reference: i1Profiler model · Standard 10 nm · CIE 1931 2°\n") }
+            if let comparison {
+                appendLog("Paired comparison · \(comparison.title) · \(presentation.id) · current calibration\n")
+                appendLog("Initial i1Pro reference · \(comparisonReference.rawValue) · both calculations exported\n")
+                appendLog("CIE 1931 2° · i1Pro 3 Plus at 10 nm · Display Plus HL via SpectroKit typeA.edr\n")
+            } else {
+                appendLog("CCMX patch settings for both meters and the white check · \(presentation.id)\n")
+                appendLog(bypassCorrectionCalibration ? "CCMX capture requested linear display curves for all three passes.\n"
+                                                      : "CCMX capture uses the current display calibration.\n")
+                if modeled { appendLog("CCMX reference: i1Profiler model · Standard 10 nm · CIE 1931 2°\n") }
+            }
             awakeToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled],
                                                                reason: "Capture paired monitor charts")
             nativeCorrelationStage = .tile
@@ -954,7 +1166,13 @@ final class StudioModel: ObservableObject {
         guard nativeCorrelationStage == .referenceReady, let capture = nativeCorrelationCapture else { return }
         nativeCorrelationStage = .readingReference
         runNativeCorrelationCapture {
-            try await capture.measureReference { self.updateNativeCorrelationProgress("Reference", completed: $0, total: $1) }
+            let pass = try await capture.measureReference {
+                self.updateNativeCorrelationProgress("Reference", completed: $0, total: $1)
+            }
+            if let pass {
+                self.completePairedReference(pass, in: capture.directory)
+                return
+            }
             self.appendLog("Saved reference.ti3.\n")
             self.patchProgress = nil
             self.currentTitle = "Reference chart saved. Return the i1Pro3 Plus to its tile for the white check."
@@ -991,8 +1209,18 @@ final class StudioModel: ObservableObject {
         nativeCorrelationStage = .readingColorimeter
         error = nil
         runNativeCorrelationCapture {
+            let reference = self.pairedReference
+            let comparison: SpectroKitComparison?
             do {
-                try await capture.measureColorimeter { self.updateNativeCorrelationProgress("Colorimeter", completed: $0, total: $1) }
+                if capture.comparisonChart != nil {
+                    guard let reference else { throw ArgumentError.invalid("Measure the reference chart first.") }
+                    comparison = try await capture.measureSpectroKit(reference: reference.pass, selectedReference: self.comparisonReference) {
+                        self.updateNativeCorrelationProgress("Display Plus HL", completed: $0, total: $1)
+                    }
+                } else {
+                    comparison = nil
+                    try await capture.measureColorimeter { self.updateNativeCorrelationProgress("Colorimeter", completed: $0, total: $1) }
+                }
             } catch let failure as NativeDisplayRestoreError {
                 throw failure
             } catch {
@@ -1003,6 +1231,12 @@ final class StudioModel: ObservableObject {
                 self.patchProgress = nil
                 self.currentTitle = "Check the colorimeter and retry its chart"
                 self.nativeCorrelationStage = .colorimeterReady
+                return
+            }
+            if let comparison, let reference {
+                try Task.checkCancellation()
+                self.completePairedComparison(comparison, in: reference.directory)
+                await self.finishNativeCorrelationCapture()
                 return
             }
             self.appendLog("Saved colorimeter.ti3.\n")
@@ -1045,6 +1279,9 @@ final class StudioModel: ObservableObject {
 
     private func finishNativeCorrelationCapture(error message: String? = nil) async {
         await nativeCorrelationCapture?.close()
+        pairedReference = nil
+        referenceSaveError = nil
+        confirmingReferenceDiscard = false
         nativeCorrelationCapture = nil
         nativeCorrelationStage = nil
         patchProgress = nil
@@ -1053,6 +1290,9 @@ final class StudioModel: ObservableObject {
             appendLog("Native correlation stopped. \(message)\n")
         }
         finish(success: message == nil && !cancelled)
+        if status == "Complete", hasPendingComparison, pairedResult?.directory == currentDirectory {
+            status = "Complete with warnings"
+        }
     }
 
     private func startNativeCorrelation() {
@@ -1458,7 +1698,7 @@ final class StudioModel: ObservableObject {
     func startWhiteMeasurement() {
         guard canBeginSession else { return }
         if measurementMode == .direct {
-            startDirectMeasurement()
+            startDirectMeasurement(spectroKit: spectroKitSpot)
             return
         }
         if measurementMode != .spot {
@@ -1540,10 +1780,10 @@ final class StudioModel: ObservableObject {
     }
 
     private func startDirectMeasurement(options: NativeMonitorOptions? = nil, kind: DirectMeasurementKind = .display,
-                                        calibrationGreyscale: Bool = false) {
+                                        calibrationGreyscale: Bool = false, spectroKit: Bool = false) {
         do {
-            let observer = try options?.observer ?? selectedNativeObserver()
-            let correctionURL = kind == .display ? nativeCorrectionURL : nil
+            let observer = try spectroKit ? NativeObserver.standard : options?.observer ?? selectedNativeObserver()
+            let correctionURL = kind == .display && !spectroKit ? nativeCorrectionURL : nil
             let correction = try correctionURL.map { url in
                 let document: CorrectionDocument
                 do { document = try CorrectionDocument(url: url) }
@@ -1641,6 +1881,21 @@ final class StudioModel: ObservableObject {
                     }
                     self.currentTitle = "Place the spectrometer on its calibration tile"
                     self.directStage = .tile
+                } else if spectroKit {
+                    let screen = try self.selectedNativeDisplay()
+                    let display = NativeDisplayPatch.id(of: screen)
+                    let correction = try self.spectroKitCorrection(for: screen)
+                    let meter = try await SpectroKitSpot.connect(correction: correction)
+                    try Task.checkCancellation()
+                    let current = try self.selectedNativeDisplay()
+                    guard display == NativeDisplayPatch.id(of: current),
+                          try self.spectroKitCorrection(for: current) == correction else {
+                        throw ArgumentError.invalid("The selected display changed. Restart the SpectroKit session.")
+                    }
+                    self.spectroKitMeter = meter
+                    self.directColorimeterSerial = meter.serial
+                    self.appendLog("SpectroKit · Display Plus HL · CIE 1931 2° · EDR " + meter.edr + "\n")
+                    try self.showDirectPatch()
                 } else {
                     let firmware = try await self.directColorimeter.connect()
                     self.directColorimeterSerial = await self.directColorimeter.serialNumber
@@ -1843,7 +2098,8 @@ final class StudioModel: ObservableObject {
     func takeDirectReading() {
         guard directStage == .ready, nativeOptions == nil, !checkingInstalledProfile,
               let patch = directPatch, let directory = currentDirectory else { return }
-        if let warning = correctionPatchWarning { appendLog(warning + "\n") }
+        let spectroKit = spectroKitMeter
+        if spectroKit == nil, let warning = correctionPatchWarning { appendLog(warning + "\n") }
         let captureSettings = directPatchSettings
         let presentation = captureSettings.presentation
         // Use the same snapshot for bypass probes, every patch and the archived results.
@@ -1884,6 +2140,10 @@ final class StudioModel: ObservableObject {
                                           calibrationCurvesBypassed: bypass)
                 record.date = date
                 record.method = captureSettings.method
+                if let spectroKit {
+                    record.method? += " · SpectroKit"
+                    record.spectroKitEDR = spectroKit.edr
+                }
                 record.patchProtocolID = presentation.id
                 if let comparison {
                     record.method? += " · " + comparison.primaryLabel
@@ -1899,7 +2159,7 @@ final class StudioModel: ObservableObject {
                 }
                 let data = DirectReading(date: date, patchPercent: step.percent, calibrationCurvesBypassed: bypass,
                                          meter: self.directInstrument.rawValue,
-                                         meterSerial: serial,
+                                         meterSerial: serial, spectroKitEDR: spectroKit?.edr,
                                          measurement: reading, uncorrectedMeasurement: raw, correctionPath: self.directCorrection?.url.path,
                                          slitComparison: comparison, patchRGB: [rgb.x, rgb.y, rgb.z],
                                          displayName: screen.localizedName, displayPresetID: setup.preset,
@@ -1951,6 +2211,10 @@ final class StudioModel: ObservableObject {
                         if let slit {
                             let pair = try await self.directMeter.measureSlitComparison(using: slit, observer: self.directObserver, exposure: exposure)
                             return (pair.corrected, nil, pair)
+                        }
+                        if let spectroKit {
+                            let correction = try self.spectroKitCorrection(for: screen)
+                            return (try await SpectroKitSpot.measure(spectroKit, correction: correction), nil, nil)
                         }
                         let (reading, raw) = try await self.readDirectMeter(grid: grid, exposure: exposure, bypass: curves)
                         return (reading, raw, nil)
@@ -2364,6 +2628,7 @@ final class StudioModel: ObservableObject {
         await directMeter.close()
         await directColorimeter.close()
         directColorimeterSerial = nil
+        spectroKitMeter = nil
         directCorrection = nil
         directCorrectionSetup = nil
         initialSpotSetup = nil
@@ -3118,7 +3383,11 @@ final class StudioModel: ObservableObject {
         refreshProfiles()
     }
 
-    func stop() {
+    func stop(discardUnsavedReference: Bool = false) {
+        if nativeCorrelationStage == .referenceSaveFailed && !discardUnsavedReference {
+            confirmingReferenceDiscard = true
+            return
+        }
         cancelled = true; queue = []
         clearCorrectionAlignment()
         if let stage = nativeCorrelationStage {

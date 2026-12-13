@@ -6,6 +6,239 @@ import Foundation
 @testable import ArgyllStudio
 
 final class StudioModelTests: XCTestCase {
+    private func pairedReferenceFixture() throws -> SpectroKitComparison.Reference {
+        let values = SpectroKitComparison.Chart.full.patches.indices.map { i in
+            NativeMeterReading(x: 100, y: 100, z: 100, spectrum: Array(repeating: Double(i + 1), count: 36),
+                               spectralGrid: .standard, minimumChromaticityLuminance: 0.2)
+        }
+        return try .init(chart: .full, readings: values, displayUUID: "XDR", preset: "preset",
+                         profileSHA256: "profile", presentation: .automatic(displayName: "Studio Display XDR"), serial: 1234)
+    }
+
+    @MainActor
+    func testReferenceSaveRecoveryKeepsAllSpectraAndResumesAtMeterSwap() async throws {
+        let pass = try pairedReferenceFixture()
+        for relocate in [false, true] {
+            let f = try fixture(); defer { f.cleanup() }
+            let model = f.model
+            model.running = true
+            model.currentDirectory = f.output
+            let blocker = f.output.appendingPathComponent("reference.json")
+            try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+            model.completePairedReference(pass, in: f.output)
+            XCTAssertEqual(model.nativeCorrelationStage, .referenceSaveFailed)
+            XCTAssertNotNil(model.referenceSaveError)
+            XCTAssertTrue(model.unsavedMeasurementURLs.contains(blocker))
+            XCTAssertEqual(model.pairedReference?.pass.readings.count, 43)
+            model.retryPairedReferenceSave()
+            XCTAssertEqual(model.nativeCorrelationStage, .referenceSaveFailed)
+            model.stop()
+            XCTAssertTrue(model.confirmingReferenceDiscard)
+            XCTAssertTrue(model.running)
+            model.confirmingReferenceDiscard = false
+            if relocate {
+                model.retryPairedReferenceSave(in: f.root)
+            } else {
+                try FileManager.default.removeItem(at: blocker)
+                model.retryPairedReferenceSave()
+            }
+            XCTAssertEqual(model.nativeCorrelationStage, .betweenMeters)
+            XCTAssertNil(model.referenceSaveError)
+            XCTAssertTrue(model.unsavedMeasurementURLs.isEmpty)
+            let directory = try XCTUnwrap(model.pairedReference?.directory)
+            XCTAssertEqual(directory, model.currentDirectory)
+            XCTAssertEqual(directory != f.output, relocate)
+            let saved = try JSONDecoder().decode(SpectroKitComparison.Reference.self,
+                from: Data(contentsOf: directory.appendingPathComponent("reference.json")))
+            XCTAssertEqual(saved.readings.map(\.spectrum), pass.readings.map(\.spectrum))
+            XCTAssertEqual(saved.captured, pass.captured)
+            if relocate {
+                XCTAssertEqual(model.sessionLogURL?.deletingLastPathComponent().path, directory.path)
+                XCTAssertTrue(try model.completeSessionLog.contains("Saved reference.json"))
+            }
+            model.stop()
+            try await waitUntil { !model.running }
+            XCTAssertNil(model.pairedReference)
+        }
+    }
+
+    @MainActor
+    func testReferenceFailureWhileQuitPromptIsOpenDoesNotDiscardPass() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let pass = try pairedReferenceFixture()
+        let model = f.model
+        model.running = true
+        let delegate = AppDelegate()
+        delegate.model = model
+        let reply = delegate.requestTermination(confirmStop: {
+            model.completePairedReference(pass, in: f.root.appendingPathComponent("missing"))
+            return true
+        }, reportRestoreFailure: { _ in XCTFail() }, resume: {}, terminate: { XCTFail() })
+        XCTAssertEqual(reply, .terminateCancel)
+        try await waitUntil { model.quitState == .idle }
+        XCTAssertEqual(model.nativeCorrelationStage, .referenceSaveFailed)
+        XCTAssertTrue(model.referenceSaveError?.contains("session folder") == true)
+        XCTAssertEqual(model.pairedReference?.pass.readings.count, 43)
+        XCTAssertEqual(model.page, .measure)
+        model.stop(discardUnsavedReference: true)
+        try await waitUntil { !model.running }
+        XCTAssertNil(model.pairedReference)
+        XCTAssertNil(model.referenceSaveError)
+    }
+
+    @MainActor
+    func testPairedExportRecoversFromJSONAndCSVFailureWithoutRemeasuring() async throws {
+        let count = SpectroKitComparison.Chart.full.patches.count
+        let reference = NativeMeterReading(x: 100, y: 100, z: 100, spectrum: Array(repeating: 1, count: 36),
+                                           spectralGrid: .standard, minimumChromaticityLuminance: 0.2)
+        let first = try SpectroKitComparison.Reference(chart: .full, readings: Array(repeating: reference, count: count),
+            displayUUID: "XDR", preset: "preset", profileSHA256: "profile",
+            presentation: .automatic(displayName: "Studio Display XDR"), serial: 1234)
+        let hl = NativeMeterReading(x: 102, y: 102, z: 102, spectrum: [], minimumChromaticityLuminance: 0,
+                                    observer: NativeObserver.standard.identity)
+        let report = try SpectroKitComparison(reference: first, meter: .init(serial: "HL1", edr: "typeA.edr"),
+                                             readings: Array(repeating: hl, count: count))
+        for file in ["comparison.json", "comparison.csv"] {
+            let f = try fixture(); defer { f.cleanup() }
+            let model = f.model
+            model.currentDirectory = f.output
+            let blocker = f.output.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+            model.completePairedComparison(report, in: f.output)
+            XCTAssertTrue(model.hasPendingComparison)
+            model.clearPairedComparison()
+            XCTAssertTrue(model.hasPendingComparison)
+            XCTAssertNil(model.pairedResult?.csv)
+            XCTAssertEqual(model.pairedResult?.report.csv, report.csv)
+            XCTAssertEqual(model.page, .measure)
+            XCTAssertFalse(model.log.contains("Saved comparison.csv"))
+            model.measurementMode = .direct
+            model.directInstrument = .displayPlusHL
+            model.useSpectroKit = true
+            model.startSpectroKitComparison()
+            XCTAssertFalse(model.running)
+            XCTAssertTrue(model.error?.contains("previous comparison") == true)
+            let delegate = AppDelegate()
+            delegate.model = model
+            XCTAssertEqual(delegate.requestTermination(confirmStop: { false }, reportRestoreFailure: { _ in },
+                                                        resume: {}, terminate: { XCTFail() }), .terminateCancel)
+            try await waitUntil { model.quitState == .idle }
+            XCTAssertTrue(model.hasPendingComparison)
+            if file == "comparison.csv" {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: f.output.appendingPathComponent("comparison.json").path))
+                try FileManager.default.removeItem(at: blocker)
+                model.retryPairedExport()
+            } else {
+                model.retryPairedExport(in: f.root)
+            }
+            let csv = try XCTUnwrap(model.pairedResult?.csv)
+            XCTAssertEqual(csv.deletingLastPathComponent().path == f.output.path, file == "comparison.csv")
+            XCTAssertEqual(try String(contentsOf: csv, encoding: .utf8), report.csv)
+            let data = try Data(contentsOf: csv.deletingLastPathComponent().appendingPathComponent("comparison.json"))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual((object["readings"] as? [Any])?.count, count)
+            XCTAssertTrue(model.unsavedMeasurementURLs.isEmpty)
+            XCTAssertFalse(model.hasPendingComparison)
+            XCTAssertEqual(model.status, "Complete")
+            XCTAssertTrue(model.currentTitle.contains("Saved 43 paired readings"))
+            let json = csv.deletingLastPathComponent().appendingPathComponent("comparison.json")
+            model.clearPairedComparison()
+            XCTAssertNil(model.pairedResult)
+            XCTAssertEqual(try Data(contentsOf: json), data)
+            model.openPairedComparison(json)
+            XCTAssertEqual(model.pairedResult?.report.csv, report.csv)
+            model.comparisonReference = .i1ProfilerModel
+            XCTAssertNotNil(model.pairedResult?.report.evaluation(model.comparisonReference).white)
+            model.clearPairedComparison()
+            XCTAssertNil(model.pairedResult)
+            XCTAssertEqual(try Data(contentsOf: json), data)
+        }
+    }
+
+    @MainActor
+    func testPairedPatchRetriesOnlyInvalidSamplesAndChecksSetupBeforeEachRetry() async throws {
+        let meter = SpectroKitSpot.Meter(serial: "HL1", edr: "typeA.edr")
+        func decode(_ json: String) throws -> NativeMeterReading {
+            try SpectroKitSpot.decodeReading(Data(json.utf8), expected: meter, correction: .studioDisplayXDR)
+        }
+        let bad = #"{"serial":"HL1","edr":"typeA.edr","L":0.12,"x":0.68,"y":0.320001}"#
+        let incomplete = #"{"serial":"HL1","edr":"typeA.edr","L":0.12}"#
+        let good = #"{"serial":"HL1","edr":"typeA.edr","L":0.12,"x":0.3,"y":0.4}"#
+        var replies = [bad, incomplete, good]
+        var checks = 0
+        let reading = try await NativeCorrelationCapture.readPairedPatch(verify: { checks += 1 }) {
+            try decode(replies.removeFirst())
+        }
+        XCTAssertEqual(checks, 2)
+        XCTAssertTrue(replies.isEmpty)
+        XCTAssertEqual(reading.y, 0.12)
+
+        for reply in [bad, good.replacingOccurrences(of: "HL1", with: "HL2"),
+                      good.replacingOccurrences(of: "typeA.edr", with: "other.edr"), #"{"error":"Meter disconnected"}"#] {
+            var attempts = 0
+            do {
+                _ = try await NativeCorrelationCapture.readPairedPatch(verify: {}) {
+                    attempts += 1
+                    return try decode(reply)
+                }
+                XCTFail("An invalid reading must never be accepted")
+            } catch {
+                XCTAssertEqual(error is SpectroKitSpot.InvalidSample, reply == bad)
+                XCTAssertEqual(attempts, reply == bad ? 3 : 1)
+            }
+        }
+        var attempts = 0
+        do {
+            _ = try await NativeCorrelationCapture.readPairedPatch(verify: { throw ArgumentError.invalid("Display changed") }) {
+                attempts += 1
+                return try decode(bad)
+            }
+            XCTFail("Setup change must stop the pass")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Display changed")
+            XCTAssertEqual(attempts, 1)
+        }
+        let cancelled = Task { @MainActor in
+            try await NativeCorrelationCapture.readPairedPatch(verify: { XCTFail("Cancelled patch retried") }) {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try decode(bad)
+            }
+        }
+        do {
+            _ = try await cancelled.value
+            XCTFail("Cancelled patch returned a reading")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
+    @MainActor
+    func testSpectroKitOptInOnlyAffectsDisplayPlusHLSpots() throws {
+        let fixture = try fixture(); defer { fixture.cleanup() }
+        let model = fixture.model
+        model.directInstrument = .displayPlusHL
+        XCTAssertFalse(model.spectroKitSpot)
+        model.automaticGreyscale = true
+        model.bypassDirectCalibration = true
+        model.directPatchLevel = 42
+        model.useSpectroKit = true
+        XCTAssertEqual(model.directPatchSettings.plan, .single(level: 42, colour: .neutral))
+        XCTAssertFalse(model.directPatchSettings.bypass)
+
+        // The calibration workflow must still validate its own CCMX.
+        model.settings.correction = fixture.root.appendingPathComponent("missing.ccmx").path
+        model.nativeWorkflowKind = .greyscale
+        model.startNativeCalibration()
+        XCTAssertTrue(model.error?.contains("missing.ccmx") == true)
+        XCTAssertFalse(model.running)
+        model.directInstrument = .spectrometer
+        XCTAssertFalse(model.spectroKitSpot)
+        XCTAssertEqual(model.directPatchPlan, .greyscale)
+        XCTAssertTrue(model.directPatchSettings.bypass)
+        model.directInstrument = .displayPlusHL
+        XCTAssertFalse(model.useSpectroKit)
+    }
+
     @MainActor
     func testGreyscaleIsIndependentOfExposureAndProfileTargets() throws {
         let fixture = try fixture(); defer { fixture.cleanup() }
@@ -91,6 +324,46 @@ final class StudioModelTests: XCTestCase {
     }
 
     @MainActor
+    func testPairedCaptureStartsOnTileAndCancelsWithoutCorrectionOrMeterAccess() async throws {
+        guard ProcessInfo.processInfo.environment["ARGYLL_TEST_XDR_PREFLIGHT"] == "1" else {
+            throw XCTSkip("Requires Studio Display XDR for read-only setup.")
+        }
+        let screen = try XCTUnwrap(NSScreen.screens.first { $0.localizedName == "Studio Display XDR" })
+        let f = try fixture(); defer { f.cleanup() }
+        let model = f.model
+        model.measurementMode = .direct
+        model.directDisplayID = NativeDisplayPatch.id(of: screen)
+        model.directInstrument = .displayPlusHL
+        model.settings.correction = "absent.ccmx"
+        model.bypassCorrectionCalibration = true
+        model.settings.observer = "2015_2"
+        model.startSpectroKitComparison()
+        XCTAssertFalse(model.running)
+        model.useSpectroKit = true
+        model.comparisonChart = .full
+        model.directPatchDelay = .minute
+        model.startSpectroKitComparison()
+        XCTAssertFalse(model.running)
+        XCTAssertTrue(model.error?.contains("30-minute") == true)
+        model.comparisonChart = .quick
+        model.directPatchDelay = nil
+        model.startSpectroKitComparison()
+        XCTAssertNil(model.error)
+        XCTAssertTrue(model.comparingMeters)
+        XCTAssertEqual(model.nativeCorrelationStage, .tile)
+        XCTAssertTrue(model.currentDirectory?.path.contains("Meter Comparisons") == true)
+        XCTAssertNil(model.correlationChartsURL)
+        model.stop()
+        try await waitUntil { !model.running }
+        XCTAssertNil(model.pairedResult)
+        XCTAssertNil(model.nativeCorrelationStage)
+        XCTAssertFalse(model.comparingMeters)
+        XCTAssertEqual(model.settings.correction, "absent.ccmx")
+        XCTAssertTrue(model.bypassCorrectionCalibration)
+        XCTAssertNil(model.correctionDocument)
+    }
+
+    @MainActor
     func testXDRProfileTimingWarningBeforeColorimeterCapture() throws {
         guard ProcessInfo.processInfo.environment["ARGYLL_TEST_XDR_PREFLIGHT"] == "1" else {
             throw XCTSkip("Requires a connected Studio Display XDR for read-only preflight.")
@@ -100,6 +373,7 @@ final class StudioModelTests: XCTestCase {
         defer { f.cleanup() }
         let model = f.model
         model.directDisplayID = NativeDisplayPatch.id(of: screen)
+        XCTAssertTrue(model.spectroKitUsesXDR)
         model.nativeWorkflowKind = .calibrateAndProfile
         model.directInstrument = .colorimeter
         model.nativeWhitePoint = .d65

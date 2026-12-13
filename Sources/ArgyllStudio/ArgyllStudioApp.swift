@@ -3,6 +3,13 @@ import AppKit
 import ArgyllCore
 
 @main
+enum StudioEntryPoint {
+    @MainActor static func main() {
+        SpectroKitSpot.handleHelperRequest()
+        ArgyllStudioApp.main()
+    }
+}
+
 struct ArgyllStudioApp: App {
     @Environment(\.openWindow) private var openWindow
     @StateObject private var model = StudioModel()
@@ -94,10 +101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func confirmStop() async -> Bool {
         let alert = NSAlert()
-        let pending = model?.hasPendingReadingArchives == true
-        alert.messageText = pending ? "Quit with unsaved reading archives?" : "Stop active work and quit?"
+        let pending = model?.unsavedMeasurementURLs.isEmpty == false
+        alert.messageText = pending ? "Quit with unsaved measurements?" : "Stop active work and quit?"
         alert.informativeText = pending
-            ? "Quitting stops any active work and discards unsaved archive updates. Choose Keep working to retry saving."
+            ? "Quitting stops any active work and discards unsaved measurements. Choose Keep working to retry saving."
             : "Quitting will stop the session and any remaining profiling steps."
         alert.addButton(withTitle: "Keep working")
         let stopButton = alert.addButton(withTitle: pending ? "Discard updates and quit" : "Stop and quit")
@@ -153,7 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             reportRestoreFailure: @escaping (String) -> Void, resume: @escaping () -> Void,
                             terminate: @escaping () -> Void) -> NSApplication.TerminateReply {
         guard let model, model.quitState != .approved,
-              model.quitState == .pending || model.hasActiveWork || model.hasPendingReadingArchives else { return .terminateNow }
+              model.quitState == .pending || model.hasActiveWork || !model.unsavedMeasurementURLs.isEmpty else { return .terminateNow }
         // The sender of a quit Apple event (including loginwindow) needs the final decision.
         if let deferredReply { pendingQuitReply = deferredReply }
         let response: NSApplication.TerminateReply = pendingQuitReply == nil ? .terminateCancel : .terminateLater
@@ -161,11 +168,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.quitState = .pending
         let previousFailure = model.lastDisplayRestoreFailure
         Task {
-            let initialPending = model.pendingArchiveURLs
+            let initialPending = model.unsavedMeasurementURLs
             let confirmed = await confirmStop()
-            let failure = confirmed ? await model.stopForQuit(since: previousFailure) : nil
-            // A write may have failed while the prompt was open or during shutdown.
-            let allowQuit = confirmed && failure == nil && model.pendingArchiveURLs.isSubset(of: initialPending)
+            // Stopping discards an in-memory reference, so check for new failures before cleanup too.
+            let canStop = confirmed && model.unsavedMeasurementURLs.isSubset(of: initialPending)
+            let failure = canStop ? await model.stopForQuit(since: previousFailure) : nil
+            let allowQuit = canStop && failure == nil && model.unsavedMeasurementURLs.isSubset(of: initialPending)
             let reply = pendingQuitReply
             pendingQuitReply = nil
             if allowQuit {
@@ -179,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if model.error == failure { model.error = nil }
                 }
                 model.quitState = .idle
+                if model.hasPendingComparison || model.referenceSaveError != nil { model.page = .measure }
                 if model.hasPendingReadingArchives {
                     model.error = "Some reading archives are unsaved. Retry saving before quitting."
                 }

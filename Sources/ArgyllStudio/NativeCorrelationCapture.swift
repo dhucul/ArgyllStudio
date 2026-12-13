@@ -3,7 +3,7 @@ import ArgyllCore
 import CoreGraphics
 
 enum NativeCorrelationStage {
-    case tile, calibrating, referenceReady, readingReference, verificationTile, verificationReady
+    case tile, calibrating, referenceReady, readingReference, referenceSaveFailed, verificationTile, verificationReady
     case readingVerification, betweenMeters, colorimeterReady, readingColorimeter, fitting, stopping
 }
 
@@ -36,6 +36,7 @@ final class ReferenceConnection {
 final class NativeCorrelationCapture {
     let directory: URL
     let colorimeterName: String
+    let comparisonChart: SpectroKitComparison.Chart?
     private let display: UInt32
     private let displayName: String
     private let measurementProtocol: DirectPatchProtocol
@@ -49,7 +50,7 @@ final class NativeCorrelationCapture {
     private let colorimeter: NativeI1DisplayPro
     private let settings: CorrectionSettings
     private let bypassCurves: Bool
-    private let filename: String
+    private let filename: String?
     private let onCancel: () -> Void
     private var patch: NativeDisplayPatch?
     private let connection = ReferenceConnection()
@@ -68,10 +69,18 @@ final class NativeCorrelationCapture {
 
     init(screen: NSScreen, measurementProtocol: DirectPatchProtocol, directory: URL, colorimeterName: String, settings: CorrectionSettings, bypassCurves: Bool,
          reference: NativeI1Pro3Plus, referenceGrid: NativeSpectralGrid, slitFunction: SlitFunction?, observer: NativeObserver,
-         colorimeter: NativeI1DisplayPro, onCancel: @escaping () -> Void) throws {
+         colorimeter: NativeI1DisplayPro, comparisonChart: SpectroKitComparison.Chart? = nil, onCancel: @escaping () -> Void) throws {
         let display = NativeDisplayPatch.id(of: screen)
         guard let startingProfile = NativeProfileAssignment.fingerprint(display: display) else {
             throw ArgumentError.invalid("ColorSync could not identify the display’s active profile.")
+        }
+        self.comparisonChart = comparisonChart
+        if comparisonChart != nil {
+            guard SpectroKitSpot.Correction(display: display) == .studioDisplayXDR, !bypassCurves,
+                  referenceGrid == .standard, slitFunction == nil, observer.identity.isStandard,
+                  settings.referenceColorimetry == .directUSB else {
+                throw ArgumentError.invalid("Use Studio Display XDR with CIE 1931 and standard Direct USB reference readings.")
+            }
         }
         self.measurementProtocol = measurementProtocol
         self.directory = directory
@@ -89,7 +98,7 @@ final class NativeCorrelationCapture {
         self.settings = settings
         self.bypassCurves = bypassCurves
         self.onCancel = onCancel
-        filename = try settings.outputName()
+        filename = comparisonChart == nil ? try settings.outputName() : nil
     }
 
     func connectReference() async throws {
@@ -120,12 +129,23 @@ final class NativeCorrelationCapture {
         }
     }
 
-    func measureReference(progress: (Int, Int) -> Void) async throws {
-        referenceReadings = try await measurePass(points: NativeCorrelationChart.patches, progress: progress, read: readReference)
+    func measureReference(progress: (Int, Int) -> Void) async throws -> SpectroKitComparison.Reference? {
+        let points = comparisonChart?.patches ?? NativeCorrelationChart.patches
+        referenceReadings = try await measurePass(points: points, progress: progress, read: readReference)
         await reference.close()
         try checkDisplay()
+        if let comparisonChart {
+            guard let serial = connection.serial else { throw ArgumentError.invalid("Missing i1Pro 3 Plus serial.") }
+            let pass = try SpectroKitComparison.Reference(chart: comparisonChart, readings: referenceReadings,
+                                                          displayUUID: setup.display, preset: setup.preset,
+                                                          profileSHA256: startingProfile, presentation: measurementProtocol,
+                                                          serial: serial)
+            closePatch()
+            return pass
+        }
         try writeChart(referenceReadings, meter: DirectInstrument.spectrometer.rawValue, serial: connection.serial.map { String($0) }, spectral: true, name: "reference.ti3")
         closePatch()
+        return nil
     }
 
     func verifyReferenceWhite() async throws -> NativeCorrelationChart.WhiteComparison {
@@ -146,10 +166,41 @@ final class NativeCorrelationCapture {
 
     private func readReference() async throws -> NativeMeterReading {
         let reading = try await reference.measure(grid: referenceGrid, slitFunction: slitFunction, observer: observer)
-        guard reading.photometricY <= NativeI1Pro3Plus.displayLuminanceRange.upperBound else {
+        guard comparisonChart != nil || reading.photometricY <= NativeI1Pro3Plus.displayLuminanceRange.upperBound else {
             throw ArgumentError.invalid("Reference patch exceeds the spectrometer’s luminance range.")
         }
         return try settings.referenceColorimetry.referenceReading(reading)
+    }
+
+    func measureSpectroKit(reference pairedReference: SpectroKitComparison.Reference,
+                           selectedReference: SpectroKitComparison.ReferenceMode,
+                           progress: (Int, Int) -> Void) async throws -> SpectroKitComparison {
+        guard pairedReference.chart == comparisonChart else {
+            throw ArgumentError.invalid("The reference chart does not match this comparison.")
+        }
+        try checkDisplay()
+        let meter = try await SpectroKitSpot.connect(correction: .studioDisplayXDR)
+        let samples = try await measurePass(points: pairedReference.patches, progress: progress) {
+            try await Self.readPairedPatch(verify: self.checkDisplay) {
+                try await SpectroKitSpot.measure(meter, correction: .studioDisplayXDR)
+            }
+        }
+        closePatch()
+        return try SpectroKitComparison(reference: pairedReference, meter: meter, readings: samples,
+                                       selectedReference: selectedReference)
+    }
+
+    // Stay inside the settled patch's read callback. Leaving it closes the patch on error.
+    static func readPairedPatch(verify: () throws -> Void,
+                                read: () async throws -> NativeMeterReading) async throws -> NativeMeterReading {
+        for _ in 0..<2 {
+            do { return try await read() }
+            catch is SpectroKitSpot.InvalidSample {
+                try Task.checkCancellation()
+                try verify()
+            }
+        }
+        return try await read()
     }
 
     func measureColorimeter(progress: (Int, Int) -> Void) async throws {
@@ -168,6 +219,7 @@ final class NativeCorrelationCapture {
         -> (fit: MonitorCorrelation, white: NativeCorrelationChart.WhiteCheck?, spot: NativeCorrelationChart.WhiteComparison,
             matrix: URL, validation: URL) {
         try Task.checkCancellation()
+        guard let filename else { throw ArgumentError.invalid("A SpectroKit comparison cannot be used for a CCMX fit.") }
         let target = try MonitorMeasurements(url: directory.appendingPathComponent("colorimeter.ti3"))
         let baseline = try MonitorMeasurements(url: directory.appendingPathComponent("reference.ti3"))
         let fit = try MonitorCorrelation(reference: baseline, colorimeter: target)
@@ -217,11 +269,19 @@ final class NativeCorrelationCapture {
         guard CGDisplayIsOnline(display) != 0 else {
             throw ArgumentError.invalid("The selected display disconnected.")
         }
-        try setup.validate(current: NativeCorrectionSetup.current(display: display))
+        let currentSetup = try NativeCorrectionSetup.current(display: display)
+        if comparisonChart != nil {
+            guard SpectroKitSpot.Correction(display: display) == .studioDisplayXDR,
+                  currentSetup.display == setup.display, currentSetup.preset == setup.preset else {
+                throw ArgumentError.invalid("The XDR display or preset changed. Start a fresh comparison.")
+            }
+        } else {
+            try setup.validate(current: currentSetup)
+        }
         if let startingGamma {
             let current = try NativeDisplayGamma.read(display)
             guard current.matches(startingGamma, tolerance: DirectCurveBypass.tolerance) else {
-                throw ArgumentError.invalid("Display curves changed between CCMX readings. Repeat the capture.")
+                throw ArgumentError.invalid("Display curves changed between chart readings. Repeat the capture.")
             }
         }
         guard NativeProfileAssignment.fingerprint(display: display) == startingProfile else {

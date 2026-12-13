@@ -15,7 +15,9 @@ struct StudioView: View {
                         VStack(alignment: .leading, spacing: 22) {
                             switch model.page {
                             case .calibration: CalibrationView(model: model)
-                            case .measure: MeasurementView(model: model)
+                            case .measure:
+                                if model.comparingMeters { PairedCaptureGuide(model: model) }
+                                else { MeasurementView(model: model) }
                             case .swatches: ReflectiveSwatchView(model: model)
                             case .ambient: AmbientLightView(model: model)
                             case .corrections: CorrectionsView(model: model)
@@ -26,6 +28,9 @@ struct StudioView: View {
                         }
                         .id("workspace-page-top").padding(30).frame(maxWidth: 1200)
                             .frame(maxWidth: .infinity)
+                    }
+                    .onChange(of: model.comparingMeters) { _, _ in
+                        if model.page == .measure { scroll.scrollTo("workspace-page-top", anchor: .top) }
                     }
                     .onChange(of: model.directStage) { previous, current in
                         if model.page == .measure, previous == .reading, current == .reviewing {
@@ -46,6 +51,12 @@ struct StudioView: View {
             }
         }
         .background(Palette.background)
+        .alert("Discard the unsaved i1Pro reference?", isPresented: $model.confirmingReferenceDiscard) {
+            Button("Keep readings", role: .cancel) { model.page = .measure }
+            Button("Discard and stop", role: .destructive) { model.stop(discardUnsavedReference: true) }
+        } message: {
+            Text("Stopping now will lose the first pass. Keep the readings to retry saving the reference.")
+        }
         .sheet(isPresented: $showReference) { OptionsReferenceView() }
     }
 

@@ -22,17 +22,25 @@ struct MeasurementView: View {
             Spacer(minLength: 0)
             actionButton
         }
+        if model.directStage == nil, let result = model.pairedResult {
+            PairedResults(result: result, model: model)
+        }
         Panel(title: "Measurement method", icon: "display") {
             Picker("Measurement method", selection: $model.measurementMode) {
                 ForEach(DisplayMeasurementMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
             }.pickerStyle(.segmented).disabled(model.running)
             Text(model.measurementMode.detail).font(.system(size: 12)).foregroundStyle(Palette.secondary).lineSpacing(3)
-            Toggle("Show i1Profiler comparison", isOn: $model.showI1ProfilerComparison)
-                .toggleStyle(.checkbox)
+            HStack {
+                Toggle("Show i1Profiler comparison", isOn: $model.showI1ProfilerComparison)
+                    .toggleStyle(.checkbox)
+                Spacer()
+                Button("Open paired comparison…") { model.choosePairedComparison() }
+                    .buttonStyle(SmallButton()).disabled(model.running || model.detecting || model.hasPendingComparison)
+            }
         }
         Panel(title: resultTitle, subtitle: model.whitePointReading?.date.formatted(date: .omitted, time: .standard) ?? "Awaiting a measurement", icon: "scope") {
             HStack(alignment: .top, spacing: 30) {
-                Metric(label: luminanceLabel, value: model.whitePointReading.map { displayLuminance($0, digits: model.measurementMode == .direct ? 2 : 1) } ?? "—", unit: model.whitePointReading?.luminanceUnit ?? (model.settings.observer == "1931_2" ? "cd/m²" : "Y · selected CMF"))
+                Metric(label: luminanceLabel, value: model.whitePointReading.map { displayLuminance($0, digits: model.measurementMode == .direct ? 2 : 1) } ?? "—", unit: model.whitePointReading?.luminanceUnit ?? ((model.measurementMode == .direct && model.spectroKitSpot || model.settings.observer == "1931_2") ? "cd/m²" : "Y · selected CMF"))
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
                 Metric(label: "Colour temperature", value: model.whitePointReading?.cct.map { String(format: "%.0f", $0) } ?? "—", unit: "K · CCT")
                 Rectangle().fill(Palette.line).frame(width: 1, height: 72)
@@ -61,7 +69,7 @@ struct MeasurementView: View {
             if model.whitePointReading != nil || (model.measurementMode != .direct && model.whiteReadoutNotice == nil) {
                 Text(model.whitePointReading?.method ?? model.measurementMode.rawValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
             }
-            Text(model.whitePointReading?.observerDescription ?? model.settings.observerLabel)
+            Text(model.whitePointReading?.observerDescription ?? (model.measurementMode == .direct && model.spectroKitSpot ? NativeObserver.standard.identity.name : model.settings.observerLabel))
                 .font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 .help(model.whitePointReading?.observerSHA256.map { "Observer data SHA-256: " + $0 } ?? "Compare measurements made with the same observer and display preset.")
             if let reading = model.whitePointReading {
@@ -107,6 +115,9 @@ struct MeasurementView: View {
         }
         if model.measurementMode == .direct {
             directControls
+            if model.spectroKitSpot, model.spectroKitUsesXDR {
+                PairedComparisonControls(model: model)
+            }
             GreyscaleResults(model: model)
         } else {
             HStack(alignment: .top, spacing: 20) {
@@ -225,12 +236,12 @@ struct MeasurementView: View {
             } else if model.measurementMode == .direct {
                 switch model.directStage {
                 case nil:
-                    Button("Start direct session") { model.startWhiteMeasurement() }
+                    Button(model.spectroKitSpot ? "Start spot session" : "Start direct session") { model.startWhiteMeasurement() }
                         .buttonStyle(PrimaryButton()).disabled(!model.canStartMeasurement)
                 case .tile:
                     Button("Calibrate on tile") { model.calibrateDirectMeter() }.buttonStyle(PrimaryButton())
                 case .ready:
-                    Button(model.automaticGreyscale ? "Measure greyscale" : "Take reading") { model.takeDirectReading() }.buttonStyle(PrimaryButton())
+                    Button(model.directPatchPlan == .greyscale ? "Measure greyscale" : "Take reading") { model.takeDirectReading() }.buttonStyle(PrimaryButton())
                 case .reviewing:
                     Button("Show patch") { model.showDirectSpotPatch() }.buttonStyle(PrimaryButton())
                 case .opening, .calibrating, .reading, .stopping:
@@ -249,7 +260,22 @@ struct MeasurementView: View {
             Picker("Meter", selection: $model.directInstrument) {
                 ForEach(DirectInstrument.allCases, id: \.self) { meter in Text(meter.rawValue).tag(meter) }
             }.disabled(model.directStage != nil)
-            CIEObserverPicker(model: model, native: true).disabled(model.running)
+            if model.directInstrument == .displayPlusHL {
+                Toggle("Use SpectroKit for spots and comparisons (experimental)", isOn: $model.useSpectroKit)
+                    .toggleStyle(.checkbox).disabled(model.running)
+            }
+            if model.spectroKitSpot {
+                Hint(text: "CIE 1931 2° · Single patches with the current display curves. The selected CCMX stays off.")
+                if let meter = model.spectroKitMeter {
+                    LabeledContent("SpectroKit EDR", value: meter.edr).textSelection(.enabled)
+                } else if model.spectroKitUsesXDR {
+                    LabeledContent("SpectroKit EDR", value: "Studio Display XDR · typeA.edr")
+                } else {
+                    Hint(text: "SpectroKit’s default correction may not match this display.")
+                }
+            } else {
+                CIEObserverPicker(model: model, native: true).disabled(model.running)
+            }
             Picker("Display", selection: $model.directDisplayID) {
                 Text("Main display").tag(UInt32(0))
                 ForEach(NSScreen.screens, id: \.self) { screen in
@@ -258,21 +284,23 @@ struct MeasurementView: View {
             }.disabled(model.directStage != nil)
             DirectPatchControls(model: model)
                 .disabled(!model.canAdjustDirectSpotPatch)
-            Toggle("Automatic greyscale sequence", isOn: $model.automaticGreyscale)
-                .toggleStyle(.checkbox)
-                .disabled(!model.canAdjustDirectSpotPatch)
-            if model.automaticGreyscale {
-                GreyscaleInstructions()
-                if model.directSpotPatchVisible, let progress = model.patchProgress {
-                    Text(model.currentTitle)
-                    ProgressView(value: progress)
+            if !model.spectroKitSpot {
+                Toggle("Automatic greyscale sequence", isOn: $model.automaticGreyscale)
+                    .toggleStyle(.checkbox)
+                    .disabled(!model.canAdjustDirectSpotPatch)
+                if model.automaticGreyscale {
+                    GreyscaleInstructions()
+                    if model.directSpotPatchVisible, let progress = model.patchProgress {
+                        Text(model.currentTitle)
+                        ProgressView(value: progress)
+                    }
                 }
-            }
-            Toggle("Bypass display calibration curves", isOn: $model.bypassDirectCalibration)
-                .toggleStyle(.checkbox)
-                .disabled(!model.canAdjustDirectSpotPatch)
-            if model.bypassDirectCalibration {
-                Hint(text: "The meter checks three gray patches before each reading or sequence. Your display preset stays active. Studio Display XDR uses temporary ColorSync profiles, then restores your calibration.")
+                Toggle("Bypass display calibration curves", isOn: $model.bypassDirectCalibration)
+                    .toggleStyle(.checkbox)
+                    .disabled(!model.canAdjustDirectSpotPatch)
+                if model.bypassDirectCalibration {
+                    Hint(text: "The meter checks three gray patches before each reading or sequence. Your display preset stays active. Studio Display XDR uses temporary ColorSync profiles, then restores your calibration.")
+                }
             }
             if model.directInstrument == .spectrometer {
                 I1ProfilerExposurePicker(exposure: $model.nativeDisplayExposure)
@@ -295,8 +323,8 @@ struct MeasurementView: View {
                 }
                 SlitFunctionControls(model: model, mode: .emissive)
             }
-            if model.directInstrument.isColorimeter { MeasurementCorrectionStatus(model: model, showPatchWarning: true) }
-            if !model.automaticGreyscale {
+            if model.directInstrument.isColorimeter && !model.spectroKitSpot { MeasurementCorrectionStatus(model: model, showPatchWarning: true) }
+            if model.directPatchPlan != .greyscale {
                 HStack {
                     Slider(value: $model.directPatchLevel, in: 0...100, step: 1) {
                         Text(model.directInstrument == .spectrometer && model.slitFunctionProfileName != nil ? "Patch level" : "Neutral patch")
