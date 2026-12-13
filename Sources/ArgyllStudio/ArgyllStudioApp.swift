@@ -30,7 +30,7 @@ struct ArgyllStudioApp: App {
 
     var body: some Scene {
         WindowGroup(id: "studio") {
-            StudioView(model: model)
+            StudioView(model: model, refreshDevices: delegate.refreshDevices)
                 .disabled(model.quitState != .idle)
                 .preferredColorScheme(.dark)
                 .tint(Palette.accent)
@@ -64,7 +64,8 @@ struct ArgyllStudioApp: App {
                 }
             }
             CommandGroup(after: .newItem) {
-                Button("Refresh devices") { delegate.recoverDisplay { model.refresh() } }.keyboardShortcut("r").disabled(model.running)
+                Button("Refresh devices", action: delegate.refreshDevices)
+                    .keyboardShortcut("r").disabled(model.running || model.detecting)
                 Button("Measure white point") { model.page = .measure }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Show session console") { model.showConsole.toggle() }.keyboardShortcut("j")
             }
@@ -79,13 +80,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingQuitReply: ((Bool) -> Void)?
     private var answerStandaloneAlert: ((NSButton) -> Void)?
 
+    var pendingDisplayJournals: @MainActor () throws -> [URL] = NativeColorSyncCalibration.pendingJournals
+    var recoverSessions: @MainActor ([URL]) async throws -> Void = NativeColorSyncCalibration.recoverInterruptedSessions
+
+    func refreshDevices() {
+        recoverDisplay { [weak model] in model?.refresh() }
+    }
+
     func recoverDisplay(completion: @escaping () -> Void = {}) {
         guard let model, model.quitState == .idle, !model.running, !model.detecting else { return }
         do {
-            let journals = try NativeColorSyncCalibration.pendingJournals()
+            let journals = try pendingDisplayJournals()
             guard !journals.isEmpty else { completion(); return }
-            model.performDisplayOperation("Recover display calibration", completion: completion) {
-                try await NativeColorSyncCalibration.recoverInterruptedSessions(journals)
+            model.performDisplayOperation("Recover display calibration", completion: completion) { [recoverSessions] in
+                try await recoverSessions(journals)
             }
         } catch {
             model.error = error.localizedDescription

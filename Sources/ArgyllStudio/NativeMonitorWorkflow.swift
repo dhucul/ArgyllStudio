@@ -291,12 +291,11 @@ final class NativeMonitorWorkflow {
                 throw ArgumentError.invalid("Building the ICC requires CIE 1931 XYZ for every profiling patch.")
             }
             progress("Build the ICC and evaluate its ColorSync transform", nil)
-            // An ICC must load the same curves that were active for the characterization and holdout patches.
-            let existingTable = unavailable == nil ? (profileBypass?.linear ?? originalGamma) : nil
             let pcs = try MonitorCharacterization(readings: captured.map {
                 MonitorPatchReading(rgb: $0.rgb, xyz: $0.standardXYZ ?? $0.xyz)
             }, minimumBlackLuminance: minimumBlackLuminance)
-            let data = try NativeMonitorProfile.make(name: name, display: pcs, calibration: table ?? existingTable)
+            let data = try Self.makeProfile(name: name, display: pcs, calibrated: table,
+                                            bypass: profileBypass?.linear, original: originalGamma)
             try profileBypass?.verifyProfile(data)
             predicted = try NativeMonitorProfile.predict(holdout.map(\.rgb), using: data, whiteY: pcs.white.y)
             evaluatedHoldout = holdout.map { $0.standardXYZ ?? $0.xyz }
@@ -311,6 +310,13 @@ final class NativeMonitorWorkflow {
                            holdout: holdout, shadow: shadow, evaluatedHoldout: evaluatedHoldout,
                            predicted: predicted, evaluatedICC: profile)
         return (report, profileData, table)
+    }
+
+    static func makeProfile(name: String, display: MonitorCharacterization, calibrated: MonitorGammaTable?,
+                            bypass: MonitorGammaTable?, original: MonitorGammaTable?) throws -> Data {
+        // A rejected calibration probe restores the original curves before characterization.
+        // The ICC must reproduce those curves even when no new calibration was possible.
+        try NativeMonitorProfile.make(name: name, display: display, calibration: calibrated ?? bypass ?? original)
     }
 
     private func score(plan: MonitorCalibrationPlan?, target: MonitorCalibrationTarget?, unavailable: String?,

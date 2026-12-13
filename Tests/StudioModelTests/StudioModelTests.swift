@@ -3445,3 +3445,133 @@ extension StudioModelTests {
         XCTAssertThrowsError(try NativeMonitorWorkflow.opticalCheck(high,sample(30,12),sample(50,10)))
     }
 }
+
+extension StudioModelTests {
+    @MainActor
+    func testRefreshDevicesRecoversBeforeDiscoveryAndReportsFailures() async throws {
+        for fail in [false, true] {
+            let f = try fixture()
+            defer { f.cleanup() }
+            try f.executable("spotread", "")
+            let model = f.model
+            let delegate = AppDelegate()
+            delegate.model = model
+            let journal = f.root.appendingPathComponent("pending.json")
+            delegate.pendingDisplayJournals = { [journal] }
+            var recovered = false
+            delegate.recoverSessions = { files in
+                XCTAssertEqual(files, [journal])
+                XCTAssertFalse(model.available.contains(.spotread))
+                recovered = true
+                if fail { throw NativeDisplayRestoreError(message: "Could not restore the test preset.") }
+            }
+            delegate.refreshDevices()
+            XCTAssertTrue(model.running)
+            try await waitUntil { !model.running }
+            XCTAssertTrue(recovered)
+            XCTAssertTrue(model.available.contains(.spotread))
+            XCTAssertEqual(model.error, fail ? "Could not restore the test preset." : nil)
+        }
+    }
+
+    @MainActor
+    func testRegressionLateCCTRejectsSameLengthArchiveDamage() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let url = f.root.appendingPathComponent("readings.json")
+        var archive = SessionReadingArchive()
+        var reading = try XCTUnwrap(WhiteReading(output: "Yxy: 95 .32 .33"))
+        archive.record(reading)
+        reading.id = UUID()
+        archive.record(reading)
+        try archive.save(to: url)
+
+        let original = try Data(contentsOf: url)
+        var damaged = original
+        damaged[0] = 0x21 // Damage the opening bracket while keeping the size and suffix.
+        try damaged.write(to: url, options: .atomic)
+        reading.cct = 6504
+        archive.record(reading)
+        XCTAssertThrowsError(try archive.save(to: url))
+        XCTAssertEqual(try Data(contentsOf: url), damaged)
+
+        try original.write(to: url, options: .atomic)
+        try archive.save(to: url)
+        let rows = try JSONDecoder().decode([WhiteReading].self, from: Data(contentsOf: url))
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.last, reading)
+    }
+
+    @MainActor
+    func testRegressionSpectraRejectsSameLengthReplacement() throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let url = f.root.appendingPathComponent("spectra.json")
+        var archive = SpectraArchive()
+        try archive.append(125, to: url)
+        let replacement = Data("[225]".utf8)
+        try replacement.write(to: url, options: .atomic)
+
+        XCTAssertThrowsError(try archive.append(150, to: url))
+        XCTAssertEqual(try Data(contentsOf: url), replacement)
+
+        try Data("[125]".utf8).write(to: url)
+        try archive.append(150, to: url)
+        let file = try FileHandle(forUpdating: url)
+        try file.seek(toOffset: 1)
+        try file.write(contentsOf: Data("3".utf8))
+        try file.close()
+        XCTAssertThrowsError(try archive.append(175, to: url))
+        XCTAssertEqual(try Data(contentsOf: url), Data("[325,150]".utf8))
+        try Data("[125,150]".utf8).write(to: url)
+        try archive.append(175, to: url)
+        XCTAssertEqual(try Data(contentsOf: url), Data("[125,150,175]".utf8))
+    }
+
+    @MainActor
+    func testRegressionSpotreadEvictsGreyscaleExportWithHistory() async throws {
+        let f = try fixture()
+        defer { f.cleanup() }
+        let model = f.model
+        model.measurementMode = .spot
+        model.showWhitePatch = false
+        try saveGreyscale(model)
+        XCTAssertEqual(model.greyscaleExportRows.count, 10)
+
+        let sequence = model.greyscaleExportRows
+        for (count, remaining) in [(90, 10), (1, 9), (9, 0)] {
+            try f.executable("spotread", "for i in range(\(count)): print('Result is Yxy: 123 .31 .33')")
+            model.startWhiteMeasurement()
+            try await waitUntil { !model.running }
+            XCTAssertEqual(model.status, "Complete")
+            XCTAssertTrue(model.greyscaleReadings.isEmpty)
+            XCTAssertEqual(model.lastGreyscaleRows, Array(sequence.suffix(remaining)))
+            XCTAssertEqual(model.greyscaleExportRows, remaining == 10 ? sequence : [])
+        }
+        XCTAssertEqual(model.readings.count, 100)
+        XCTAssertTrue(model.readings.allSatisfy { $0.greyscalePercent == nil })
+        XCTAssertTrue(model.greyscaleExportRows.isEmpty)
+    }
+
+    @MainActor
+    func testRegressionStandardObserverValidatesDeclaredSpectrum() throws {
+        let value = NativeMeterReading(
+            x: 100, y: 100, z: 100, spectrum: Array(repeating: 0.01234, count: 36),
+            spectralGrid: .standard, minimumChromaticityLuminance: 0.2
+        )
+        let readings = Array(repeating: value, count: NativeCorrelationChart.patches.count)
+        let chart = try NativeCorrelationChart.ti3(
+            readings: readings, meter: "X-Rite i1Pro3 Plus", serial: "11",
+            display: "D", displayUUID: "D1", presetID: "P", spectral: true
+        )
+        XCTAssertNoThrow(try MonitorMeasurements(text: chart))
+        XCTAssertFalse(chart.contains("PHOTOMETRIC_Y"))
+        for (source, replacement) in [("0.01234", "invalid"), ("0.01234", "NaN"),
+                                      ("SPEC_380", "MISSING_BAND"), ("SPECTRAL_BANDS \"36\"", "SPECTRAL_BANDS \"35\""),
+                                      ("REFERENCE_SPECTRAL_GRID \"standard\"", "REFERENCE_SPECTRAL_GRID \"unknown\"")] {
+            let damaged = chart.replacingOccurrences(of: source, with: replacement)
+            XCTAssertNotEqual(chart, damaged)
+            XCTAssertThrowsError(try MonitorMeasurements(text: damaged))
+        }
+    }
+}

@@ -57,8 +57,12 @@ public struct MonitorMeasurements {
         }
         let roleColumn = table.fields.firstIndex(of: PatchRole.field)
         let photometricColumn = table.fields.firstIndex(of: "PHOTOMETRIC_Y")
-        let grid = photometricColumn.flatMap { _ in
-            table.metadata[NativeCorrelationChart.referenceGridKeyword].flatMap(NativeSpectralGrid.init(rawValue:))
+        // Standard-observer Direct USB charts use XYZ_Y for luminance and still declare spectra.
+        let grid = try table.metadata[NativeCorrelationChart.referenceGridKeyword].map { value in
+            guard let grid = NativeSpectralGrid(rawValue: value) else {
+                throw ArgumentError.invalid("The native reference chart declares an unknown spectral grid.")
+            }
+            return grid
         }
         let spectralColumns = grid.map { grid in
             NativeCorrelationChart.spectralFields(for: grid).compactMap { table.fields.firstIndex(of: $0) }
@@ -66,7 +70,7 @@ public struct MonitorMeasurements {
         let referenceColorimetry: NativeCorrelationReferenceColorimetry
         if let value = table.metadata[NativeCorrelationReferenceColorimetry.keyword] {
             guard let mode = NativeCorrelationReferenceColorimetry(rawValue: value), mode == .i1ProfilerModel,
-                  grid == .standard, table.metadata["INSTRUMENT_TYPE_SPECTRAL"] == "YES",
+                  photometricColumn != nil, grid == .standard, table.metadata["INSTRUMENT_TYPE_SPECTRAL"] == "YES",
                   table.metadata["NORMALIZED_TO_Y_100"] == "NO",
                   NativeCorrelationReferenceColorimetry.supportsModel(table.metadata) else {
                 throw ArgumentError.invalid("The i1Profiler reference needs absolute XYZ, measured luminance, and uncorrected CIE 1931 2° 10 nm spectra.")

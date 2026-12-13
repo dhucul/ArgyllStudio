@@ -3,6 +3,7 @@ import ArgyllCore
 
 struct StudioView: View {
     @ObservedObject var model: StudioModel
+    let refreshDevices: () -> Void
     @State private var showReference = false
     var body: some View {
         HStack(spacing: 0) {
@@ -113,7 +114,7 @@ struct StudioView: View {
             Spacer()
             Button { showReference = true } label: { Label("Options guide", systemImage: "questionmark.circle") }.buttonStyle(SmallButton())
             if model.detecting { ProgressView().controlSize(.small) }
-            Button { model.refresh() } label: { Label("Refresh devices", systemImage: "arrow.clockwise") }.buttonStyle(SmallButton()).disabled(model.running || model.detecting)
+            Button(action: refreshDevices) { Label("Refresh devices", systemImage: "arrow.clockwise") }.buttonStyle(SmallButton()).disabled(model.running || model.detecting)
         }.padding(.horizontal, 30).padding(.top, 20).padding(.bottom, 16)
             .overlay(alignment: .bottom) { Rectangle().fill(Palette.line).frame(height: 1) }
     }

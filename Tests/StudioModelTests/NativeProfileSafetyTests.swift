@@ -154,6 +154,28 @@ final class NativeProfileSafetyTests: XCTestCase {
     }
 
     @MainActor
+    func testProfilePreservesRestoredCurvesWhenCalibrationIsUnavailable() throws {
+        let response = try MonitorCharacterization(readings: MonitorCharacterization.chart.map { rgb in
+            MonitorPatchReading(rgb: rgb, xyz: SIMD3(40, 20, 1) * rgb.x + SIMD3(35, 70, 12) * rgb.y + SIMD3(18, 7, 95) * rgb.z)
+        })
+        let linear = try MonitorGammaTable.identity(count: 256)
+        let original = try linear.scaled(by: 0.8)
+        let calibrated = try linear.scaled(by: 0.9)
+        func embedded(_ table: MonitorGammaTable?, bypass: MonitorGammaTable? = nil,
+                      starting: MonitorGammaTable?) throws -> MonitorGammaTable? {
+            let data = try NativeMonitorWorkflow.makeProfile(name: "Curve selection", display: response,
+                                                             calibrated: table, bypass: bypass, original: starting)
+            return try NativeProfileAssignment.transferTable(in: data, formulaSampleCount: linear.count)
+        }
+
+        // Fallback and profile-only runs both measure with the original curves.
+        XCTAssertTrue(try XCTUnwrap(embedded(nil, starting: original)).matches(original))
+        XCTAssertTrue(try XCTUnwrap(embedded(calibrated, starting: original)).matches(calibrated))
+        XCTAssertTrue(try XCTUnwrap(embedded(nil, bypass: linear, starting: original)).matches(linear))
+        XCTAssertNil(try embedded(nil, starting: nil))
+    }
+
+    @MainActor
     func testICCPreflightRejectsAColorSyncValidProfileWithZeroWhite() throws {
         let readings = MonitorCharacterization.chart.map { rgb in
             MonitorPatchReading(rgb: rgb, xyz: SIMD3(40, 20, 1) * rgb.x + SIMD3(35, 70, 12) * rgb.y + SIMD3(18, 7, 95) * rgb.z)

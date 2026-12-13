@@ -251,6 +251,8 @@ final class MonitorCorrelationTests: XCTestCase {
         XCTAssertTrue(fit.validationCSV.contains("i1Profiler model Y"))
         let badGrid = referenceText.replacingOccurrences(of: "REFERENCE_SPECTRAL_GRID \"standard\"", with: "REFERENCE_SPECTRAL_GRID \"fine\"")
         XCTAssertThrowsError(try MonitorMeasurements(text: badGrid))
+        let missingY = referenceText.replacingOccurrences(of: "PHOTOMETRIC_Y", with: "OTHER_Y")
+        XCTAssertThrowsError(try MonitorMeasurements(text: missingY))
 
         let brightSpectrum = measured[0].spectrum.map { $0 * 5_100 / measured[0].y }
         let bright = try CIE1931.reading(spectrum: brightSpectrum)

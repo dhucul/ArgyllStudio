@@ -1705,7 +1705,7 @@ final class StudioModel: ObservableObject {
             do {
                 let command = try buildMeasurementCommand()
                 let directory = try newSession(kind: "Display report")
-                latestReading = nil; commandReadoutNotice = nil
+                clearWhitePresentation()
                 activeMeasurementMode = measurementMode
                 run([command], directory: directory, white: true)
             } catch { self.error = error.localizedDescription }
@@ -1714,7 +1714,7 @@ final class StudioModel: ObservableObject {
         do {
             let command = try buildMeasurementCommand()
             let directory = try newSession(kind: "White point")
-            latestReading = nil
+            clearWhitePresentation()
             spotLine = ""
             skippingSpotLine = false
             awaitingSpotResult = false
@@ -3719,7 +3719,7 @@ final class StudioModel: ObservableObject {
     }
 
     var lastGreyscaleRows: [WhiteReading] {
-        if !greyscaleReadings.isEmpty { return greyscaleReadings.map(\.reading) }
+        // Only rows retained in history are eligible for export, even during a legacy spot session.
         guard let id = readings.last(where: { $0.greyscaleSequenceID != nil })?.greyscaleSequenceID else { return [] }
         return readings.filter { $0.greyscaleSequenceID == id }
     }
