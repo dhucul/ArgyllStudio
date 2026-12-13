@@ -55,7 +55,7 @@ Settings detects ArgyllCMS in `/opt/homebrew/bin`, `/usr/local/bin`, or PATH. Se
 
 ## macOS installer
 
-The current release is **1.3.54** (build 60) for macOS 14 or later. This release checks saved readings before updating them, validates measurement imports more strictly and checks for missing ArgyllCMS tools before starting calibration. It also improves display curve restoration, ColorSync preset verification and progress reporting.
+The current release is **1.3.55** (build 61) for macOS 14 or later. It preserves the original display curves when calibration falls back to profiling, checks for changes to session archives and validates spectral data in Direct USB charts. Both Refresh devices controls check for interrupted ColorSync sessions. Greyscale exports follow the readings retained in history. Profile discovery and paired comparison loading run in the background, and requesting quit during a fullscreen measurement interrupts the patch before showing the confirmation.
 
 Build the installer from the repository root for the architecture of your Mac.
 
@@ -66,10 +66,12 @@ bash scripts/build-installer.sh
 On Apple Silicon, verify the package using the checksum generated alongside it. Run this command from the repository root.
 
 ```sh
-(cd installer && shasum -a 256 -c ArgyllStudio-1.3.54-arm64.pkg.sha256)
+(cd installer && shasum -a 256 -c ArgyllStudio-1.3.55-arm64.pkg.sha256)
 ```
 
-If the result is `ArgyllStudio-1.3.54-arm64.pkg: OK`, quit Argyll Studio and open `installer/ArgyllStudio-1.3.54-arm64.pkg`. The installer updates `/Applications/Argyll Studio.app`. The app is signed locally. The installer has no Developer ID Installer signature or Apple notarization.
+If the result is `ArgyllStudio-1.3.55-arm64.pkg: OK`, quit Argyll Studio and open `installer/ArgyllStudio-1.3.55-arm64.pkg`. The installer updates `/Applications/Argyll Studio.app`. The app is signed locally. The installer has no Developer ID Installer signature or Apple notarization.
+
+Version 1.3.54 checks saved readings before updating them, validates measurement imports more strictly and checks for missing ArgyllCMS tools before calibration. It also improves display curve restoration, ColorSync preset verification and progress reporting.
 
 Version 1.3.53 updated the installer while retaining the calibration and verification behaviour of 1.3.52.
 
